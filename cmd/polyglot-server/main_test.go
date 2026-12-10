@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eicc27/polyglot-server/internal/auth"
-	"github.com/eicc27/polyglot-server/internal/hub"
+	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/hub"
 )
 
 func TestHTTPHealthPairAndNodesFlow(t *testing.T) {

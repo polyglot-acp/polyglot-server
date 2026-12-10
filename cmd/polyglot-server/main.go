@@ -16,9 +16,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/eicc27/polyglot-server/internal/auth"
-	"github.com/eicc27/polyglot-server/internal/hub"
-	"github.com/eicc27/polyglot-server/internal/protocol"
+	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/hub"
+	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
 
 // version is overridden at release build time via -ldflags "-X main.version=...".

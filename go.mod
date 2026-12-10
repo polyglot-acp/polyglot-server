@@ -1,4 +1,4 @@
-module github.com/eicc27/polyglot-server
+module github.com/polyglot-acp/polyglot-server
 
 go 1.24
 

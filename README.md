@@ -2,7 +2,7 @@
 
 A self-hostable **Go** Hub, Relay, and Sync server for the Polyglot ecosystem — designed for single-static-binary deployment (`linux/amd64`, `linux/arm64`, `darwin`, `windows`), private-network security (optional Tailscale `tsnet` + TLS/ACME), and zero raw ACP coupling.
 
-> See [docs/architecture.md](docs/architecture.md), [`polyglot-client` ADR 0005](https://github.com/eicc27/polyglot-client/blob/main/docs/adr/0005-polyglot-server-and-rust-acpd.md), and [`polyglot-acpd`](https://github.com/eicc27/polyglot-acpd).
+> See [docs/architecture.md](docs/architecture.md), [`polyglot-client` ADR 0005](https://github.com/polyglot-acp/polyglot-client/blob/main/docs/adr/0005-polyglot-server-and-rust-acpd.md), and [`polyglot-acpd`](https://github.com/polyglot-acp/polyglot-acpd).
 
 ## Milestones
 
@@ -10,12 +10,12 @@ A self-hostable **Go** Hub, Relay, and Sync server for the Polyglot ecosystem �
   - Outbound NAT-friendly WebSocket Hub so Desktop Polyglot clients register as **Nodes** and attach to each other as **Clients** across devices without opening home-router ports.
   - Device pairing codes, per-device revocable tokens (SHA-256 hashed at rest, constant-time Bearer auth), presence & project/worktree discovery, delta transcript streaming, single-winner approval arbitration, prompt forwarding, and cross-device `session.dispatch` / `orchestration.send_to_session`.
 - [ ] **Milestone 2 — C2S (Client ↔ Server with `polyglot-acpd`):**
-  - Manage a local headless [`polyglot-acpd`](https://github.com/eicc27/polyglot-acpd) (Rust) daemon over UDS / loopback WebSocket using the exact same **Polyglot Node/Hub Protocol v1** as desktop Nodes.
+  - Manage a local headless [`polyglot-acpd`](https://github.com/polyglot-acp/polyglot-acpd) (Rust) daemon over UDS / loopback WebSocket using the exact same **Polyglot Node/Hub Protocol v1** as desktop Nodes.
   - Persistent server-side SQLite sync/history store (`modernc.org/sqlite`, `CGO_ENABLED=0`) for offline browsing, catch-up deltas, and 24/7 headless server agents.
 - [ ] **Milestone 3 — Embedded Web Client (PWA):**
   - Ship a responsive Web/PWA companion embedded directly inside the `polyglot-server` binary via `//go:embed`, talking the exact same REST + WebSocket API.
 - [ ] **Milestone 4 — Phone App Support & Push Gateway:**
-  - Push notifications (WebPush / APNs / FCM / UnifiedPush) for approval prompts and finished turns backing the native Flutter mobile app in [`polyglot-client`](https://github.com/eicc27/polyglot-client).
+  - Push notifications (WebPush / APNs / FCM / UnifiedPush) for approval prompts and finished turns backing the native Flutter mobile app in [`polyglot-client`](https://github.com/polyglot-acp/polyglot-client).
 
 ## Quickstart
 

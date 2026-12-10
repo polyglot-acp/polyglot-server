@@ -12,9 +12,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"github.com/eicc27/polyglot-server/internal/auth"
-	"github.com/eicc27/polyglot-server/internal/hub"
-	"github.com/eicc27/polyglot-server/internal/protocol"
+	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/hub"
+	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
 
 type testHarness struct {

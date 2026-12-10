@@ -2,7 +2,7 @@
 
 ## Core Principle: Zero Raw ACP Inside the Hub
 
-`polyglot-server` speaks **only** the versioned **Polyglot Node/Hub Protocol v1** defined in [`polyglot-acpd/spec/`](https://github.com/eicc27/polyglot-acpd/tree/main/spec). It never parses raw ACP or provider-specific quirks (`agy`, `codex`, `grok`); every Desktop client and every headless `polyglot-acpd` daemon registers uniformly as a **Node**.
+`polyglot-server` speaks **only** the versioned **Polyglot Node/Hub Protocol v1** defined in [`polyglot-acpd/spec/`](https://github.com/polyglot-acp/polyglot-acpd/tree/main/spec). It never parses raw ACP or provider-specific quirks (`agy`, `codex`, `grok`); every Desktop client and every headless `polyglot-acpd` daemon registers uniformly as a **Node**.
 
 ```mermaid
 flowchart LR
