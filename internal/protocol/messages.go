@@ -1,0 +1,196 @@
+package protocol
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// AckPayload confirms receipt/processing of a correlated request envelope.
+type AckPayload struct {
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// ErrorPayload conveys a structured protocol error over the WebSocket stream.
+type ErrorPayload struct {
+	Code      string         `json:"code"`
+	Message   string         `json:"message"`
+	Retryable bool           `json:"retryable,omitempty"`
+	Details   map[string]any `json:"details,omitempty"`
+}
+
+// NodeRegisterPayload mirrors NodeRegister in hub-protocol-v1.schema.json.
+// Nodes may optionally include initial Projects/Sessions in registration or publish them via node.inventory.
+type NodeRegisterPayload struct {
+	NodeID              string            `json:"nodeId"`
+	Name                string            `json:"name"`
+	Kind                string            `json:"kind,omitempty"` // "desktop" | "acpd_daemon"
+	Platform            string            `json:"platform,omitempty"`
+	Arch                string            `json:"arch,omitempty"`
+	Hostname            string            `json:"hostname,omitempty"`
+	AppVersion          string            `json:"appVersion,omitempty"`
+	ProtocolVersion     int               `json:"protocolVersion,omitempty"`
+	Capabilities        *NodeCapabilities `json:"capabilities,omitempty"`
+	Agents              []AgentDescriptor `json:"agents,omitempty"`
+	ActiveWorkspacePath *string           `json:"activeWorkspacePath,omitempty"`
+	ActiveSessionID     *string           `json:"activeSessionId,omitempty"`
+	Projects            []ProjectSummary  `json:"projects,omitempty"`
+	Sessions            []SessionSummary  `json:"sessions,omitempty"`
+}
+
+// NodeHeartbeatPayload mirrors NodeHeartbeat in hub-protocol-v1.schema.json.
+type NodeHeartbeatPayload struct {
+	NodeID               string `json:"nodeId,omitempty"`
+	Status               string `json:"status,omitempty"` // "online" | "degraded" | "draining"
+	UptimeSeconds        int64  `json:"uptimeSeconds,omitempty"`
+	ActiveSessionCount   int    `json:"activeSessionCount,omitempty"`
+	RunningSessionCount  int    `json:"runningSessionCount,omitempty"`
+	PendingApprovalCount int    `json:"pendingApprovalCount,omitempty"`
+	RSSBytes             uint64 `json:"rssBytes,omitempty"`
+}
+
+// NodeInventoryPayload mirrors NodeInventory in hub-protocol-v1.schema.json.
+type NodeInventoryPayload struct {
+	NodeID              string            `json:"nodeId"`
+	ActiveWorkspacePath *string           `json:"activeWorkspacePath,omitempty"`
+	ActiveSessionID     *string           `json:"activeSessionId,omitempty"`
+	Projects            []ProjectSummary  `json:"projects"`
+	Sessions            []SessionSummary  `json:"sessions"`
+	Agents              []AgentDescriptor `json:"agents,omitempty"`
+}
+
+// NodePresenceEntry mirrors NodePresenceEntry in hub-protocol-v1.schema.json.
+type NodePresenceEntry struct {
+	NodeID               string    `json:"nodeId"`
+	Name                 string    `json:"name"`
+	Kind                 string    `json:"kind"`
+	Platform             string    `json:"platform,omitempty"`
+	Online               bool      `json:"online"`
+	LastSeenAt           time.Time `json:"lastSeenAt"`
+	ActiveSessionCount   int       `json:"activeSessionCount"`
+	RunningSessionCount  int       `json:"runningSessionCount"`
+	PendingApprovalCount int       `json:"pendingApprovalCount"`
+}
+
+// NodePresencePayload mirrors NodePresenceEvent in hub-protocol-v1.schema.json.
+type NodePresencePayload struct {
+	Nodes []NodePresenceEntry `json:"nodes"`
+}
+
+// SessionSubscribePayload attaches a Client connection to a Node's live session stream.
+type SessionSubscribePayload struct {
+	NodeID          string `json:"nodeId,omitempty"`
+	SessionID       string `json:"sessionId"`
+	FromSeq         *int64 `json:"fromSeq,omitempty"`
+	IncludeThoughts *bool  `json:"includeThoughts,omitempty"`
+}
+
+// SessionUnsubscribePayload detaches a Client connection from a Node's session stream.
+type SessionUnsubscribePayload struct {
+	NodeID    string `json:"nodeId,omitempty"`
+	SessionID string `json:"sessionId"`
+}
+
+// TranscriptDeltaOp mirrors TranscriptDeltaOp variants in hub-protocol-v1.schema.json.
+// Additional fields are preserved cleanly via json.RawMessage / typed properties without raw ACP coupling.
+type TranscriptDeltaOp struct {
+	Op                  string           `json:"op"` // "entry_append" | "text_append" | "entry_finalize" | "tool_call_patch" | "plan_replace" | "status_update" | ...
+	Entry               *TranscriptEntry `json:"entry,omitempty"`
+	EntryID             string           `json:"entryId,omitempty"`
+	Field               string           `json:"field,omitempty"`
+	Delta               string           `json:"delta,omitempty"`
+	IsStreaming         *bool            `json:"isStreaming,omitempty"`
+	ToolCallID          string           `json:"toolCallId,omitempty"`
+	Title               string           `json:"title,omitempty"`
+	Kind                string           `json:"kind,omitempty"`
+	Status              string           `json:"status,omitempty"`
+	ActivityState       string           `json:"activityState,omitempty"`
+	Entries             []PlanEntry      `json:"entries,omitempty"`
+	TerminalOutputDelta string           `json:"terminalOutputDelta,omitempty"`
+	Raw                 json.RawMessage  `json:"-"`
+}
+
+// SessionDeltaPayload mirrors SessionDelta in hub-protocol-v1.schema.json.
+type SessionDeltaPayload struct {
+	NodeID           string              `json:"nodeId,omitempty"`
+	SessionID        string              `json:"sessionId"`
+	Seq              int64               `json:"seq"`
+	CoalesceWindowMs int                 `json:"coalesceWindowMs,omitempty"`
+	Ops              []TranscriptDeltaOp `json:"ops"`
+}
+
+// SessionPromptPayload mirrors PromptSendRequest in hub-protocol-v1.schema.json
+// (accepted on both `prompt.send` and `session.prompt`).
+type SessionPromptPayload struct {
+	NodeID           string               `json:"nodeId,omitempty"`
+	SessionID        string               `json:"sessionId"`
+	Prompt           string               `json:"prompt"`
+	Attachments      []ComposerAttachment `json:"attachments,omitempty"`
+	WorkflowModeName *string              `json:"workflowModeName,omitempty"`
+	DispatchMode     string               `json:"dispatchMode,omitempty"` // "normal" | "steer" | "enqueue"
+	ClientMessageID  string               `json:"clientMessageId,omitempty"`
+	SenderDeviceID   string               `json:"senderDeviceId,omitempty"`
+	SenderDeviceName string               `json:"senderDeviceName,omitempty"`
+}
+
+// ApprovalRequestPayload mirrors ApprovalRequestedEvent in hub-protocol-v1.schema.json
+// (accepted on both `approval.requested` and `approval.request`).
+type ApprovalRequestPayload struct {
+	ApprovalID           string                       `json:"approvalId"`
+	NodeID               string                       `json:"nodeId,omitempty"`
+	SessionID            string                       `json:"sessionId"`
+	Kind                 string                       `json:"kind"` // "permission" | "question" | "cross_session_dispatch"
+	ReceivedAt           time.Time                    `json:"receivedAt"`
+	ExpiresAt            *time.Time                   `json:"expiresAt,omitempty"`
+	Permission           *PendingPermissionPayload    `json:"permission,omitempty"`
+	Question             json.RawMessage              `json:"question,omitempty"`
+	CrossSessionDispatch *PendingCrossSessionDispatch `json:"crossSessionDispatch,omitempty"`
+}
+
+// ApprovalOutcome mirrors ApprovalOutcome in hub-protocol-v1.schema.json.
+type ApprovalOutcome struct {
+	Kind     string         `json:"kind"` // "permission_selected" | "permission_cancelled" | "elicitation_accept" | "elicitation_decline" | "elicitation_cancel" | "cross_session_decision"
+	OptionID string         `json:"optionId,omitempty"`
+	Decision string         `json:"decision,omitempty"` // "allow_once" | "allow_same_project" | "allow_all" | "deny"
+	Content  map[string]any `json:"content,omitempty"`
+}
+
+// ApprovalDecisionPayload mirrors ApprovalDecideRequest in hub-protocol-v1.schema.json
+// (accepted on both `approval.decide` and `approval.decision`).
+type ApprovalDecisionPayload struct {
+	ApprovalID        string          `json:"approvalId"`
+	NodeID            string          `json:"nodeId,omitempty"`
+	SessionID         string          `json:"sessionId,omitempty"`
+	DecidedByDeviceID string          `json:"decidedByDeviceId,omitempty"`
+	Outcome           ApprovalOutcome `json:"outcome"`
+}
+
+// ApprovalResolvedPayload mirrors ApprovalResolvedEvent in hub-protocol-v1.schema.json.
+type ApprovalResolvedPayload struct {
+	ApprovalID      string          `json:"approvalId"`
+	NodeID          string          `json:"nodeId,omitempty"`
+	SessionID       string          `json:"sessionId"`
+	WinnerDeviceID  *string         `json:"winnerDeviceId,omitempty"`
+	ResolvedAt      time.Time       `json:"resolvedAt"`
+	Outcome         ApprovalOutcome `json:"outcome"`
+	AlreadyResolved bool            `json:"alreadyResolved,omitempty"`
+}
+
+// SessionDispatchPayload mirrors SendToSessionRequest in hub-protocol-v1.schema.json
+// (accepted on both `orchestration.send_to_session` and `session.dispatch`).
+type SessionDispatchPayload struct {
+	CallerNodeID    *string  `json:"callerNodeId,omitempty"`
+	CallerSessionID *string  `json:"callerSessionId,omitempty"`
+	TargetNodeID    *string  `json:"targetNodeId,omitempty"`
+	SessionID       *string  `json:"sessionId,omitempty"`
+	ProjectID       *string  `json:"projectId,omitempty"`
+	WorkspacePath   *string  `json:"workspacePath,omitempty"`
+	AgentID         *string  `json:"agentId,omitempty"`
+	Title           *string  `json:"title,omitempty"`
+	Prompt          string   `json:"prompt"`
+	WaitForTurn     bool     `json:"waitForTurn,omitempty"`
+	TimeoutSec      int      `json:"timeoutSec,omitempty"`
+	QueueIfBusy     *bool    `json:"queueIfBusy,omitempty"`
+	Select          bool     `json:"select,omitempty"`
+	DelegationChain []string `json:"delegationChain,omitempty"`
+}

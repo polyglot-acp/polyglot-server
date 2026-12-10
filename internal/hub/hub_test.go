@@ -1,0 +1,505 @@
+package hub_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
+	"github.com/eicc27/polyglot-server/internal/auth"
+	"github.com/eicc27/polyglot-server/internal/hub"
+	"github.com/eicc27/polyglot-server/internal/protocol"
+)
+
+type testHarness struct {
+	t     *testing.T
+	store *auth.Store
+	hub   *hub.Hub
+	srv   *httptest.Server
+}
+
+func newTestHarness(t *testing.T) *testHarness {
+	t.Helper()
+	store, err := auth.Open("")
+	if err != nil {
+		t.Fatalf("auth.Open() error = %v", err)
+	}
+	h := hub.New()
+	mux := http.NewServeMux()
+	mux.Handle("/v1/ws", auth.RequireBearer(store)(http.HandlerFunc(h.ServeWS)))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		h.Close()
+		srv.Close()
+	})
+	return &testHarness{
+		t:     t,
+		store: store,
+		hub:   h,
+		srv:   srv,
+	}
+}
+
+func (th *testHarness) pairAndDial(name, role string) (auth.DeviceRecord, *websocket.Conn) {
+	th.t.Helper()
+	code, err := th.store.GeneratePairingCode(5*time.Minute, name)
+	if err != nil {
+		th.t.Fatalf("GeneratePairingCode(%s) error = %v", name, err)
+	}
+	dev, token, err := th.store.RedeemPairingCode(code.Code, name, role)
+	if err != nil {
+		th.t.Fatalf("RedeemPairingCode(%s) error = %v", name, err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(th.srv.URL, "http") + "/v1/ws"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + token},
+		},
+	})
+	if err != nil {
+		th.t.Fatalf("websocket.Dial(%s) error = %v", name, err)
+	}
+	th.t.Cleanup(func() {
+		_ = ws.CloseNow()
+	})
+	return dev, ws
+}
+
+func writeEnvelope(t *testing.T, ws *websocket.Conn, env protocol.Envelope) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := wsjson.Write(ctx, ws, env); err != nil {
+		t.Fatalf("wsjson.Write(%s) error = %v", env.Type, err)
+	}
+}
+
+func readUntilType(t *testing.T, ws *websocket.Conn, wantType string) protocol.Envelope {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		var env protocol.Envelope
+		if err := wsjson.Read(ctx, ws, &env); err != nil {
+			t.Fatalf("wsjson.Read(want=%s) error = %v", wantType, err)
+		}
+		if env.Type == wantType {
+			return env
+		}
+		// Ignore background presence/inventory broadcasts while awaiting a specific frame.
+		if env.Type == protocol.TypeNodePresence || env.Type == protocol.TypeNodeInventory {
+			continue
+		}
+		t.Fatalf("unexpected envelope type %q while waiting for %q (payload=%s)", env.Type, wantType, string(env.Payload))
+	}
+}
+
+func registerNode(t *testing.T, ws *websocket.Conn, nodeID, name string, sessions []protocol.SessionSummary) {
+	t.Helper()
+	env, err := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+		NodeID:          nodeID,
+		Name:            name,
+		Kind:            "desktop",
+		Platform:        "windows",
+		AppVersion:      "0.5.0",
+		ProtocolVersion: protocol.ProtocolVersion,
+		Projects: []protocol.ProjectSummary{
+			{
+				ID:          "proj-1",
+				RootPath:    "/workspace/polyglot",
+				DisplayName: "polyglot",
+				IsGitRepo:   true,
+				Exists:      true,
+				Workspaces: []protocol.WorktreeSummary{
+					{Path: "/workspace/polyglot", Kind: "main", DisplayLabel: "main", Exists: true},
+				},
+			},
+		},
+		Sessions: sessions,
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(node.register) error = %v", err)
+	}
+	env.NodeID = nodeID
+	writeEnvelope(t, ws, env)
+	ack := readUntilType(t, ws, protocol.TypeAck)
+	if ack.CorrelationID != env.ID {
+		t.Fatalf("ack correlationId = %q, want %q", ack.CorrelationID, env.ID)
+	}
+}
+
+func TestC2CDeltaStreamingAndPromptForwarding(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("Desktop A", auth.RoleDual)
+	devB, clientB := th.pairAndDial("Desktop B", auth.RoleClient)
+
+	registerNode(t, nodeA, "node-a", "Desktop A", []protocol.SessionSummary{
+		{
+			ID:            "sess-1",
+			Title:         "Implement Hub",
+			WorkspacePath: "/workspace/polyglot",
+			HasWorkspace:  true,
+			AgentID:       "agy",
+			Status:        "running",
+		},
+	})
+
+	nodes := th.hub.ListNodes()
+	if len(nodes) != 1 || nodes[0].NodeID != "node-a" || len(nodes[0].Sessions) != 1 {
+		t.Fatalf("unexpected ListNodes(): %+v", nodes)
+	}
+
+	// Client B subscribes to (node-a, sess-1).
+	subEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-a",
+		SessionID: "sess-1",
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(session.subscribe) error = %v", err)
+	}
+	subEnv.NodeID = "node-a"
+	writeEnvelope(t, clientB, subEnv)
+	_ = readUntilType(t, clientB, protocol.TypeAck)
+
+	// Node A receives the subscribe notification so it can begin streaming.
+	nodeSub := readUntilType(t, nodeA, protocol.TypeSessionSubscribe)
+	subPayload, err := protocol.DecodePayload[protocol.SessionSubscribePayload](nodeSub)
+	if err != nil || subPayload.SessionID != "sess-1" {
+		t.Fatalf("nodeA received invalid subscribe: %+v err=%v", subPayload, err)
+	}
+
+	// Node A streams a 16 ms coalesced transcript delta; Client B receives it.
+	deltaEnv, err := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:           "node-a",
+		SessionID:        "sess-1",
+		Seq:              1,
+		CoalesceWindowMs: 16,
+		Ops: []protocol.TranscriptDeltaOp{
+			{
+				Op:      "text_append",
+				EntryID: "entry-42",
+				Field:   "text",
+				Delta:   "Streaming delta chunk",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(session.delta) error = %v", err)
+	}
+	deltaEnv.NodeID = "node-a"
+	writeEnvelope(t, nodeA, deltaEnv)
+
+	gotDeltaEnv := readUntilType(t, clientB, protocol.TypeSessionDelta)
+	gotDelta, err := protocol.DecodePayload[protocol.SessionDeltaPayload](gotDeltaEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload(session.delta) error = %v", err)
+	}
+	if gotDelta.Seq != 1 || len(gotDelta.Ops) != 1 || gotDelta.Ops[0].Delta != "Streaming delta chunk" {
+		t.Fatalf("unexpected delta payload: %+v", gotDelta)
+	}
+
+	// Client B sends a prompt to Node A; Hub stamps verified sender provenance.
+	promptEnv, err := protocol.NewEnvelope(protocol.TypeSessionPrompt, protocol.SessionPromptPayload{
+		NodeID:         "node-a",
+		SessionID:      "sess-1",
+		Prompt:         "Run go test -race ./...",
+		SenderDeviceID: "spoofed-device-id",
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(session.prompt) error = %v", err)
+	}
+	promptEnv.NodeID = "node-a"
+	writeEnvelope(t, clientB, promptEnv)
+
+	gotPromptEnv := readUntilType(t, nodeA, protocol.TypeSessionPrompt)
+	gotPrompt, err := protocol.DecodePayload[protocol.SessionPromptPayload](gotPromptEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload(session.prompt) error = %v", err)
+	}
+	if gotPrompt.Prompt != "Run go test -race ./..." {
+		t.Fatalf("prompt mismatch: %q", gotPrompt.Prompt)
+	}
+	if gotPrompt.SenderDeviceID != devB.ID {
+		t.Fatalf("SenderDeviceID = %q, want verified %q", gotPrompt.SenderDeviceID, devB.ID)
+	}
+}
+
+func TestSingleWinnerApprovalArbitration(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("Desktop A", auth.RoleDual)
+	devB, clientB := th.pairAndDial("Client B", auth.RoleClient)
+	devC, clientC := th.pairAndDial("Client C", auth.RoleClient)
+
+	registerNode(t, nodeA, "node-a", "Desktop A", nil)
+
+	// Both Client B and Client C subscribe to (node-a, sess-approve).
+	for _, ws := range []*websocket.Conn{clientB, clientC} {
+		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+			NodeID:    "node-a",
+			SessionID: "sess-approve",
+		})
+		subEnv.NodeID = "node-a"
+		writeEnvelope(t, ws, subEnv)
+		_ = readUntilType(t, ws, protocol.TypeAck)
+		_ = readUntilType(t, nodeA, protocol.TypeSessionSubscribe)
+	}
+
+	// Node A emits an approval request.
+	reqEnv, err := protocol.NewEnvelope(protocol.TypeApprovalRequest, protocol.ApprovalRequestPayload{
+		ApprovalID: "appr-1",
+		NodeID:     "node-a",
+		SessionID:  "sess-approve",
+		Kind:       "permission",
+		ReceivedAt: time.Now().UTC(),
+		Permission: &protocol.PendingPermissionPayload{
+			ToolCall: map[string]any{"name": "run_command", "command": "rm -rf /tmp/test"},
+			Options: []protocol.PermissionOption{
+				{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
+				{OptionID: "reject_once", Name: "Reject", Kind: "reject_once"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(approval.request) error = %v", err)
+	}
+	reqEnv.NodeID = "node-a"
+	writeEnvelope(t, nodeA, reqEnv)
+
+	// Both Client B and Client C receive the approval request.
+	_ = readUntilType(t, clientB, protocol.TypeApprovalRequest)
+	_ = readUntilType(t, clientC, protocol.TypeApprovalRequest)
+
+	// Race Client B (allow_once) and Client C (reject_once) simultaneously.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	sendDecision := func(ws *websocket.Conn, optionID string) {
+		defer wg.Done()
+		<-start
+		decEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalDecision, protocol.ApprovalDecisionPayload{
+			ApprovalID: "appr-1",
+			NodeID:     "node-a",
+			SessionID:  "sess-approve",
+			Outcome: protocol.ApprovalOutcome{
+				Kind:     "permission_selected",
+				OptionID: optionID,
+			},
+		})
+		decEnv.NodeID = "node-a"
+		writeEnvelope(t, ws, decEnv)
+	}
+
+	go sendDecision(clientB, "allow_once")
+	go sendDecision(clientC, "reject_once")
+	close(start)
+	wg.Wait()
+
+	// Owning Node A must receive exactly ONE decision.
+	winningNodeEnv := readUntilType(t, nodeA, protocol.TypeApprovalDecision)
+	winningDecision, err := protocol.DecodePayload[protocol.ApprovalDecisionPayload](winningNodeEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload(approval.decision) error = %v", err)
+	}
+	if winningDecision.DecidedByDeviceID != devB.ID && winningDecision.DecidedByDeviceID != devC.ID {
+		t.Fatalf("unexpected winning device ID: %q", winningDecision.DecidedByDeviceID)
+	}
+
+	// Both clients must receive approval.resolved with the exact same winner and outcome,
+	// and the losing client receives an approval_already_resolved error.
+	readClientOutcome := func(ws *websocket.Conn, isWinner bool) protocol.ApprovalResolvedPayload {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var resolved *protocol.ApprovalResolvedPayload
+		sawAlreadyResolvedErr := false
+		for resolved == nil || (!isWinner && !sawAlreadyResolvedErr) {
+			var env protocol.Envelope
+			if err := wsjson.Read(ctx, ws, &env); err != nil {
+				t.Fatalf("wsjson.Read(client isWinner=%v) error = %v", isWinner, err)
+			}
+			switch env.Type {
+			case protocol.TypeApprovalResolved:
+				p, err := protocol.DecodePayload[protocol.ApprovalResolvedPayload](env)
+				if err != nil {
+					t.Fatalf("DecodePayload(approval.resolved) error = %v", err)
+				}
+				resolved = &p
+			case protocol.TypeError:
+				p, err := protocol.DecodePayload[protocol.ErrorPayload](env)
+				if err != nil {
+					t.Fatalf("DecodePayload(error) error = %v", err)
+				}
+				if p.Code == "approval_already_resolved" {
+					sawAlreadyResolvedErr = true
+				}
+			}
+		}
+		return *resolved
+	}
+
+	resB := readClientOutcome(clientB, winningDecision.DecidedByDeviceID == devB.ID)
+	resC := readClientOutcome(clientC, winningDecision.DecidedByDeviceID == devC.ID)
+
+	if resB.WinnerDeviceID == nil || resC.WinnerDeviceID == nil {
+		t.Fatalf("expected WinnerDeviceID on resolved payloads: B=%+v C=%+v", resB, resC)
+	}
+	if *resB.WinnerDeviceID != winningDecision.DecidedByDeviceID || *resC.WinnerDeviceID != winningDecision.DecidedByDeviceID {
+		t.Fatalf("winner mismatch: node=%q clientB=%q clientC=%q",
+			winningDecision.DecidedByDeviceID, *resB.WinnerDeviceID, *resC.WinnerDeviceID)
+	}
+	if resB.Outcome.OptionID != winningDecision.Outcome.OptionID || resC.Outcome.OptionID != winningDecision.Outcome.OptionID {
+		t.Fatalf("option mismatch: node=%q clientB=%q clientC=%q",
+			winningDecision.Outcome.OptionID, resB.Outcome.OptionID, resC.Outcome.OptionID)
+	}
+	if th.hub.PendingApprovalCount() != 0 {
+		t.Fatalf("PendingApprovalCount() = %d, want 0", th.hub.PendingApprovalCount())
+	}
+
+	// Verify no second decision is forwarded to Node A.
+	noMoreCtx, cancelNoMore := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelNoMore()
+	var extra protocol.Envelope
+	if err := wsjson.Read(noMoreCtx, nodeA, &extra); err == nil {
+		t.Fatalf("owning node received duplicate decision frame: %+v", extra)
+	}
+}
+
+func TestNodeDisconnectCleanup(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("Desktop A", auth.RoleDual)
+	_, clientB := th.pairAndDial("Client B", auth.RoleClient)
+
+	registerNode(t, nodeA, "node-a", "Desktop A", nil)
+
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-a",
+		SessionID: "sess-drop",
+	})
+	subEnv.NodeID = "node-a"
+	writeEnvelope(t, clientB, subEnv)
+	_ = readUntilType(t, clientB, protocol.TypeAck)
+	_ = readUntilType(t, nodeA, protocol.TypeSessionSubscribe)
+
+	// Emit a pending approval before abruptly disconnecting Node A.
+	reqEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalRequest, protocol.ApprovalRequestPayload{
+		ApprovalID: "appr-drop",
+		NodeID:     "node-a",
+		SessionID:  "sess-drop",
+		Kind:       "permission",
+		ReceivedAt: time.Now().UTC(),
+	})
+	reqEnv.NodeID = "node-a"
+	writeEnvelope(t, nodeA, reqEnv)
+	_ = readUntilType(t, clientB, protocol.TypeApprovalRequest)
+
+	if th.hub.PendingApprovalCount() != 1 {
+		t.Fatalf("PendingApprovalCount() = %d, want 1", th.hub.PendingApprovalCount())
+	}
+
+	// Disconnect Node A.
+	_ = nodeA.Close(websocket.StatusNormalClosure, "bye")
+
+	// Client B must receive an immediate approval.resolved cancellation.
+	resolvedEnv := readUntilType(t, clientB, protocol.TypeApprovalResolved)
+	resolved, err := protocol.DecodePayload[protocol.ApprovalResolvedPayload](resolvedEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload(approval.resolved) error = %v", err)
+	}
+	if resolved.ApprovalID != "appr-drop" || resolved.Outcome.Kind != "permission_cancelled" {
+		t.Fatalf("unexpected disconnect resolution payload: %+v", resolved)
+	}
+
+	// Verify Node A is removed from the registry and no approvals linger.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(th.hub.ListNodes()) == 0 && th.hub.PendingApprovalCount() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected empty node registry and 0 pending approvals, got nodes=%d approvals=%d",
+		len(th.hub.ListNodes()), th.hub.PendingApprovalCount())
+}
+
+func TestCrossDeviceSessionDispatchAndGuardrails(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("Desktop A", auth.RoleDual)
+	_, nodeB := th.pairAndDial("Desktop B", auth.RoleDual)
+
+	registerNode(t, nodeA, "node-a", "Desktop A", nil)
+	registerNode(t, nodeB, "node-b", "Desktop B", nil)
+
+	targetNode := "node-b"
+	targetSession := "sess-b1"
+	callerSession := "sess-a1"
+
+	// Valid cross-device dispatch routes from Node A -> Node B with callerNodeId stamped.
+	dispatchEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDispatch, protocol.SessionDispatchPayload{
+		TargetNodeID:    &targetNode,
+		SessionID:       &targetSession,
+		CallerSessionID: &callerSession,
+		Prompt:          "Run integration tests on Linux node",
+		DelegationChain: []string{"sess-a1"},
+	})
+	dispatchEnv.NodeID = targetNode
+	writeEnvelope(t, nodeA, dispatchEnv)
+
+	gotEnv := readUntilType(t, nodeB, protocol.TypeSessionDispatch)
+	gotPayload, err := protocol.DecodePayload[protocol.SessionDispatchPayload](gotEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload(session.dispatch) error = %v", err)
+	}
+	if gotPayload.CallerNodeID == nil || *gotPayload.CallerNodeID != "node-a" {
+		t.Fatalf("CallerNodeID = %v, want node-a", gotPayload.CallerNodeID)
+	}
+	if gotPayload.Prompt != "Run integration tests on Linux node" {
+		t.Fatalf("Prompt = %q", gotPayload.Prompt)
+	}
+
+	// Cycle detection rejects dispatching back into an ancestor session.
+	cyclicSession := "sess-a1"
+	cycleEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDispatch, protocol.SessionDispatchPayload{
+		TargetNodeID:    &targetNode,
+		SessionID:       &cyclicSession,
+		Prompt:          "Loop back",
+		DelegationChain: []string{"sess-a1", "sess-b1"},
+	})
+	writeEnvelope(t, nodeA, cycleEnv)
+	errEnv := readUntilType(t, nodeA, protocol.TypeError)
+	errPayload, err := protocol.DecodePayload[protocol.ErrorPayload](errEnv)
+	if err != nil || errPayload.Code != "cycle_detected" {
+		t.Fatalf("expected cycle_detected error, got %+v err=%v", errPayload, err)
+	}
+
+	// Max delegation depth guardrail rejects chains >= DefaultMaxDelegationDepth.
+	deepEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDispatch, protocol.SessionDispatchPayload{
+		TargetNodeID:    &targetNode,
+		Prompt:          "Too deep",
+		DelegationChain: []string{"s1", "s2", "s3", "s4", "s5"},
+	})
+	writeEnvelope(t, nodeA, deepEnv)
+	depthErrEnv := readUntilType(t, nodeA, protocol.TypeError)
+	depthErr, err := protocol.DecodePayload[protocol.ErrorPayload](depthErrEnv)
+	if err != nil || depthErr.Code != "max_depth_exceeded" {
+		t.Fatalf("expected max_depth_exceeded error, got %+v err=%v", depthErr, err)
+	}
+}

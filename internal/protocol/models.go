@@ -1,0 +1,240 @@
+package protocol
+
+import "time"
+
+// WorktreeSummary mirrors GitWorktreeEntry in hub-protocol-v1.schema.json and polyglot-client.
+type WorktreeSummary struct {
+	Path         string  `json:"path"`
+	Kind         string  `json:"kind"` // "main" | "worktree" | "linked_folder"
+	Branch       *string `json:"branch,omitempty"`
+	DisplayLabel string  `json:"displayLabel"`
+	HeadCommit   *string `json:"headCommit,omitempty"`
+	IsDetached   bool    `json:"isDetached"`
+	Exists       bool    `json:"exists"`
+	SessionCount int     `json:"sessionCount,omitempty"`
+}
+
+// ProjectSummary mirrors ProjectRecord in hub-protocol-v1.schema.json and _serializeProject() in polyglot-client.
+type ProjectSummary struct {
+	ID           string            `json:"id"`
+	RootPath     string            `json:"rootPath"`
+	Path         string            `json:"path,omitempty"`
+	Name         *string           `json:"name,omitempty"`
+	DisplayName  string            `json:"displayName"`
+	GitCommonDir *string           `json:"gitCommonDir,omitempty"`
+	IsGitRepo    bool              `json:"isGitRepo"`
+	Pinned       bool              `json:"pinned"`
+	Exists       bool              `json:"exists"`
+	SessionCount int               `json:"sessionCount"`
+	Workspaces   []WorktreeSummary `json:"workspaces"`
+	CreatedAtMs  int64             `json:"createdAtMs,omitempty"`
+}
+
+// SessionSummary mirrors SessionHeader in hub-protocol-v1.schema.json and _serializeSession() in polyglot-client.
+type SessionSummary struct {
+	ID                       string     `json:"id"`
+	NodeID                   string     `json:"nodeId,omitempty"`
+	Title                    string     `json:"title"`
+	CustomTitle              *string    `json:"customTitle,omitempty"`
+	ProjectID                *string    `json:"projectId,omitempty"`
+	WorkspacePath            string     `json:"workspacePath"`
+	WorktreeBranch           *string    `json:"worktreeBranch,omitempty"`
+	HasWorkspace             bool       `json:"hasWorkspace"`
+	AgentID                  string     `json:"agentId"`
+	Pinned                   bool       `json:"pinned"`
+	Status                   string     `json:"status"` // "idle" | "connecting" | "running" | "needs_permission" | "needsPermission" | "error"
+	ActivityState            string     `json:"activityState,omitempty"`
+	IsActive                 bool       `json:"isActive"`
+	IsConnected              bool       `json:"isConnected,omitempty"`
+	IsColdRestored           bool       `json:"isColdRestored,omitempty"`
+	EntryCount               int        `json:"entryCount"`
+	QueuedPromptCount        int        `json:"queuedPromptCount,omitempty"`
+	HasPendingPermission     bool       `json:"hasPendingPermission,omitempty"`
+	HasPendingQuestion       bool       `json:"hasPendingQuestion,omitempty"`
+	ActiveTierLabel          *string    `json:"activeTierLabel,omitempty"`
+	ParticipatingAgentIDs    []string   `json:"participatingAgentIds,omitempty"`
+	ParentSessionID          *string    `json:"parentSessionId,omitempty"`
+	CurrentModelID           *string    `json:"currentModelId,omitempty"`
+	CurrentModelLabel        *string    `json:"currentModelLabel,omitempty"`
+	CurrentModeID            *string    `json:"currentModeId,omitempty"`
+	CurrentThoughtLevelLabel *string    `json:"currentThoughtLevelLabel,omitempty"`
+	CreatedAt                *time.Time `json:"createdAt,omitempty"`
+	UpdatedAt                *time.Time `json:"updatedAt,omitempty"`
+}
+
+// PromptAttachmentSummary mirrors PromptAttachmentSummary in hub-protocol-v1.schema.json and polyglot-client.
+type PromptAttachmentSummary struct {
+	Kind            string `json:"kind"` // "file" | "folder" | "image" | "session" | "quote"
+	DisplayName     string `json:"displayName"`
+	Path            string `json:"path,omitempty"`
+	SizeLabel       string `json:"sizeLabel,omitempty"`
+	SourceSessionID string `json:"sourceSessionId,omitempty"`
+	SourceEntryID   string `json:"sourceEntryId,omitempty"`
+	TurnIndex       *int   `json:"turnIndex,omitempty"`
+	QuotedText      string `json:"quotedText,omitempty"`
+	ProjectName     string `json:"projectName,omitempty"`
+	WorkspacePath   string `json:"workspacePath,omitempty"`
+}
+
+// ComposerAttachment mirrors ComposerAttachment in hub-protocol-v1.schema.json.
+type ComposerAttachment struct {
+	ID              string  `json:"id"`
+	Kind            string  `json:"kind"`
+	DisplayName     string  `json:"displayName"`
+	Path            *string `json:"path,omitempty"`
+	RelativePath    *string `json:"relativePath,omitempty"`
+	MimeType        *string `json:"mimeType,omitempty"`
+	ByteSize        *int64  `json:"byteSize,omitempty"`
+	BytesBase64     *string `json:"bytesBase64,omitempty"`
+	SourceSessionID *string `json:"sourceSessionId,omitempty"`
+	SourceEntryID   *string `json:"sourceEntryId,omitempty"`
+	TurnIndex       *int    `json:"turnIndex,omitempty"`
+	AgentID         *string `json:"agentId,omitempty"`
+	QuotedText      *string `json:"quotedText,omitempty"`
+	ProjectName     *string `json:"projectName,omitempty"`
+	WorkspacePath   *string `json:"workspacePath,omitempty"`
+}
+
+// TranscriptEntry mirrors TranscriptEntry variants in hub-protocol-v1.schema.json and polyglot-client.
+type TranscriptEntry struct {
+	Index              int                       `json:"index,omitempty"`
+	TurnIndex          int                       `json:"turnIndex,omitempty"`
+	ID                 string                    `json:"id"`
+	Timestamp          time.Time                 `json:"timestamp"`
+	Type               string                    `json:"type"` // "user_prompt" | "assistant_message" | "thought" | "provider_handoff" | "local_shell" | "tool_call"
+	Text               string                    `json:"text,omitempty"`
+	Truncated          bool                      `json:"truncated,omitempty"`
+	IsStreaming        bool                      `json:"isStreaming,omitempty"`
+	IsSteered          bool                      `json:"isSteered,omitempty"`
+	MessageID          string                    `json:"messageId,omitempty"`
+	AgentID            string                    `json:"agentId,omitempty"`
+	ModelID            string                    `json:"modelId,omitempty"`
+	ModelLabel         string                    `json:"modelLabel,omitempty"`
+	Attachments        []PromptAttachmentSummary `json:"attachments,omitempty"`
+	SourceSessionID    string                    `json:"sourceSessionId,omitempty"`
+	SourceSessionTitle string                    `json:"sourceSessionTitle,omitempty"`
+	DelegationDepth    *int                      `json:"delegationDepth,omitempty"`
+	FromAgentID        string                    `json:"fromAgentId,omitempty"`
+	ToAgentID          string                    `json:"toAgentId,omitempty"`
+	ToAgentName        string                    `json:"toAgentName,omitempty"`
+	ToModelLabel       string                    `json:"toModelLabel,omitempty"`
+	SummaryNote        string                    `json:"summaryNote,omitempty"`
+	Command            string                    `json:"command,omitempty"`
+	WorkingDirectory   string                    `json:"workingDirectory,omitempty"`
+	Stdout             string                    `json:"stdout,omitempty"`
+	Stderr             string                    `json:"stderr,omitempty"`
+	ExitCode           *int                      `json:"exitCode,omitempty"`
+	SharedWithAgent    *bool                     `json:"sharedWithAgent,omitempty"`
+	ToolCallID         string                    `json:"toolCallId,omitempty"`
+	Title              string                    `json:"title,omitempty"`
+	Status             string                    `json:"status,omitempty"`
+	Kind               string                    `json:"kind,omitempty"`
+	DiffFiles          []string                  `json:"diffFiles,omitempty"`
+	Output             string                    `json:"output,omitempty"`
+	OutputTruncated    bool                      `json:"outputTruncated,omitempty"`
+}
+
+// PlanEntry mirrors PlanEntry in hub-protocol-v1.schema.json and polyglot-client.
+type PlanEntry struct {
+	Content  string  `json:"content"`
+	Status   string  `json:"status"`
+	Priority *string `json:"priority,omitempty"`
+}
+
+// DiffSummary mirrors SessionDiffEntry in hub-protocol-v1.schema.json and polyglot-client.
+type DiffSummary struct {
+	ID           string  `json:"id"`
+	ToolCallID   string  `json:"toolCallId,omitempty"`
+	Path         string  `json:"path"`
+	DisplayPath  string  `json:"displayPath"`
+	OldText      *string `json:"oldText,omitempty"`
+	NewText      string  `json:"newText,omitempty"`
+	Status       string  `json:"status"`
+	AddedLines   int     `json:"addedLines"`
+	RemovedLines int     `json:"removedLines"`
+	IsDeleted    bool    `json:"isDeleted,omitempty"`
+	EditCount    int     `json:"editCount,omitempty"`
+	Truncated    bool    `json:"truncated,omitempty"`
+}
+
+// PermissionOption mirrors PermissionOption in hub-protocol-v1.schema.json and packages/acp.
+type PermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"` // "allow_once" | "allow_always" | "reject_once" | "reject_always"
+}
+
+// PendingPermissionPayload mirrors PendingPermissionPayload in hub-protocol-v1.schema.json.
+type PendingPermissionPayload struct {
+	ToolCallID     *string            `json:"toolCallId,omitempty"`
+	ToolName       *string            `json:"toolName,omitempty"`
+	Title          *string            `json:"title,omitempty"`
+	Kind           *string            `json:"kind,omitempty"`
+	CommandPreview *string            `json:"commandPreview,omitempty"`
+	ToolCall       map[string]any     `json:"toolCall"`
+	Options        []PermissionOption `json:"options"`
+}
+
+// PendingCrossSessionDispatch mirrors PendingCrossSessionDispatch in hub-protocol-v1.schema.json and polyglot-client.
+type PendingCrossSessionDispatch struct {
+	ID                  string     `json:"id"`
+	CallerSessionID     *string    `json:"callerSessionId,omitempty"`
+	CallerSessionTitle  *string    `json:"callerSessionTitle,omitempty"`
+	TargetSessionID     *string    `json:"targetSessionId,omitempty"`
+	TargetSessionTitle  string     `json:"targetSessionTitle"`
+	TargetWorkspacePath *string    `json:"targetWorkspacePath,omitempty"`
+	TargetProjectName   *string    `json:"targetProjectName,omitempty"`
+	Prompt              string     `json:"prompt"`
+	DelegationChain     []string   `json:"delegationChain"`
+	DelegationDepth     int        `json:"delegationDepth"`
+	MaxDelegationDepth  int        `json:"maxDelegationDepth"`
+	IsSameProject       bool       `json:"isSameProject"`
+	WillCreateSession   bool       `json:"willCreateSession"`
+	CreatedAt           *time.Time `json:"createdAt,omitempty"`
+}
+
+// NodeCapabilities mirrors NodeCapabilities in hub-protocol-v1.schema.json.
+type NodeCapabilities struct {
+	SupportsWorktrees     bool `json:"supportsWorktrees,omitempty"`
+	SupportsLocalShell    bool `json:"supportsLocalShell,omitempty"`
+	SupportsCrossSession  bool `json:"supportsCrossSession,omitempty"`
+	SupportsFtsSearch     bool `json:"supportsFtsSearch,omitempty"`
+	MaxConcurrentSessions int  `json:"maxConcurrentSessions,omitempty"`
+}
+
+// AgentDescriptor mirrors AgentDescriptor in hub-protocol-v1.schema.json.
+type AgentDescriptor struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	ProviderKind string  `json:"providerKind"`
+	IsBuiltIn    bool    `json:"isBuiltIn,omitempty"`
+	Installed    bool    `json:"installed"`
+	Version      *string `json:"version,omitempty"`
+	AuthStatus   string  `json:"authStatus"`
+	TierLabel    *string `json:"tierLabel,omitempty"`
+}
+
+// NodeInfo is the live presence snapshot exposed by GET /v1/nodes.
+type NodeInfo struct {
+	NodeID               string            `json:"nodeId"`
+	DeviceID             string            `json:"deviceId"`
+	Name                 string            `json:"name"`
+	Kind                 string            `json:"kind"` // "desktop" | "acpd_daemon"
+	Platform             string            `json:"platform,omitempty"`
+	Arch                 string            `json:"arch,omitempty"`
+	Hostname             string            `json:"hostname,omitempty"`
+	AppVersion           string            `json:"appVersion,omitempty"`
+	Capabilities         *NodeCapabilities `json:"capabilities,omitempty"`
+	Agents               []AgentDescriptor `json:"agents,omitempty"`
+	Online               bool              `json:"online"`
+	Status               string            `json:"status"` // "online" | "degraded" | "draining"
+	ConnectedAt          time.Time         `json:"connectedAt"`
+	LastSeenAt           time.Time         `json:"lastSeenAt"`
+	ActiveWorkspacePath  *string           `json:"activeWorkspacePath,omitempty"`
+	ActiveSessionID      *string           `json:"activeSessionId,omitempty"`
+	ActiveSessionCount   int               `json:"activeSessionCount"`
+	RunningSessionCount  int               `json:"runningSessionCount"`
+	PendingApprovalCount int               `json:"pendingApprovalCount"`
+	Projects             []ProjectSummary  `json:"projects"`
+	Sessions             []SessionSummary  `json:"sessions"`
+}

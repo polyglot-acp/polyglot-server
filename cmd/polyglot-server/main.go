@@ -1,0 +1,230 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/eicc27/polyglot-server/internal/auth"
+	"github.com/eicc27/polyglot-server/internal/hub"
+	"github.com/eicc27/polyglot-server/internal/protocol"
+)
+
+// version is overridden at release build time via -ldflags "-X main.version=...".
+var version = "0.1.0-dev"
+
+type pairRequest struct {
+	Code        string `json:"code"`
+	PairingCode string `json:"pairingCode"`
+	DeviceName  string `json:"deviceName"`
+	Name        string `json:"name"`
+	Role        string `json:"role"`
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:8787", "TCP listen address (loopback by default)")
+	dataDir := flag.String("data-dir", defaultDataDir(), "Directory for persisted device tokens and server state")
+	pair := flag.Bool("pair", false, "Mint and print a short-lived single-use pairing code on startup")
+	pairTTL := flag.Duration("pair-ttl", auth.DefaultPairingTTL, "Lifetime of the startup pairing code when --pair is set")
+	flag.Parse()
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	store, err := auth.Open(*dataDir)
+	if err != nil {
+		logger.Error("failed to initialize auth store", "dataDir", *dataDir, "err", err)
+		os.Exit(1)
+	}
+
+	if *pair {
+		code, err := store.GeneratePairingCode(*pairTTL, "startup")
+		if err != nil {
+			logger.Error("failed to generate pairing code", "err", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Polyglot pairing code: %s (expires %s)\n", code.Code, code.ExpiresAt.Format(time.RFC3339))
+		fmt.Printf("Redeem via: POST http://%s/v1/pair {\"pairingCode\":%q,\"deviceName\":\"My Device\",\"role\":\"dual\"}\n", *addr, code.Code)
+	}
+
+	h := hub.New(hub.WithLogger(logger))
+	handler := newHTTPHandler(store, h, version)
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		logger.Error("failed to listen", "addr", *addr, "err", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("polyglot-server listening",
+			"addr", ln.Addr().String(),
+			"dataDir", *dataDir,
+			"version", version,
+			"protocolVersion", protocol.ProtocolVersion,
+		)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			logger.Error("http server error", "err", err)
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		logger.Info("shutting down polyglot-server")
+		h.Close()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("graceful shutdown error", "err", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string) http.Handler {
+	mux := http.NewServeMux()
+	requireAuth := auth.RequireBearer(store)
+
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+				"ok":    false,
+				"error": "Method not allowed",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"service":         "polyglot-server",
+			"version":         serverVersion,
+			"protocolVersion": protocol.ProtocolVersion,
+			"onlineNodes":     len(h.ListNodes()),
+		})
+	})
+
+	mux.HandleFunc("/v1/pair", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+				"ok":    false,
+				"error": "Method not allowed",
+			})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		var req pairRequest
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "Expected JSON object body",
+			})
+			return
+		}
+
+		code := strings.TrimSpace(req.PairingCode)
+		if code == "" {
+			code = strings.TrimSpace(req.Code)
+		}
+		deviceName := strings.TrimSpace(req.DeviceName)
+		if deviceName == "" {
+			deviceName = strings.TrimSpace(req.Name)
+		}
+
+		device, token, err := store.RedeemPairingCode(code, deviceName, req.Role)
+		if err != nil {
+			switch {
+			case errors.Is(err, auth.ErrInvalidPairingCode):
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"ok":    false,
+					"error": err.Error(),
+				})
+			case errors.Is(err, auth.ErrInvalidRole):
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"ok":    false,
+					"error": err.Error(),
+				})
+			default:
+				writeJSON(w, http.StatusInternalServerError, map[string]any{
+					"ok":    false,
+					"error": "Failed to complete pairing",
+				})
+			}
+			return
+		}
+
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"ok":         true,
+			"deviceId":   device.ID,
+			"deviceName": device.Name,
+			"role":       device.Role,
+			"token":      token,
+			"issuedAt":   device.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	})
+
+	mux.Handle("/v1/nodes", requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+				"ok":    false,
+				"error": "Method not allowed",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"protocolVersion": protocol.ProtocolVersion,
+			"nodes":           h.ListNodes(),
+		})
+	})))
+
+	mux.Handle("/v1/ws", requireAuth(http.HandlerFunc(h.ServeWS)))
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("Unknown route: %s", r.URL.Path),
+		})
+	})
+
+	return mux
+}
+
+func defaultDataDir() string {
+	if cfg, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfg) != "" {
+		return filepath.Join(cfg, "polyglot-server")
+	}
+	return "polyglot-server-data"
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

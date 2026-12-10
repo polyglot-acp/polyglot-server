@@ -1,0 +1,1197 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
+	"github.com/eicc27/polyglot-server/internal/auth"
+	"github.com/eicc27/polyglot-server/internal/protocol"
+)
+
+const (
+	// DefaultMaxDelegationDepth matches Polyglot's cross-session recursion guardrail.
+	DefaultMaxDelegationDepth = 5
+)
+
+type sessionKey struct {
+	nodeID    string
+	sessionID string
+}
+
+type nodeEntry struct {
+	peer *Peer
+	info protocol.NodeInfo
+}
+
+type pendingApproval struct {
+	msgType    string
+	request    protocol.ApprovalRequestPayload
+	nodeID     string
+	sessionID  string
+	createdAt  time.Time
+	recipients map[string]*Peer
+}
+
+// Option configures a Hub instance.
+type Option func(*Hub)
+
+// WithLogger sets a structured logger for hub events.
+func WithLogger(logger *slog.Logger) Option {
+	return func(h *Hub) {
+		if logger != nil {
+			h.logger = logger
+		}
+	}
+}
+
+// WithClock overrides the Hub's clock for deterministic testing.
+func WithClock(now func() time.Time) Option {
+	return func(h *Hub) {
+		if now != nil {
+			h.now = now
+		}
+	}
+}
+
+// WithMaxDelegationDepth overrides the maximum cross-session delegation depth.
+func WithMaxDelegationDepth(depth int) Option {
+	return func(h *Hub) {
+		if depth > 0 {
+			h.maxDelegationDepth = depth
+		}
+	}
+}
+
+// Hub is the concurrent Milestone 1 C2C WebSocket router, Node presence registry,
+// bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
+// orchestration dispatcher.
+type Hub struct {
+	logger             *slog.Logger
+	now                func() time.Time
+	maxMessageBytes    int64
+	writeTimeout       time.Duration
+	maxDelegationDepth int
+	peerSeq            atomic.Uint64
+
+	mu        sync.RWMutex
+	peers     map[string]*Peer
+	nodes     map[string]*nodeEntry
+	subs      map[sessionKey]map[string]*Peer
+	peerSubs  map[string]map[sessionKey]struct{}
+	approvals map[string]*pendingApproval
+}
+
+// New constructs a ready-to-serve Hub.
+func New(opts ...Option) *Hub {
+	h := &Hub{
+		logger:             slog.Default(),
+		now:                func() time.Time { return time.Now().UTC() },
+		maxMessageBytes:    defaultMaxMessageSize,
+		writeTimeout:       defaultWriteTimeout,
+		maxDelegationDepth: DefaultMaxDelegationDepth,
+		peers:              make(map[string]*Peer),
+		nodes:              make(map[string]*nodeEntry),
+		subs:               make(map[sessionKey]map[string]*Peer),
+		peerSubs:           make(map[string]map[sessionKey]struct{}),
+		approvals:          make(map[string]*pendingApproval),
+	}
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h
+}
+
+// ServeWS upgrades an authenticated HTTP request to WebSocket and serves Hub Protocol v1 frames.
+// It expects auth.RequireBearer middleware to have populated auth.DeviceRecord in r.Context().
+func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+	device, ok := auth.DeviceFromContext(r.Context())
+	if !ok {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":    false,
+			"error": "Unauthorized",
+		})
+		return
+	}
+
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		h.logger.Warn("websocket accept failed", "deviceId", device.ID, "err", err)
+		return
+	}
+
+	h.ServeConn(r.Context(), ws, device)
+}
+
+// ServeConn runs the read/write lifecycle for an established WebSocket connection.
+func (h *Hub) ServeConn(ctx context.Context, ws *websocket.Conn, device auth.DeviceRecord) {
+	ws.SetReadLimit(h.maxMessageBytes)
+
+	connCtx, cancel := context.WithCancel(ctx)
+	peerID := fmt.Sprintf("peer_%d", h.peerSeq.Add(1))
+	peer := newPeer(peerID, device, ws, cancel, h.writeTimeout)
+
+	h.mu.Lock()
+	h.peers[peer.id] = peer
+	h.mu.Unlock()
+
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		peer.writeLoop(connCtx)
+	}()
+
+	defer func() {
+		h.unregisterPeer(peer)
+		peer.Close()
+		<-writerDone
+	}()
+
+	for {
+		var env protocol.Envelope
+		if err := wsjson.Read(connCtx, ws, &env); err != nil {
+			return
+		}
+		if err := env.Validate(); err != nil {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_envelope", err.Error()))
+			continue
+		}
+		h.dispatch(peer, env)
+	}
+}
+
+// Close disconnects all connected peers cleanly during graceful server shutdown.
+func (h *Hub) Close() {
+	h.mu.RLock()
+	peers := make([]*Peer, 0, len(h.peers))
+	for _, p := range h.peers {
+		peers = append(peers, p)
+	}
+	h.mu.RUnlock()
+
+	for _, p := range peers {
+		p.closeWithStatus(websocket.StatusGoingAway, "hub shutting down")
+	}
+}
+
+// ListNodes returns a sorted snapshot of all currently online Nodes.
+func (h *Hub) ListNodes() []protocol.NodeInfo {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	out := make([]protocol.NodeInfo, 0, len(h.nodes))
+	for _, entry := range h.nodes {
+		info := entry.info
+		info.Projects = cloneSlice(entry.info.Projects)
+		info.Sessions = cloneSlice(entry.info.Sessions)
+		info.Agents = cloneSlice(entry.info.Agents)
+		info.PendingApprovalCount = h.countNodeApprovalsLocked(entry.info.NodeID)
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].NodeID < out[j].NodeID
+	})
+	return out
+}
+
+// PendingApprovalCount returns the number of currently active unresolved approvals.
+func (h *Hub) PendingApprovalCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.approvals)
+}
+
+func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
+	switch env.Type {
+	case protocol.TypeNodeRegister:
+		h.handleNodeRegister(peer, env)
+	case protocol.TypeNodeHeartbeat:
+		h.handleNodeHeartbeat(peer, env)
+	case protocol.TypeNodeInventory:
+		h.handleNodeInventory(peer, env)
+	case protocol.TypeSessionSubscribe:
+		h.handleSessionSubscribe(peer, env)
+	case protocol.TypeSessionUnsubscribe:
+		h.handleSessionUnsubscribe(peer, env)
+	case protocol.TypeSessionDelta:
+		h.handleSessionDelta(peer, env)
+	case protocol.TypeSessionSnapshot:
+		h.handleSessionSnapshot(peer, env)
+	case protocol.TypeSessionPrompt, protocol.TypePromptSend:
+		h.handleSessionPrompt(peer, env)
+	case protocol.TypePromptCancel:
+		h.handlePromptCancel(peer, env)
+	case protocol.TypeApprovalRequest, protocol.TypeApprovalRequested:
+		h.handleApprovalRequest(peer, env)
+	case protocol.TypeApprovalDecision, protocol.TypeApprovalDecide:
+		h.handleApprovalDecision(peer, env)
+	case protocol.TypeSessionDispatch, protocol.TypeSendToSession:
+		h.handleSessionDispatch(peer, env)
+	case protocol.TypeSendToSessionResult:
+		h.handleSessionDispatchResult(peer, env)
+	default:
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "unsupported_type", fmt.Sprintf("unsupported message type %q", env.Type)))
+	}
+}
+
+func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
+	if peer.device.Role == auth.RoleClient {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_role", "client-only devices cannot register as a node"))
+		return
+	}
+
+	payload, err := protocol.DecodePayload[protocol.NodeRegisterPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+
+	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.device.ID)
+	name := firstNonEmpty(payload.Name, peer.device.Name)
+	kind := firstNonEmpty(payload.Kind, "desktop")
+	now := h.now().UTC()
+
+	sessions := stampSessionNodeID(nodeID, payload.Sessions)
+	projects := nonNilSlice(payload.Projects)
+
+	var replacedPeer *Peer
+	var broadcastTargets []*Peer
+	var presenceEnv protocol.Envelope
+
+	h.mu.Lock()
+	if existing, ok := h.nodes[nodeID]; ok && existing.peer != peer {
+		if existing.peer.device.ID != peer.device.ID {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_id_conflict", fmt.Sprintf("nodeId %q is already registered by another device", nodeID)))
+			return
+		}
+		replacedPeer = existing.peer
+	}
+
+	info := protocol.NodeInfo{
+		NodeID:               nodeID,
+		DeviceID:             peer.device.ID,
+		Name:                 name,
+		Kind:                 kind,
+		Platform:             payload.Platform,
+		Arch:                 payload.Arch,
+		Hostname:             payload.Hostname,
+		AppVersion:           payload.AppVersion,
+		Capabilities:         payload.Capabilities,
+		Agents:               cloneSlice(payload.Agents),
+		Online:               true,
+		Status:               "online",
+		ConnectedAt:          now,
+		LastSeenAt:           now,
+		ActiveWorkspacePath:  payload.ActiveWorkspacePath,
+		ActiveSessionID:      payload.ActiveSessionID,
+		ActiveSessionCount:   len(sessions),
+		RunningSessionCount:  countRunningSessions(sessions),
+		PendingApprovalCount: h.countNodeApprovalsLocked(nodeID),
+		Projects:             projects,
+		Sessions:             sessions,
+	}
+	h.nodes[nodeID] = &nodeEntry{
+		peer: peer,
+		info: info,
+	}
+	peer.setNodeID(nodeID)
+
+	presenceEnv = h.buildPresenceEnvelopeLocked()
+	for _, other := range h.peers {
+		if other != peer {
+			broadcastTargets = append(broadcastTargets, other)
+		}
+	}
+	h.mu.Unlock()
+
+	if replacedPeer != nil {
+		replacedPeer.closeWithStatus(websocket.StatusGoingAway, "replaced by newer connection")
+	}
+
+	peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "registered"))
+	for _, target := range broadcastTargets {
+		target.SendDelta(presenceEnv)
+	}
+}
+
+func (h *Hub) handleNodeHeartbeat(peer *Peer, env protocol.Envelope) {
+	payload, _ := protocol.DecodePayload[protocol.NodeHeartbeatPayload](env)
+	nodeID := firstNonEmpty(peer.NodeID(), payload.NodeID, env.NodeID)
+	if nodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_not_registered", "must send node.register before node.heartbeat"))
+		return
+	}
+
+	now := h.now().UTC()
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry.peer != peer {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_not_registered", fmt.Sprintf("peer does not own node %q", nodeID)))
+		return
+	}
+	entry.info.LastSeenAt = now
+	if payload.Status != "" {
+		entry.info.Status = payload.Status
+	}
+	if payload.ActiveSessionCount > 0 {
+		entry.info.ActiveSessionCount = payload.ActiveSessionCount
+	}
+	if payload.RunningSessionCount > 0 {
+		entry.info.RunningSessionCount = payload.RunningSessionCount
+	}
+	h.mu.Unlock()
+
+	resp, _ := protocol.NewEnvelope(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
+		NodeID:               nodeID,
+		Status:               firstNonEmpty(payload.Status, "online"),
+		ActiveSessionCount:   payload.ActiveSessionCount,
+		RunningSessionCount:  payload.RunningSessionCount,
+		PendingApprovalCount: payload.PendingApprovalCount,
+	})
+	resp.NodeID = nodeID
+	resp.CorrelationID = env.ID
+	peer.SendPriority(resp)
+}
+
+func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeInventoryPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.NodeID())
+	if nodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "missing nodeId"))
+		return
+	}
+
+	sessions := stampSessionNodeID(nodeID, payload.Sessions)
+	projects := nonNilSlice(payload.Projects)
+	now := h.now().UTC()
+
+	var fanoutTargets []*Peer
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry.peer != peer {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
+		return
+	}
+	entry.info.Projects = projects
+	entry.info.Sessions = sessions
+	if payload.Agents != nil {
+		entry.info.Agents = cloneSlice(payload.Agents)
+	}
+	entry.info.ActiveWorkspacePath = payload.ActiveWorkspacePath
+	entry.info.ActiveSessionID = payload.ActiveSessionID
+	entry.info.ActiveSessionCount = len(sessions)
+	entry.info.RunningSessionCount = countRunningSessions(sessions)
+	entry.info.LastSeenAt = now
+
+	for _, other := range h.peers {
+		if other != peer {
+			fanoutTargets = append(fanoutTargets, other)
+		}
+	}
+	h.mu.Unlock()
+
+	payload.NodeID = nodeID
+	payload.Projects = projects
+	payload.Sessions = sessions
+	out, err := protocol.NewEnvelope(protocol.TypeNodeInventory, payload)
+	if err != nil {
+		return
+	}
+	out.NodeID = nodeID
+
+	for _, target := range fanoutTargets {
+		target.SendDelta(out)
+	}
+}
+
+func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionSubscribePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+
+	nodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if nodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.subscribe requires nodeId and sessionId"))
+		return
+	}
+
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+
+	var nodePeer *Peer
+	var pendingToReplay []protocol.Envelope
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", nodeID)))
+		return
+	}
+	nodePeer = entry.peer
+
+	if h.subs[key] == nil {
+		h.subs[key] = make(map[string]*Peer)
+	}
+	h.subs[key][peer.id] = peer
+
+	if h.peerSubs[peer.id] == nil {
+		h.peerSubs[peer.id] = make(map[sessionKey]struct{})
+	}
+	h.peerSubs[peer.id][key] = struct{}{}
+
+	// Replay any active pending approvals for this session so late-joining clients can decide.
+	for _, pending := range h.approvals {
+		if pending.nodeID == nodeID && pending.sessionID == sessionID {
+			pending.recipients[peer.id] = peer
+			replayType := firstNonEmpty(pending.msgType, protocol.TypeApprovalRequest)
+			if replayEnv, err := protocol.NewEnvelope(replayType, pending.request); err == nil {
+				replayEnv.NodeID = nodeID
+				pendingToReplay = append(pendingToReplay, replayEnv)
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "subscribed"))
+
+	// Notify the owning Node so it can start streaming deltas / send an initial snapshot.
+	if nodePeer != nil && nodePeer != peer {
+		payload.NodeID = nodeID
+		fwd, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, payload)
+		if err == nil {
+			fwd.NodeID = nodeID
+			fwd.CorrelationID = env.ID
+			nodePeer.SendPriority(fwd)
+		}
+	}
+
+	for _, replay := range pendingToReplay {
+		peer.SendPriority(replay)
+	}
+}
+
+func (h *Hub) handleSessionUnsubscribe(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionUnsubscribePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+
+	nodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if nodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.unsubscribe requires nodeId and sessionId"))
+		return
+	}
+
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	var notifyNode *Peer
+
+	h.mu.Lock()
+	if subscribers := h.subs[key]; subscribers != nil {
+		delete(subscribers, peer.id)
+		if len(subscribers) == 0 {
+			delete(h.subs, key)
+			if entry, ok := h.nodes[nodeID]; ok && entry.peer != peer {
+				notifyNode = entry.peer
+			}
+		}
+	}
+	if set := h.peerSubs[peer.id]; set != nil {
+		delete(set, key)
+		if len(set) == 0 {
+			delete(h.peerSubs, peer.id)
+		}
+	}
+	h.mu.Unlock()
+
+	peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "unsubscribed"))
+
+	if notifyNode != nil {
+		payload.NodeID = nodeID
+		fwd, err := protocol.NewEnvelope(protocol.TypeSessionUnsubscribe, payload)
+		if err == nil {
+			fwd.NodeID = nodeID
+			notifyNode.SendPriority(fwd)
+		}
+	}
+}
+
+func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionDeltaPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.NodeID())
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if nodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.delta requires nodeId and sessionId"))
+		return
+	}
+
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	var targets []*Peer
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry.peer != peer {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
+		return
+	}
+	entry.info.LastSeenAt = h.now().UTC()
+	h.applyDeltaStatusUpdateLocked(entry, sessionID, payload.Ops)
+
+	for _, sub := range h.subs[key] {
+		if sub != peer {
+			targets = append(targets, sub)
+		}
+	}
+	h.mu.Unlock()
+
+	out := env
+	out.Version = protocol.ProtocolVersion
+	out.NodeID = nodeID
+	if out.ID == "" {
+		out.ID = protocol.NewMessageID()
+	}
+	if out.Timestamp.IsZero() {
+		out.Timestamp = h.now().UTC()
+	}
+
+	for _, sub := range targets {
+		sub.SendDelta(out)
+	}
+}
+
+func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
+	var header struct {
+		Header struct {
+			ID     string `json:"id"`
+			NodeID string `json:"nodeId"`
+		} `json:"header"`
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(env.Payload, &header); err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+
+	nodeID := firstNonEmpty(env.NodeID, header.Header.NodeID, peer.NodeID())
+	sessionID := firstNonEmpty(header.Header.ID, header.SessionID)
+	if nodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.snapshot requires nodeId and session header id"))
+		return
+	}
+
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	var targets []*Peer
+
+	h.mu.RLock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry.peer != peer {
+		h.mu.RUnlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
+		return
+	}
+	for _, sub := range h.subs[key] {
+		if sub != peer {
+			targets = append(targets, sub)
+		}
+	}
+	h.mu.RUnlock()
+
+	out := env
+	out.Version = protocol.ProtocolVersion
+	out.NodeID = nodeID
+	for _, sub := range targets {
+		sub.SendPriority(out)
+	}
+}
+
+func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionPromptPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	nodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if nodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.prompt requires nodeId and sessionId"))
+		return
+	}
+	if strings.TrimSpace(payload.Prompt) == "" && len(payload.Attachments) == 0 {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "prompt cannot be empty"))
+		return
+	}
+
+	h.mu.RLock()
+	entry, ok := h.nodes[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", nodeID)))
+		return
+	}
+
+	// Stamp server-verified sender provenance.
+	payload.NodeID = nodeID
+	payload.SessionID = sessionID
+	payload.SenderDeviceID = peer.device.ID
+	payload.SenderDeviceName = peer.device.Name
+
+	fwd, err := protocol.NewEnvelope(env.Type, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = nodeID
+	fwd.CorrelationID = env.ID
+
+	entry.peer.SendPriority(fwd)
+}
+
+func (h *Hub) handlePromptCancel(peer *Peer, env protocol.Envelope) {
+	var body struct {
+		NodeID    string `json:"nodeId"`
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(env.Payload, &body); err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	nodeID := firstNonEmpty(body.NodeID, env.NodeID)
+	if nodeID == "" || strings.TrimSpace(body.SessionID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "prompt.cancel requires nodeId and sessionId"))
+		return
+	}
+
+	h.mu.RLock()
+	entry, ok := h.nodes[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", nodeID)))
+		return
+	}
+
+	fwd := env
+	fwd.Version = protocol.ProtocolVersion
+	fwd.NodeID = nodeID
+	entry.peer.SendPriority(fwd)
+}
+
+func (h *Hub) handleApprovalRequest(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.ApprovalRequestPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.NodeID())
+	approvalID := strings.TrimSpace(payload.ApprovalID)
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if nodeID == "" || approvalID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "approval.request requires nodeId, approvalId, and sessionId"))
+		return
+	}
+
+	now := h.now().UTC()
+	if payload.ReceivedAt.IsZero() {
+		payload.ReceivedAt = now
+	}
+	payload.NodeID = nodeID
+	payload.SessionID = sessionID
+
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	var targets []*Peer
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry.peer != peer {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
+		return
+	}
+	if _, exists := h.approvals[approvalID]; exists {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "duplicate_approval", fmt.Sprintf("approval %q is already pending", approvalID)))
+		return
+	}
+
+	recipients := make(map[string]*Peer)
+	for _, sub := range h.subs[key] {
+		if sub != peer {
+			recipients[sub.id] = sub
+			targets = append(targets, sub)
+		}
+	}
+
+	h.approvals[approvalID] = &pendingApproval{
+		msgType:    env.Type,
+		request:    payload,
+		nodeID:     nodeID,
+		sessionID:  sessionID,
+		createdAt:  now,
+		recipients: recipients,
+	}
+	entry.info.PendingApprovalCount = h.countNodeApprovalsLocked(nodeID)
+	h.mu.Unlock()
+
+	fwd, err := protocol.NewEnvelope(env.Type, payload)
+	if err != nil {
+		return
+	}
+	fwd.NodeID = nodeID
+	for _, sub := range targets {
+		sub.SendPriority(fwd)
+	}
+}
+
+func (h *Hub) handleApprovalDecision(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.ApprovalDecisionPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	approvalID := strings.TrimSpace(payload.ApprovalID)
+	if approvalID == "" || strings.TrimSpace(payload.Outcome.Kind) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "approval.decision requires approvalId and outcome.kind"))
+		return
+	}
+
+	now := h.now().UTC()
+	var (
+		nodePeer        *Peer
+		nodeID          string
+		sessionID       string
+		broadcastPeers  []*Peer
+		resolvedPayload protocol.ApprovalResolvedPayload
+	)
+
+	h.mu.Lock()
+	pending, ok := h.approvals[approvalID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "approval_already_resolved", fmt.Sprintf("approval %q is already resolved or unknown", approvalID)))
+		return
+	}
+
+	// Validate optionId when selecting a permission option.
+	if payload.Outcome.Kind == "permission_selected" {
+		if strings.TrimSpace(payload.Outcome.OptionID) == "" {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_approval_option", "permission_selected requires a non-empty optionId"))
+			return
+		}
+		if pending.request.Permission != nil && len(pending.request.Permission.Options) > 0 {
+			validOption := false
+			for _, opt := range pending.request.Permission.Options {
+				if opt.OptionID == payload.Outcome.OptionID {
+					validOption = true
+					break
+				}
+			}
+			if !validOption {
+				h.mu.Unlock()
+				peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_approval_option", fmt.Sprintf("optionId %q is not offered for approval %q", payload.Outcome.OptionID, approvalID)))
+				return
+			}
+		}
+	}
+
+	nodeID = pending.nodeID
+	sessionID = pending.sessionID
+
+	entry, nodeOnline := h.nodes[nodeID]
+	if !nodeOnline {
+		delete(h.approvals, approvalID)
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("owning node %q is offline", nodeID)))
+		return
+	}
+	nodePeer = entry.peer
+
+	// Atomic single-winner claim: delete from pending map while holding write lock.
+	delete(h.approvals, approvalID)
+	entry.info.PendingApprovalCount = h.countNodeApprovalsLocked(nodeID)
+
+	winnerID := peer.device.ID
+	resolvedPayload = protocol.ApprovalResolvedPayload{
+		ApprovalID:     approvalID,
+		NodeID:         nodeID,
+		SessionID:      sessionID,
+		WinnerDeviceID: &winnerID,
+		ResolvedAt:     now,
+		Outcome:        payload.Outcome,
+	}
+
+	// Gather union of all recipients who saw the prompt, current session subscribers, and winner.
+	seen := make(map[string]*Peer)
+	for id, p := range pending.recipients {
+		seen[id] = p
+	}
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	for id, p := range h.subs[key] {
+		if p != nodePeer {
+			seen[id] = p
+		}
+	}
+	seen[peer.id] = peer
+	for _, p := range seen {
+		broadcastPeers = append(broadcastPeers, p)
+	}
+	h.mu.Unlock()
+
+	// Forward winning decision exclusively to owning Node.
+	payload.NodeID = nodeID
+	payload.SessionID = sessionID
+	payload.DecidedByDeviceID = winnerID
+	decisionEnv, err := protocol.NewEnvelope(env.Type, payload)
+	if err == nil {
+		decisionEnv.NodeID = nodeID
+		decisionEnv.CorrelationID = env.ID
+		nodePeer.SendPriority(decisionEnv)
+	}
+
+	// Broadcast approval.resolved immediately to all attached Clients to clear prompts.
+	resolvedEnv, err := protocol.NewEnvelope(protocol.TypeApprovalResolved, resolvedPayload)
+	if err == nil {
+		resolvedEnv.NodeID = nodeID
+		for _, target := range broadcastPeers {
+			target.SendPriority(resolvedEnv)
+		}
+	}
+}
+
+func (h *Hub) handleSessionDispatch(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionDispatchPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+
+	targetNodeID := firstNonEmpty(derefString(payload.TargetNodeID), env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.dispatch requires targetNodeId"))
+		return
+	}
+	if strings.TrimSpace(payload.Prompt) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "prompt cannot be empty"))
+		return
+	}
+
+	// Enforce cycle detection & max recursion depth aligned with PolyglotLocalApiService.sendToSession().
+	if targetSession := strings.TrimSpace(derefString(payload.SessionID)); targetSession != "" {
+		if slices.Contains(payload.DelegationChain, targetSession) {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "cycle_detected", fmt.Sprintf("cross-session cycle detected for target session %q", targetSession)))
+			return
+		}
+	}
+	if len(payload.DelegationChain) >= h.maxDelegationDepth {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "max_depth_exceeded", fmt.Sprintf("maximum delegation depth (%d) exceeded", h.maxDelegationDepth)))
+		return
+	}
+
+	h.mu.RLock()
+	entry, ok := h.nodes[targetNodeID]
+	h.mu.RUnlock()
+	if !ok {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("target node %q is offline", targetNodeID)))
+		return
+	}
+
+	if callerNode := peer.NodeID(); callerNode != "" && derefString(payload.CallerNodeID) == "" {
+		payload.CallerNodeID = &callerNode
+	}
+	payload.TargetNodeID = &targetNodeID
+
+	fwd, err := protocol.NewEnvelope(env.Type, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+
+	entry.peer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionDispatchResult(peer *Peer, env protocol.Envelope) {
+	targetNodeID := strings.TrimSpace(env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "orchestration.send_to_session.result requires target nodeId"))
+		return
+	}
+	h.mu.RLock()
+	entry, ok := h.nodes[targetNodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return
+	}
+	out := env
+	out.Version = protocol.ProtocolVersion
+	entry.peer.SendPriority(out)
+}
+
+func (h *Hub) unregisterPeer(peer *Peer) {
+	now := h.now().UTC()
+	var (
+		unsubNotifies    []struct{ node *Peer; key sessionKey }
+		cancelBroadcasts []struct{ env protocol.Envelope; targets []*Peer }
+		presenceEnv      *protocol.Envelope
+		presenceTargets  []*Peer
+	)
+
+	h.mu.Lock()
+	delete(h.peers, peer.id)
+
+	// Clean up this peer's active subscriptions.
+	if subscribedKeys := h.peerSubs[peer.id]; subscribedKeys != nil {
+		for key := range subscribedKeys {
+			if subs := h.subs[key]; subs != nil {
+				delete(subs, peer.id)
+				if len(subs) == 0 {
+					delete(h.subs, key)
+					if entry, ok := h.nodes[key.nodeID]; ok && entry.peer != peer {
+						unsubNotifies = append(unsubNotifies, struct {
+							node *Peer
+							key  sessionKey
+						}{node: entry.peer, key: key})
+					}
+				}
+			}
+		}
+		delete(h.peerSubs, peer.id)
+	}
+
+	// Remove peer from any pending approval recipient sets.
+	for _, pending := range h.approvals {
+		delete(pending.recipients, peer.id)
+	}
+
+	// If this peer was an online Node, clean up its registry entry, subscriptions, and pending approvals.
+	if nodeID := peer.NodeID(); nodeID != "" {
+		if entry, ok := h.nodes[nodeID]; ok && entry.peer == peer {
+			delete(h.nodes, nodeID)
+
+			// Cancel all unresolved approvals belonging to this disconnected Node.
+			for approvalID, pending := range h.approvals {
+				if pending.nodeID != nodeID {
+					continue
+				}
+				delete(h.approvals, approvalID)
+
+				seen := make(map[string]*Peer)
+				for id, p := range pending.recipients {
+					if p != peer {
+						seen[id] = p
+					}
+				}
+				key := sessionKey{nodeID: nodeID, sessionID: pending.sessionID}
+				for id, p := range h.subs[key] {
+					if p != peer {
+						seen[id] = p
+					}
+				}
+				targets := make([]*Peer, 0, len(seen))
+				for _, p := range seen {
+					targets = append(targets, p)
+				}
+				resolvedEnv, err := protocol.NewEnvelope(protocol.TypeApprovalResolved, protocol.ApprovalResolvedPayload{
+					ApprovalID: approvalID,
+					NodeID:     nodeID,
+					SessionID:  pending.sessionID,
+					ResolvedAt: now,
+					Outcome:    protocol.ApprovalOutcome{Kind: "permission_cancelled"},
+				})
+				if err == nil {
+					resolvedEnv.NodeID = nodeID
+					cancelBroadcasts = append(cancelBroadcasts, struct {
+						env     protocol.Envelope
+						targets []*Peer
+					}{env: resolvedEnv, targets: targets})
+				}
+			}
+
+			// Drop subscription maps targeting the disconnected Node.
+			for key, subs := range h.subs {
+				if key.nodeID != nodeID {
+					continue
+				}
+				for subPeerID := range subs {
+					if set := h.peerSubs[subPeerID]; set != nil {
+						delete(set, key)
+						if len(set) == 0 {
+							delete(h.peerSubs, subPeerID)
+						}
+					}
+				}
+				delete(h.subs, key)
+			}
+
+			env := h.buildPresenceEnvelopeLocked()
+			presenceEnv = &env
+			for _, other := range h.peers {
+				presenceTargets = append(presenceTargets, other)
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	for _, n := range unsubNotifies {
+		fwd, err := protocol.NewEnvelope(protocol.TypeSessionUnsubscribe, protocol.SessionUnsubscribePayload{
+			NodeID:    n.key.nodeID,
+			SessionID: n.key.sessionID,
+		})
+		if err == nil {
+			fwd.NodeID = n.key.nodeID
+			n.node.SendPriority(fwd)
+		}
+	}
+
+	for _, b := range cancelBroadcasts {
+		for _, target := range b.targets {
+			target.SendPriority(b.env)
+		}
+	}
+
+	if presenceEnv != nil {
+		for _, target := range presenceTargets {
+			target.SendDelta(*presenceEnv)
+		}
+	}
+}
+
+func (h *Hub) applyDeltaStatusUpdateLocked(entry *nodeEntry, sessionID string, ops []protocol.TranscriptDeltaOp) {
+	for _, op := range ops {
+		if op.Op != "status_update" {
+			continue
+		}
+		for i := range entry.info.Sessions {
+			if entry.info.Sessions[i].ID == sessionID {
+				if op.Status != "" {
+					entry.info.Sessions[i].Status = op.Status
+				}
+				if op.ActivityState != "" {
+					entry.info.Sessions[i].ActivityState = op.ActivityState
+				}
+				break
+			}
+		}
+		entry.info.RunningSessionCount = countRunningSessions(entry.info.Sessions)
+	}
+}
+
+func (h *Hub) countNodeApprovalsLocked(nodeID string) int {
+	n := 0
+	for _, pending := range h.approvals {
+		if pending.nodeID == nodeID {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *Hub) buildPresenceEnvelopeLocked() protocol.Envelope {
+	entries := make([]protocol.NodePresenceEntry, 0, len(h.nodes))
+	for _, e := range h.nodes {
+		entries = append(entries, protocol.NodePresenceEntry{
+			NodeID:               e.info.NodeID,
+			Name:                 e.info.Name,
+			Kind:                 e.info.Kind,
+			Platform:             e.info.Platform,
+			Online:               e.info.Online,
+			LastSeenAt:           e.info.LastSeenAt,
+			ActiveSessionCount:   e.info.ActiveSessionCount,
+			RunningSessionCount:  e.info.RunningSessionCount,
+			PendingApprovalCount: h.countNodeApprovalsLocked(e.info.NodeID),
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].NodeID < entries[j].NodeID
+	})
+	env, _ := protocol.NewEnvelope(protocol.TypeNodePresence, protocol.NodePresencePayload{
+		Nodes: entries,
+	})
+	return env
+}
+
+func stampSessionNodeID(nodeID string, in []protocol.SessionSummary) []protocol.SessionSummary {
+	out := make([]protocol.SessionSummary, len(in))
+	copy(out, in)
+	for i := range out {
+		out[i].NodeID = nodeID
+	}
+	return out
+}
+
+func countRunningSessions(sessions []protocol.SessionSummary) int {
+	n := 0
+	for _, s := range sessions {
+		if s.Status == "running" || s.Status == "connecting" || s.Status == "needs_permission" || s.Status == "needsPermission" {
+			n++
+		}
+	}
+	return n
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func nonNilSlice[T any](in []T) []T {
+	if in == nil {
+		return []T{}
+	}
+	out := make([]T, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneSlice[T any](in []T) []T {
+	if in == nil {
+		return nil
+	}
+	out := make([]T, len(in))
+	copy(out, in)
+	return out
+}
