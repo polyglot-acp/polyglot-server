@@ -24,6 +24,8 @@ const (
 	TypeNodeInventory = "node.inventory"
 	TypeNodePresence  = "node.presence"
 
+	TypeSessionCreate      = "session.create"
+	TypeSessionConfigSet   = "session.config.set"
 	TypeSessionSubscribe   = "session.subscribe"
 	TypeSessionUnsubscribe = "session.unsubscribe"
 	TypeSessionSnapshot    = "session.snapshot"

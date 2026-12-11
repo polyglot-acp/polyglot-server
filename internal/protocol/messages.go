@@ -7,8 +7,9 @@ import (
 
 // AckPayload confirms receipt/processing of a correlated request envelope.
 type AckPayload struct {
-	OK     bool   `json:"ok"`
-	Detail string `json:"detail,omitempty"`
+	OK      bool            `json:"ok"`
+	Detail  string          `json:"detail,omitempty"`
+	Session *SessionSummary `json:"session,omitempty"`
 }
 
 // ErrorPayload conveys a structured protocol error over the WebSocket stream.
@@ -89,6 +90,25 @@ type SessionSubscribePayload struct {
 type SessionUnsubscribePayload struct {
 	NodeID    string `json:"nodeId,omitempty"`
 	SessionID string `json:"sessionId"`
+}
+
+// SessionCreatePayload mirrors SessionCreateRequest in hub-protocol-v1.schema.json.
+type SessionCreatePayload struct {
+	NodeID                string  `json:"nodeId,omitempty"`
+	ProjectID             *string `json:"projectId,omitempty"`
+	WorkspacePath         *string `json:"workspacePath,omitempty"`
+	AgentID               *string `json:"agentId,omitempty"`
+	Title                 *string `json:"title,omitempty"`
+	Select                bool    `json:"select,omitempty"`
+	CreateFolderIfMissing bool    `json:"createFolderIfMissing,omitempty"`
+}
+
+// SessionConfigSetPayload mirrors SessionConfigSetRequest in hub-protocol-v1.schema.json.
+type SessionConfigSetPayload struct {
+	NodeID    string `json:"nodeId,omitempty"`
+	SessionID string `json:"sessionId"`
+	ConfigID  string `json:"configId"`
+	Value     string `json:"value"`
 }
 
 // TranscriptDeltaOp mirrors TranscriptDeltaOp variants in hub-protocol-v1.schema.json.

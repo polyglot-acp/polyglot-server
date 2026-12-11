@@ -503,3 +503,79 @@ func TestCrossDeviceSessionDispatchAndGuardrails(t *testing.T) {
 		t.Fatalf("expected max_depth_exceeded error, got %+v err=%v", depthErr, err)
 	}
 }
+
+func TestRemoteSessionCreateAndConfigSetRouting(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("Desktop A", auth.RoleDual)
+	_, clientB := th.pairAndDial("Desktop B", auth.RoleDual)
+
+	registerNode(t, nodeA, "node-a", "Desktop A", nil)
+
+	// 1. Client B sends session.create targeting node-a.
+	title := "Created From B"
+	createEnv, _ := protocol.NewEnvelope(protocol.TypeSessionCreate, protocol.SessionCreatePayload{
+		NodeID: "node-a",
+		Title:  &title,
+	})
+	createEnv.NodeID = "node-a"
+	writeEnvelope(t, clientB, createEnv)
+
+	fwdCreate := readUntilType(t, nodeA, protocol.TypeSessionCreate)
+	if fwdCreate.CorrelationID != createEnv.ID {
+		t.Fatalf("forwarded correlationId = %q, want %q", fwdCreate.CorrelationID, createEnv.ID)
+	}
+	gotCreate, err := protocol.DecodePayload[protocol.SessionCreatePayload](fwdCreate)
+	if err != nil || gotCreate.Title == nil || *gotCreate.Title != "Created From B" {
+		t.Fatalf("unexpected forwarded session.create payload: %+v err=%v", gotCreate, err)
+	}
+
+	// Node A replies with correlated ack containing the created SessionSummary.
+	ackEnv, _ := protocol.NewEnvelope(protocol.TypeAck, protocol.AckPayload{
+		OK:     true,
+		Detail: "session_created",
+		Session: &protocol.SessionSummary{
+			ID:      "sess-new-1",
+			NodeID:  "node-a",
+			Title:   "Created From B",
+			AgentID: "agy",
+			Status:  "idle",
+		},
+	})
+	ackEnv.CorrelationID = fwdCreate.CorrelationID
+	ackEnv.NodeID = "node-a"
+	writeEnvelope(t, nodeA, ackEnv)
+
+	gotAck := readUntilType(t, clientB, protocol.TypeAck)
+	if gotAck.CorrelationID != createEnv.ID {
+		t.Fatalf("ack correlationId = %q, want %q", gotAck.CorrelationID, createEnv.ID)
+	}
+	ackPayload, err := protocol.DecodePayload[protocol.AckPayload](gotAck)
+	if err != nil || !ackPayload.OK || ackPayload.Session == nil || ackPayload.Session.ID != "sess-new-1" {
+		t.Fatalf("unexpected ack payload: %+v err=%v", ackPayload, err)
+	}
+
+	// 2. Client B sends session.config.set targeting node-a.
+	cfgEnv, _ := protocol.NewEnvelope(protocol.TypeSessionConfigSet, protocol.SessionConfigSetPayload{
+		NodeID:    "node-a",
+		SessionID: "sess-new-1",
+		ConfigID:  "model",
+		Value:     "gemini-4-neon",
+	})
+	cfgEnv.NodeID = "node-a"
+	writeEnvelope(t, clientB, cfgEnv)
+
+	fwdCfg := readUntilType(t, nodeA, protocol.TypeSessionConfigSet)
+	gotCfg, err := protocol.DecodePayload[protocol.SessionConfigSetPayload](fwdCfg)
+	if err != nil || gotCfg.SessionID != "sess-new-1" || gotCfg.ConfigID != "model" || gotCfg.Value != "gemini-4-neon" {
+		t.Fatalf("unexpected forwarded session.config.set payload: %+v err=%v", gotCfg, err)
+	}
+	cfgAck := protocol.NewAckEnvelope(fwdCfg.CorrelationID, "node-a", "config_updated")
+	writeEnvelope(t, nodeA, cfgAck)
+
+	gotCfgAck := readUntilType(t, clientB, protocol.TypeAck)
+	if gotCfgAck.CorrelationID != cfgEnv.ID {
+		t.Fatalf("config ack correlationId = %q, want %q", gotCfgAck.CorrelationID, cfgEnv.ID)
+	}
+}

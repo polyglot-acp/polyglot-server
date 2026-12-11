@@ -85,12 +85,13 @@ type Hub struct {
 	maxDelegationDepth int
 	peerSeq            atomic.Uint64
 
-	mu        sync.RWMutex
-	peers     map[string]*Peer
-	nodes     map[string]*nodeEntry
-	subs      map[sessionKey]map[string]*Peer
-	peerSubs  map[string]map[sessionKey]struct{}
-	approvals map[string]*pendingApproval
+	mu              sync.RWMutex
+	peers           map[string]*Peer
+	nodes           map[string]*nodeEntry
+	subs            map[sessionKey]map[string]*Peer
+	peerSubs        map[string]map[sessionKey]struct{}
+	approvals       map[string]*pendingApproval
+	pendingRequests map[string]*Peer
 }
 
 // New constructs a ready-to-serve Hub.
@@ -106,6 +107,7 @@ func New(opts ...Option) *Hub {
 		subs:               make(map[sessionKey]map[string]*Peer),
 		peerSubs:           make(map[string]map[sessionKey]struct{}),
 		approvals:          make(map[string]*pendingApproval),
+		pendingRequests:    make(map[string]*Peer),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -224,6 +226,10 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleNodeHeartbeat(peer, env)
 	case protocol.TypeNodeInventory:
 		h.handleNodeInventory(peer, env)
+	case protocol.TypeSessionCreate:
+		h.handleSessionCreate(peer, env)
+	case protocol.TypeSessionConfigSet:
+		h.handleSessionConfigSet(peer, env)
 	case protocol.TypeSessionSubscribe:
 		h.handleSessionSubscribe(peer, env)
 	case protocol.TypeSessionUnsubscribe:
@@ -244,6 +250,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionDispatch(peer, env)
 	case protocol.TypeSendToSessionResult:
 		h.handleSessionDispatchResult(peer, env)
+	case protocol.TypeAck, protocol.TypeError:
+		h.handleCorrelatedReply(peer, env)
 	default:
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "unsupported_type", fmt.Sprintf("unsupported message type %q", env.Type)))
 	}
@@ -426,6 +434,100 @@ func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
 	for _, target := range fanoutTargets {
 		target.SendDelta(out)
 	}
+}
+
+func (h *Hub) handleSessionCreate(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionCreatePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.create requires nodeId"))
+		return
+	}
+
+	h.mu.Lock()
+	entry, ok := h.nodes[targetNodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
+		return
+	}
+	if env.ID != "" {
+		h.pendingRequests[env.ID] = peer
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
+	payload.NodeID = targetNodeID
+	fwd, err := protocol.NewEnvelope(protocol.TypeSessionCreate, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionConfigSet(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionConfigSetPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.ConfigID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.config.set requires nodeId, sessionId, and configId"))
+		return
+	}
+
+	h.mu.Lock()
+	entry, ok := h.nodes[targetNodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
+		return
+	}
+	if env.ID != "" {
+		h.pendingRequests[env.ID] = peer
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
+	payload.NodeID = targetNodeID
+	fwd, err := protocol.NewEnvelope(protocol.TypeSessionConfigSet, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {
+	corr := strings.TrimSpace(env.CorrelationID)
+	if corr == "" {
+		return
+	}
+	h.mu.Lock()
+	target, ok := h.pendingRequests[corr]
+	if ok {
+		delete(h.pendingRequests, corr)
+	}
+	h.mu.Unlock()
+	if !ok || target == nil || target == peer {
+		return
+	}
+	out := env
+	out.Version = protocol.ProtocolVersion
+	if out.NodeID == "" {
+		out.NodeID = peer.NodeID()
+	}
+	target.SendPriority(out)
 }
 
 func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
@@ -971,6 +1073,13 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 
 	h.mu.Lock()
 	delete(h.peers, peer.id)
+
+	// Clean up any correlated request waiters owned by this peer.
+	for reqID, waiter := range h.pendingRequests {
+		if waiter == peer {
+			delete(h.pendingRequests, reqID)
+		}
+	}
 
 	// Clean up this peer's active subscriptions.
 	if subscribedKeys := h.peerSubs[peer.id]; subscribedKeys != nil {
