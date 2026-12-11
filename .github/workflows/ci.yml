@@ -73,3 +73,14 @@ jobs:
           go build -trimpath -ldflags="-s -w" \
             -o "dist/polyglot-server-${GOOS}-${GOARCH}${EXT}" \
             ./cmd/polyglot-server
+
+  dispatch-integration:
+    name: Dispatch Org Integration
+    needs: [test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.POLYGLOT_APP_ID != ''
+    uses: polyglot-acp/.github/.github/workflows/dispatch-integration.yml@main
+    with:
+      app_id: ${{ vars.POLYGLOT_APP_ID }}
+      event_type: server-protocol-updated
+      server_ref: ${{ github.sha }}
+    secrets: inherit
