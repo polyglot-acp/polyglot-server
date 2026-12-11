@@ -86,4 +86,52 @@ func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
 	if nodesResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/nodes status = %d, want 200", nodesResp.StatusCode)
 	}
+
+	// 5. Unauthenticated POST /v1/pairing-codes is rejected.
+	unauthMint, err := http.Post(ts.URL+"/v1/pairing-codes", "application/json", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatalf("POST /v1/pairing-codes (unauth) error = %v", err)
+	}
+	_ = unauthMint.Body.Close()
+	if unauthMint.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("POST /v1/pairing-codes (unauth) status = %d, want 401", unauthMint.StatusCode)
+	}
+
+	// 6. Authenticated device mints a second single-use pairing code and Device B redeems it.
+	mintReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/pairing-codes", bytes.NewReader([]byte(`{"ttlSeconds":120,"label":"second-device"}`)))
+	mintReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	mintReq.Header.Set("Content-Type", "application/json")
+	mintResp, err := http.DefaultClient.Do(mintReq)
+	if err != nil {
+		t.Fatalf("POST /v1/pairing-codes error = %v", err)
+	}
+	defer mintResp.Body.Close()
+	if mintResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/pairing-codes status = %d, want 201", mintResp.StatusCode)
+	}
+	var minted struct {
+		OK          bool   `json:"ok"`
+		PairingCode string `json:"pairingCode"`
+		ExpiresAt   string `json:"expiresAt"`
+	}
+	if err := json.NewDecoder(mintResp.Body).Decode(&minted); err != nil {
+		t.Fatalf("decode minted pairing code: %v", err)
+	}
+	if !minted.OK || minted.PairingCode == "" || minted.ExpiresAt == "" {
+		t.Fatalf("unexpected minted pairing response: %+v", minted)
+	}
+
+	pairBBody, _ := json.Marshal(map[string]any{
+		"pairingCode": minted.PairingCode,
+		"deviceName":  "Desktop B",
+		"role":        auth.RoleDual,
+	})
+	pairBResp, err := http.Post(ts.URL+"/v1/pair", "application/json", bytes.NewReader(pairBBody))
+	if err != nil {
+		t.Fatalf("POST /v1/pair (Desktop B) error = %v", err)
+	}
+	defer pairBResp.Body.Close()
+	if pairBResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/pair (Desktop B) status = %d, want 201", pairBResp.StatusCode)
+	}
 }

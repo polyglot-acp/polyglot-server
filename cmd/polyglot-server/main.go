@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -30,6 +31,11 @@ type pairRequest struct {
 	DeviceName  string `json:"deviceName"`
 	Name        string `json:"name"`
 	Role        string `json:"role"`
+}
+
+type mintPairingCodeRequest struct {
+	TTLSeconds int    `json:"ttlSeconds"`
+	Label      string `json:"label"`
 }
 
 func main() {
@@ -188,6 +194,57 @@ func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string) http.Ha
 			"issuedAt":   device.CreatedAt.UTC().Format(time.RFC3339),
 		})
 	})
+
+	mux.Handle("/v1/pairing-codes", requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+				"ok":    false,
+				"error": "Method not allowed",
+			})
+			return
+		}
+		var req mintPairingCodeRequest
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"ok":    false,
+					"error": "Expected JSON object body",
+				})
+				return
+			}
+		}
+		ttl := auth.DefaultPairingTTL
+		if req.TTLSeconds > 0 {
+			ttl = time.Duration(req.TTLSeconds) * time.Second
+			if ttl < 30*time.Second {
+				ttl = 30 * time.Second
+			}
+			if ttl > 24*time.Hour {
+				ttl = 24 * time.Hour
+			}
+		}
+		label := strings.TrimSpace(req.Label)
+		if label == "" {
+			if device, ok := auth.DeviceFromContext(r.Context()); ok && strings.TrimSpace(device.Name) != "" {
+				label = "issued-by:" + device.Name
+			}
+		}
+		code, err := store.GeneratePairingCode(ttl, label)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"ok":    false,
+				"error": "Failed to generate pairing code",
+			})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"ok":          true,
+			"pairingCode": code.Code,
+			"expiresAt":   code.ExpiresAt.UTC().Format(time.RFC3339),
+			"label":       code.Label,
+		})
+	})))
 
 	mux.Handle("/v1/nodes", requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
