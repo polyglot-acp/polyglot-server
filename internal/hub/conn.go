@@ -16,7 +16,7 @@ const (
 	defaultPriorityBuffer = 64
 	defaultDeltaBuffer    = 256
 	defaultWriteTimeout   = 10 * time.Second
-	defaultMaxMessageSize = 4 << 20 // 4 MiB
+	defaultMaxMessageSize = 16 << 20 // 16 MiB (supports remote image/artifact previews)
 )
 
 // Peer represents one authenticated WebSocket connection to the Hub.

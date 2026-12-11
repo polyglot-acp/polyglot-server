@@ -74,6 +74,16 @@ func WithMaxDelegationDepth(depth int) Option {
 	}
 }
 
+// WithDevLatency injects a synthetic round-trip delay across forwarded Hub
+// frames for local weak-network testing. Zero disables latency injection.
+func WithDevLatency(rtt time.Duration) Option {
+	return func(h *Hub) {
+		if rtt > 0 {
+			h.devLatency = rtt
+		}
+	}
+}
+
 // Hub is the concurrent Milestone 1 C2C WebSocket router, Node presence registry,
 // bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
 // orchestration dispatcher.
@@ -83,6 +93,7 @@ type Hub struct {
 	maxMessageBytes    int64
 	writeTimeout       time.Duration
 	maxDelegationDepth int
+	devLatency         time.Duration
 	peerSeq            atomic.Uint64
 
 	mu              sync.RWMutex
@@ -173,6 +184,18 @@ func (h *Hub) ServeConn(ctx context.Context, ws *websocket.Conn, device auth.Dev
 			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_envelope", err.Error()))
 			continue
 		}
+		if h.devLatency > 0 && env.Type != protocol.TypeNodeHeartbeat {
+			hop := h.devLatency / 2
+			if hop > 0 {
+				timer := time.NewTimer(hop)
+				select {
+				case <-connCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}
 		h.dispatch(peer, env)
 	}
 }
@@ -230,6 +253,20 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionCreate(peer, env)
 	case protocol.TypeSessionConfigSet:
 		h.handleSessionConfigSet(peer, env)
+	case protocol.TypeSessionShell:
+		h.handleSessionShell(peer, env)
+	case protocol.TypeShellHighlight:
+		h.handleShellHighlight(peer, env)
+	case protocol.TypeShellComplete:
+		h.handleShellComplete(peer, env)
+	case protocol.TypeNodeSkillsList:
+		h.handleNodeSkillsList(peer, env)
+	case protocol.TypeNodeFileRead:
+		h.handleNodeFileRead(peer, env)
+	case protocol.TypeNodeFileWrite:
+		h.handleNodeFileWrite(peer, env)
+	case protocol.TypeNodeMcpCall:
+		h.handleNodeMcpCall(peer, env)
 	case protocol.TypeSessionSubscribe:
 		h.handleSessionSubscribe(peer, env)
 	case protocol.TypeSessionUnsubscribe:
@@ -506,6 +543,141 @@ func (h *Hub) handleSessionConfigSet(peer *Peer, env protocol.Envelope) {
 	fwd.NodeID = targetNodeID
 	fwd.CorrelationID = env.ID
 	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) forwardCorrelatedNodeRequest(peer *Peer, env protocol.Envelope, targetNodeID string, msgType string, payload any) {
+	h.mu.Lock()
+	entry, ok := h.nodes[targetNodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
+		return
+	}
+	if env.ID != "" {
+		h.pendingRequests[env.ID] = peer
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
+	fwd, err := protocol.NewEnvelope(msgType, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionShell(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionShellPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.Command) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.shell requires nodeId, sessionId, and command"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionShell, payload)
+}
+
+func (h *Hub) handleShellHighlight(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.ShellHighlightPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "shell.highlight requires nodeId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeShellHighlight, payload)
+}
+
+func (h *Hub) handleShellComplete(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.ShellCompletePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "shell.complete requires nodeId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeShellComplete, payload)
+}
+
+func (h *Hub) handleNodeSkillsList(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeSkillsListPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.skills.list requires nodeId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeSkillsList, payload)
+}
+
+func (h *Hub) handleNodeFileRead(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeFileReadPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.Path) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.file.read requires nodeId and path"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeFileRead, payload)
+}
+
+func (h *Hub) handleNodeFileWrite(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeFileWritePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.Path) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.file.write requires nodeId and path"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeFileWrite, payload)
+}
+
+func (h *Hub) handleNodeMcpCall(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeMcpCallPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	toolName := strings.TrimSpace(payload.ToolName)
+	if targetNodeID == "" || toolName == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.mcp.call requires nodeId and toolName"))
+		return
+	}
+	if len(payload.DelegationChain) >= h.maxDelegationDepth {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "max_depth_exceeded", fmt.Sprintf("delegation depth exceeded limit (%d)", h.maxDelegationDepth)))
+		return
+	}
+	payload.NodeID = targetNodeID
+	payload.ToolName = toolName
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeMcpCall, payload)
 }
 
 func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {

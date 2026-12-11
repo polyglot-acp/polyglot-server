@@ -214,3 +214,60 @@ type SessionDispatchPayload struct {
 	Select          bool     `json:"select,omitempty"`
 	DelegationChain []string `json:"delegationChain,omitempty"`
 }
+
+// SessionShellPayload mirrors SessionShellRequest in hub-protocol-v1.schema.json.
+type SessionShellPayload struct {
+	NodeID          string  `json:"nodeId,omitempty"`
+	SessionID       string  `json:"sessionId"`
+	Command         string  `json:"command"`
+	SharedWithAgent bool    `json:"sharedWithAgent"`
+	WorkspacePath   *string `json:"workspacePath,omitempty"`
+}
+
+// ShellHighlightPayload mirrors ShellHighlightRequest in hub-protocol-v1.schema.json.
+type ShellHighlightPayload struct {
+	NodeID        string  `json:"nodeId,omitempty"`
+	Command       string  `json:"command"`
+	WorkspacePath *string `json:"workspacePath,omitempty"`
+}
+
+// ShellCompletePayload mirrors ShellCompleteRequest in hub-protocol-v1.schema.json.
+type ShellCompletePayload struct {
+	NodeID        string  `json:"nodeId,omitempty"`
+	Command       string  `json:"command"`
+	CursorOffset  int     `json:"cursorOffset"`
+	WorkspacePath *string `json:"workspacePath,omitempty"`
+}
+
+// NodeSkillsListPayload mirrors NodeSkillsListRequest in hub-protocol-v1.schema.json.
+type NodeSkillsListPayload struct {
+	NodeID        string  `json:"nodeId,omitempty"`
+	WorkspacePath *string `json:"workspacePath,omitempty"`
+	AgentID       *string `json:"agentId,omitempty"`
+}
+
+// NodeFileReadPayload mirrors NodeFileReadRequest in hub-protocol-v1.schema.json.
+type NodeFileReadPayload struct {
+	NodeID        string  `json:"nodeId,omitempty"`
+	Path          string  `json:"path"`
+	WorkspacePath *string `json:"workspacePath,omitempty"`
+	MaxBytes      int     `json:"maxBytes,omitempty"`
+}
+
+// NodeFileWritePayload mirrors NodeFileWriteRequest in hub-protocol-v1.schema.json.
+type NodeFileWritePayload struct {
+	NodeID        string  `json:"nodeId,omitempty"`
+	Path          string  `json:"path"`
+	WorkspacePath *string `json:"workspacePath,omitempty"`
+	Text          string  `json:"text"`
+}
+
+// NodeMcpCallPayload mirrors NodeMcpCallRequest in hub-protocol-v1.schema.json.
+type NodeMcpCallPayload struct {
+	NodeID          string         `json:"nodeId,omitempty"`
+	ToolName        string         `json:"toolName"`
+	Args            map[string]any `json:"args,omitempty"`
+	CallerNodeID    *string        `json:"callerNodeId,omitempty"`
+	CallerSessionID *string        `json:"callerSessionId,omitempty"`
+	DelegationChain []string       `json:"delegationChain,omitempty"`
+}

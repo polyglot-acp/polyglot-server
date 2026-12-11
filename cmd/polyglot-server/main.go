@@ -43,6 +43,7 @@ func main() {
 	dataDir := flag.String("data-dir", defaultDataDir(), "Directory for persisted device tokens and server state")
 	pair := flag.Bool("pair", false, "Mint and print a short-lived single-use pairing code on startup")
 	pairTTL := flag.Duration("pair-ttl", auth.DefaultPairingTTL, "Lifetime of the startup pairing code when --pair is set")
+	devLatency := flag.Duration("dev-latency", 0, "Optional synthetic RTT delay (e.g. 500ms) for local weak-network testing")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -63,7 +64,12 @@ func main() {
 		fmt.Printf("Redeem via: POST http://%s/v1/pair {\"pairingCode\":%q,\"deviceName\":\"My Device\",\"role\":\"dual\"}\n", *addr, code.Code)
 	}
 
-	h := hub.New(hub.WithLogger(logger))
+	opts := []hub.Option{hub.WithLogger(logger)}
+	if *devLatency > 0 {
+		logger.Warn("dev latency injection enabled", "rtt", devLatency.String())
+		opts = append(opts, hub.WithDevLatency(*devLatency))
+	}
+	h := hub.New(opts...)
 	handler := newHTTPHandler(store, h, version)
 
 	srv := &http.Server{
