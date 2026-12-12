@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/backend"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
@@ -44,6 +45,12 @@ func main() {
 	pair := flag.Bool("pair", false, "Mint and print a short-lived single-use pairing code on startup")
 	pairTTL := flag.Duration("pair-ttl", auth.DefaultPairingTTL, "Lifetime of the startup pairing code when --pair is set")
 	devLatency := flag.Duration("dev-latency", 0, "Optional synthetic RTT delay (e.g. 500ms) for local weak-network testing")
+	acpdUDS := flag.String("acpd-uds", "", "AF_UNIX socket path for local polyglot-acpd daemon (preferred)")
+	acpdWS := flag.String("acpd-ws", "", "Fallback loopback WebSocket URL for local polyglot-acpd daemon (e.g. ws://127.0.0.1:4789)")
+	acpdBin := flag.String("acpd-bin", "", "Optional path to polyglot-acpd binary to auto-spawn and supervise as a managed UDS sidecar")
+	acpdProvidersDir := flag.String("acpd-providers-dir", "", "Optional providers directory forwarded to managed polyglot-acpd (--providers-dir)")
+	acpdNodeID := flag.String("acpd-node-id", "acpd-server", "Node ID for local polyglot-acpd backend")
+	acpdNodeName := flag.String("acpd-node-name", "Server ACP Daemon", "Display name for local polyglot-acpd backend")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -70,7 +77,17 @@ func main() {
 		opts = append(opts, hub.WithDevLatency(*devLatency))
 	}
 	h := hub.New(opts...)
-	handler := newHTTPHandler(store, h, version)
+	acpdBridge := backend.NewBridge(backend.Config{
+		UDSPath:      *acpdUDS,
+		WSURL:        *acpdWS,
+		BinaryPath:   *acpdBin,
+		ProvidersDir: *acpdProvidersDir,
+		DataDir:      *dataDir,
+		NodeID:       *acpdNodeID,
+		NodeName:     *acpdNodeName,
+		Logger:       logger,
+	}, h)
+	handler := newHTTPHandler(store, h, version, acpdBridge)
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -87,6 +104,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if err := acpdBridge.Start(ctx); err != nil {
+		logger.Error("failed to start polyglot-acpd backend bridge", "err", err)
+		os.Exit(1)
+	}
+	defer acpdBridge.Close()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -120,7 +143,7 @@ func main() {
 	}
 }
 
-func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string) http.Handler {
+func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string, acpdBridge *backend.Bridge) http.Handler {
 	mux := http.NewServeMux()
 	requireAuth := auth.RequireBearer(store)
 
@@ -132,13 +155,17 @@ func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string) http.Ha
 			})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"ok":              true,
 			"service":         "polyglot-server",
 			"version":         serverVersion,
 			"protocolVersion": protocol.ProtocolVersion,
 			"onlineNodes":     len(h.ListNodes()),
-		})
+		}
+		if acpdBridge != nil {
+			resp["acpdBackend"] = acpdBridge.Status()
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 
 	mux.HandleFunc("/v1/pair", func(w http.ResponseWriter, r *http.Request) {

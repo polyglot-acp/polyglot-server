@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0-pre.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Vet & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify, vet, and test
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+
+  build-and-publish:
+    name: Cross-compile & Publish GitHub Release
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build static binaries (CGO_ENABLED=0)
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TARGETS=(
+            "linux amd64 "
+            "linux arm64 "
+            "darwin arm64 "
+            "darwin amd64 "
+            "windows amd64 .exe"
+          )
+          for entry in "${TARGETS[@]}"; do
+            read -r goos goarch ext <<< "$entry"
+            out="dist/polyglot-server-${TAG_NAME}-${goos}-${goarch}${ext}"
+            echo "Building ${out} ..."
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w -X main.version=${TAG_NAME}" \
+              -o "$out" ./cmd/polyglot-server
+          done
+          (
+            cd dist
+            sha256sum * > SHA256SUMS.txt
+          )
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          IS_PRERELEASE=""
+          if [[ "$TAG_NAME" == *-* ]]; then
+            IS_PRERELEASE="--prerelease"
+          fi
+          cat > release_notes.md <<EOF
+          ## polyglot-server ${TAG_NAME}
+
+          Self-hosted Polyglot Hub / Relay / C2S static binaries (\`CGO_ENABLED=0\`).
+          For C2S headless agent execution, pair with a matching \`polyglot-acpd\` daemon release.
+          EOF
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            gh release create "$TAG_NAME" dist/* \
+              --title "polyglot-server ${TAG_NAME}" \
+              --notes-file release_notes.md \
+              $IS_PRERELEASE
+          fi

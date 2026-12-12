@@ -22,7 +22,7 @@ func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
 	h := hub.New()
 	defer h.Close()
 
-	ts := httptest.NewServer(newHTTPHandler(store, h, "0.1.0-test"))
+	ts := httptest.NewServer(newHTTPHandler(store, h, "0.1.0-test", nil))
 	defer ts.Close()
 
 	// 1. Health endpoint responds cleanly.

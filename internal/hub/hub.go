@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
@@ -96,13 +95,15 @@ type Hub struct {
 	devLatency         time.Duration
 	peerSeq            atomic.Uint64
 
-	mu              sync.RWMutex
-	peers           map[string]*Peer
-	nodes           map[string]*nodeEntry
-	subs            map[sessionKey]map[string]*Peer
-	peerSubs        map[string]map[sessionKey]struct{}
-	approvals       map[string]*pendingApproval
-	pendingRequests map[string]*Peer
+	mu                sync.RWMutex
+	peers             map[string]*Peer
+	nodes             map[string]*nodeEntry
+	subs              map[sessionKey]map[string]*Peer
+	peerSubs          map[string]map[sessionKey]struct{}
+	approvals         map[string]*pendingApproval
+	pendingRequests   map[string]*Peer
+	deltaCache        map[sessionKey]*deltaRing
+	promptIdempotency *idempotencyWindow
 }
 
 // New constructs a ready-to-serve Hub.
@@ -119,6 +120,8 @@ func New(opts ...Option) *Hub {
 		peerSubs:           make(map[string]map[sessionKey]struct{}),
 		approvals:          make(map[string]*pendingApproval),
 		pendingRequests:    make(map[string]*Peer),
+		deltaCache:         make(map[sessionKey]*deltaRing),
+		promptIdempotency:  newIdempotencyWindow(defaultIdempotencyCap),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -153,11 +156,15 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 // ServeConn runs the read/write lifecycle for an established WebSocket connection.
 func (h *Hub) ServeConn(ctx context.Context, ws *websocket.Conn, device auth.DeviceRecord) {
-	ws.SetReadLimit(h.maxMessageBytes)
+	h.ServeTransport(ctx, newWSTransport(ws, h.maxMessageBytes), device)
+}
 
+// ServeTransport runs the Hub read/write lifecycle over any FrameTransport
+// (WebSocket for remote devices, AF_UNIX UDS or loopback WS for local polyglot-acpd).
+func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, device auth.DeviceRecord) {
 	connCtx, cancel := context.WithCancel(ctx)
 	peerID := fmt.Sprintf("peer_%d", h.peerSeq.Add(1))
-	peer := newPeer(peerID, device, ws, cancel, h.writeTimeout)
+	peer := newPeer(peerID, device, transport, cancel, h.writeTimeout)
 
 	h.mu.Lock()
 	h.peers[peer.id] = peer
@@ -176,8 +183,8 @@ func (h *Hub) ServeConn(ctx context.Context, ws *websocket.Conn, device auth.Dev
 	}()
 
 	for {
-		var env protocol.Envelope
-		if err := wsjson.Read(connCtx, ws, &env); err != nil {
+		env, err := transport.ReadEnvelope(connCtx)
+		if err != nil {
 			return
 		}
 		if err := env.Validate(); err != nil {
@@ -720,6 +727,8 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 
 	var nodePeer *Peer
 	var pendingToReplay []protocol.Envelope
+	var cacheStatus replayStatus
+	var cachedDeltas []protocol.Envelope
 
 	h.mu.Lock()
 	entry, ok := h.nodes[nodeID]
@@ -740,6 +749,10 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	}
 	h.peerSubs[peer.id][key] = struct{}{}
 
+	if payload.FromSeq != nil {
+		cacheStatus, cachedDeltas = h.deltaCache[key].ReplaySince(*payload.FromSeq)
+	}
+
 	// Replay any active pending approvals for this session so late-joining clients can decide.
 	for _, pending := range h.approvals {
 		if pending.nodeID == nodeID && pending.sessionID == sessionID {
@@ -752,6 +765,21 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 		}
 	}
 	h.mu.Unlock()
+
+	if payload.FromSeq != nil && (cacheStatus == replayUpToDate || cacheStatus == replayDeltas) {
+		detail := "up_to_date"
+		if cacheStatus == replayDeltas {
+			detail = "replayed"
+		}
+		peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, detail))
+		for _, missed := range cachedDeltas {
+			peer.SendPriority(missed)
+		}
+		for _, replay := range pendingToReplay {
+			peer.SendPriority(replay)
+		}
+		return
+	}
 
 	peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "subscribed"))
 
@@ -834,6 +862,16 @@ func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
 	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
 	var targets []*Peer
 
+	out := env
+	out.Version = protocol.ProtocolVersion
+	out.NodeID = nodeID
+	if out.ID == "" {
+		out.ID = protocol.NewMessageID()
+	}
+	if out.Timestamp.IsZero() {
+		out.Timestamp = h.now().UTC()
+	}
+
 	h.mu.Lock()
 	entry, ok := h.nodes[nodeID]
 	if !ok || entry.peer != peer {
@@ -844,22 +882,21 @@ func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
 	entry.info.LastSeenAt = h.now().UTC()
 	h.applyDeltaStatusUpdateLocked(entry, sessionID, payload.Ops)
 
+	if payload.Seq > 0 {
+		ring := h.deltaCache[key]
+		if ring == nil {
+			ring = newDeltaRing(defaultDeltaRingCap)
+			h.deltaCache[key] = ring
+		}
+		ring.Record(payload.Seq, out)
+	}
+
 	for _, sub := range h.subs[key] {
 		if sub != peer {
 			targets = append(targets, sub)
 		}
 	}
 	h.mu.Unlock()
-
-	out := env
-	out.Version = protocol.ProtocolVersion
-	out.NodeID = nodeID
-	if out.ID == "" {
-		out.ID = protocol.NewMessageID()
-	}
-	if out.Timestamp.IsZero() {
-		out.Timestamp = h.now().UTC()
-	}
 
 	for _, sub := range targets {
 		sub.SendDelta(out)
@@ -928,13 +965,23 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 		return
 	}
 
-	h.mu.RLock()
+	h.mu.Lock()
 	entry, ok := h.nodes[nodeID]
-	h.mu.RUnlock()
 	if !ok {
+		h.mu.Unlock()
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", nodeID)))
 		return
 	}
+	if cmid := strings.TrimSpace(payload.ClientMessageID); cmid != "" {
+		dedupKey := nodeID + ":" + sessionID + ":" + cmid
+		if !h.promptIdempotency.CheckAndRecord(dedupKey) {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "duplicate_ignored"))
+			return
+		}
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
 
 	// Stamp server-verified sender provenance.
 	payload.NodeID = nodeID
@@ -950,7 +997,7 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 	fwd.NodeID = nodeID
 	fwd.CorrelationID = env.ID
 
-	entry.peer.SendPriority(fwd)
+	nodePeer.SendPriority(fwd)
 }
 
 func (h *Hub) handlePromptCancel(peer *Peer, env protocol.Envelope) {
@@ -1335,6 +1382,13 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 					}
 				}
 				delete(h.subs, key)
+			}
+
+			// Drop cached delta rings belonging to the disconnected Node.
+			for key := range h.deltaCache {
+				if key.nodeID == nodeID {
+					delete(h.deltaCache, key)
+				}
 			}
 
 			env := h.buildPresenceEnvelopeLocked()

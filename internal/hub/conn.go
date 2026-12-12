@@ -19,13 +19,54 @@ const (
 	defaultMaxMessageSize = 16 << 20 // 16 MiB (supports remote image/artifact previews)
 )
 
-// Peer represents one authenticated WebSocket connection to the Hub.
+// FrameTransport abstracts the bidirectional Envelope wire stream underlying a Hub Peer.
+// Remote clients/nodes use WebSocket (`wsTransport`), while a local `polyglot-acpd`
+// daemon connects over UDS (NDJSON over AF_UNIX) or loopback WebSocket via the exact
+// same Node/Hub Protocol v1 interface.
+type FrameTransport interface {
+	ReadEnvelope(ctx context.Context) (protocol.Envelope, error)
+	WriteEnvelope(ctx context.Context, env protocol.Envelope) error
+	Close(reason string) error
+}
+
+type wsTransport struct {
+	ws *websocket.Conn
+}
+
+func newWSTransport(ws *websocket.Conn, maxMessageBytes int64) *wsTransport {
+	ws.SetReadLimit(maxMessageBytes)
+	return &wsTransport{ws: ws}
+}
+
+func (t *wsTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, error) {
+	var env protocol.Envelope
+	err := wsjson.Read(ctx, t.ws, &env)
+	return env, err
+}
+
+func (t *wsTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
+	return wsjson.Write(ctx, t.ws, env)
+}
+
+func (t *wsTransport) Close(reason string) error {
+	return t.closeWithStatus(websocket.StatusNormalClosure, reason)
+}
+
+func (t *wsTransport) closeWithStatus(code websocket.StatusCode, reason string) error {
+	if t.ws == nil {
+		return nil
+	}
+	_ = t.ws.Close(code, reason)
+	return t.ws.CloseNow()
+}
+
+// Peer represents one authenticated Node or Client connection to the Hub.
 // It maintains separate bounded priority and delta channels so high-volume
 // transcript delta bursts can never stall approvals, prompts, or heartbeats.
 type Peer struct {
 	id           string
 	device       auth.DeviceRecord
-	ws           *websocket.Conn
+	transport    FrameTransport
 	priorityCh   chan protocol.Envelope
 	deltaCh      chan protocol.Envelope
 	done         chan struct{}
@@ -37,14 +78,14 @@ type Peer struct {
 	nodeID string
 }
 
-func newPeer(id string, device auth.DeviceRecord, ws *websocket.Conn, cancel context.CancelFunc, writeTimeout time.Duration) *Peer {
+func newPeer(id string, device auth.DeviceRecord, transport FrameTransport, cancel context.CancelFunc, writeTimeout time.Duration) *Peer {
 	if writeTimeout <= 0 {
 		writeTimeout = defaultWriteTimeout
 	}
 	return &Peer{
 		id:           id,
 		device:       device,
-		ws:           ws,
+		transport:    transport,
 		priorityCh:   make(chan protocol.Envelope, defaultPriorityBuffer),
 		deltaCh:      make(chan protocol.Envelope, defaultDeltaBuffer),
 		done:         make(chan struct{}),
@@ -114,7 +155,7 @@ func (p *Peer) SendDelta(env protocol.Envelope) bool {
 	}
 }
 
-// Close terminates the peer's loops and underlying WebSocket connection.
+// Close terminates the peer's loops and underlying transport connection.
 func (p *Peer) Close() {
 	p.closeWithStatus(websocket.StatusNormalClosure, "closing")
 }
@@ -125,9 +166,12 @@ func (p *Peer) closeWithStatus(code websocket.StatusCode, reason string) {
 		if p.cancel != nil {
 			p.cancel()
 		}
-		if p.ws != nil {
-			_ = p.ws.Close(code, reason)
-			_ = p.ws.CloseNow()
+		if p.transport != nil {
+			if wst, ok := p.transport.(*wsTransport); ok {
+				_ = wst.closeWithStatus(code, reason)
+			} else {
+				_ = p.transport.Close(reason)
+			}
 		}
 	})
 }
@@ -169,7 +213,7 @@ func (p *Peer) writeFrame(ctx context.Context, env protocol.Envelope) bool {
 	wctx, cancel := context.WithTimeout(ctx, p.writeTimeout)
 	defer cancel()
 
-	if err := wsjson.Write(wctx, p.ws, env); err != nil {
+	if err := p.transport.WriteEnvelope(wctx, env); err != nil {
 		p.Close()
 		return false
 	}
