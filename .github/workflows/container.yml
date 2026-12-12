@@ -1,0 +1,228 @@
+name: Container Images (GHCR)
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  verify:
+    name: Verify Go Build & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & Test
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+
+  image-relay:
+    name: Build & Publish GHCR (relay)
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags & version
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER="$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAGS=()
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+            PRIMARY_TAG="${VER}-relay"
+            TAGS+=("${IMAGE_LOWER}:${VER}-relay")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}-relay")
+            if [[ "${VER}" != *-* ]]; then
+              TAGS+=("${IMAGE_LOWER}:relay")
+              TAGS+=("${IMAGE_LOWER}:latest-relay")
+            fi
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            VER="main-${SHORT_SHA}"
+            PRIMARY_TAG="sha-${SHORT_SHA}-relay"
+            TAGS+=("${IMAGE_LOWER}:relay")
+            TAGS+=("${IMAGE_LOWER}:main-relay")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}-relay")
+          else
+            VER="pr-${SHORT_SHA}"
+            PRIMARY_TAG="pr-${SHORT_SHA}-relay"
+            TAGS+=("${IMAGE_LOWER}:pr-${SHORT_SHA}-relay")
+          fi
+
+          {
+            echo "image_lower=${IMAGE_LOWER}"
+            echo "version=${VER}"
+            echo "primary_tag=${PRIMARY_TAG}"
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push relay image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: relay
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.tags.outputs.version }}
+          cache-from: type=gha,scope=relay
+          cache-to: type=gha,mode=max,scope=relay
+
+      - name: Smoke test relay container (PR)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="${{ steps.tags.outputs.image_lower }}:${{ steps.tags.outputs.primary_tag }}"
+          CID="$(docker run -d -p 127.0.0.1:18787:8787 "${IMG}" --addr 0.0.0.0:8787 --data-dir /data --pair-if-empty)"
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:18787/v1/health | jq -e '.ok == true' >/dev/null 2>&1; then
+              curl -sf http://127.0.0.1:18787/v1/health
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs "${CID}"
+          exit 1
+
+  image-c2s:
+    name: Build & Publish GHCR (c2s with polyglot-acpd)
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags & version
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER="$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAGS=()
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+            PRIMARY_TAG="${VER}-c2s"
+            TAGS+=("${IMAGE_LOWER}:${VER}-c2s")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}-c2s")
+            if [[ "${VER}" != *-* ]]; then
+              TAGS+=("${IMAGE_LOWER}:c2s")
+              TAGS+=("${IMAGE_LOWER}:latest-c2s")
+            fi
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            VER="main-${SHORT_SHA}"
+            PRIMARY_TAG="sha-${SHORT_SHA}-c2s"
+            TAGS+=("${IMAGE_LOWER}:c2s")
+            TAGS+=("${IMAGE_LOWER}:main-c2s")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}-c2s")
+          else
+            VER="pr-${SHORT_SHA}"
+            PRIMARY_TAG="pr-${SHORT_SHA}-c2s"
+            TAGS+=("${IMAGE_LOWER}:pr-${SHORT_SHA}-c2s")
+          fi
+
+          {
+            echo "image_lower=${IMAGE_LOWER}"
+            echo "version=${VER}"
+            echo "primary_tag=${PRIMARY_TAG}"
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push c2s image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: c2s
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.tags.outputs.version }}
+          cache-from: type=gha,scope=c2s
+          cache-to: type=gha,mode=max,scope=c2s
+
+      - name: Smoke test c2s container (PR)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="${{ steps.tags.outputs.image_lower }}:${{ steps.tags.outputs.primary_tag }}"
+          CID="$(docker run -d -p 127.0.0.1:18788:8787 "${IMG}")"
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18788/v1/health | jq -e '.ok == true and .acpdBackend.connected == true' >/dev/null 2>&1; then
+              curl -sf http://127.0.0.1:18788/v1/health
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs "${CID}"
+          exit 1

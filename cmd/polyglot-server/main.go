@@ -43,7 +43,8 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8787", "TCP listen address (loopback by default)")
 	dataDir := flag.String("data-dir", defaultDataDir(), "Directory for persisted device tokens and server state")
 	pair := flag.Bool("pair", false, "Mint and print a short-lived single-use pairing code on startup")
-	pairTTL := flag.Duration("pair-ttl", auth.DefaultPairingTTL, "Lifetime of the startup pairing code when --pair is set")
+	pairIfEmpty := flag.Bool("pair-if-empty", false, "Mint and print a startup pairing code only when no active paired devices exist")
+	pairTTL := flag.Duration("pair-ttl", auth.DefaultPairingTTL, "Lifetime of the startup pairing code when --pair or --pair-if-empty triggers")
 	devLatency := flag.Duration("dev-latency", 0, "Optional synthetic RTT delay (e.g. 500ms) for local weak-network testing")
 	acpdUDS := flag.String("acpd-uds", "", "AF_UNIX socket path for local polyglot-acpd daemon (preferred)")
 	acpdWS := flag.String("acpd-ws", "", "Fallback loopback WebSocket URL for local polyglot-acpd daemon (e.g. ws://127.0.0.1:4789)")
@@ -61,8 +62,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	if *pair {
-		code, err := store.GeneratePairingCode(*pairTTL, "startup")
+	if shouldMintStartupPairingCode(store, *pair, *pairIfEmpty) {
+		label := "startup"
+		if !*pair && *pairIfEmpty {
+			label = "bootstrap"
+		}
+		code, err := store.GeneratePairingCode(*pairTTL, label)
 		if err != nil {
 			logger.Error("failed to generate pairing code", "err", err)
 			os.Exit(1)
@@ -304,6 +309,21 @@ func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string, acpdBri
 	})
 
 	return mux
+}
+
+func shouldMintStartupPairingCode(store *auth.Store, pair, pairIfEmpty bool) bool {
+	if pair {
+		return true
+	}
+	if !pairIfEmpty || store == nil {
+		return false
+	}
+	for _, dev := range store.ListDevices() {
+		if !dev.IsRevoked() {
+			return false
+		}
+	}
+	return true
 }
 
 func defaultDataDir() string {

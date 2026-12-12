@@ -2,7 +2,7 @@
 
 A self-hostable **Go** Hub, Relay, and Sync server for the Polyglot ecosystem — designed for single-static-binary deployment (`CGO_ENABLED=0` across `linux/amd64`, `linux/arm64`, `darwin`, `windows`), private-network security (optional Tailscale `tsnet` + TLS/ACME), pluggable server/cloud storage, and zero raw ACP coupling.
 
-> See [docs/architecture.md](docs/architecture.md), [`polyglot-client` ADR 0005](https://github.com/polyglot-acp/polyglot-client/blob/main/docs/adr/0005-polyglot-server-and-rust-acpd.md), and [`polyglot-acpd`](https://github.com/polyglot-acp/polyglot-acpd).
+> See [docs/architecture.md](docs/architecture.md), [ADR 0001](docs/adr/0001-control-plane-and-cloud-execution-decoupling.md), [`polyglot-client` ADR 0005](https://github.com/polyglot-acp/polyglot-client/blob/main/docs/adr/0005-polyglot-server-and-rust-acpd.md), and [`polyglot-acpd`](https://github.com/polyglot-acp/polyglot-acpd).
 
 ## Milestones
 
@@ -34,6 +34,26 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/polyglot-server ./cmd/p
 
 # Run tests
 go vet ./... && go test -count=1 ./...
+```
+
+### Container Images (GHCR)
+
+Two flavors are published to `ghcr.io/polyglot-acp/polyglot-server`:
+
+- **`relay`** (`FROM scratch`, `linux/amd64` + `linux/arm64`): ultra-minimal C2C Relay & pure Control Plane (`ghcr.io/polyglot-acp/polyglot-server:relay`).
+- **`c2s`** (`FROM ubuntu:24.04`, `linux/amd64`): includes SHA256-verified `polyglot-acpd` pinned in [`acpd-daemon.lock.json`](acpd-daemon.lock.json) (`ghcr.io/polyglot-acp/polyglot-server:c2s`).
+
+```bash
+# Run C2C relay with automatic first-boot bootstrap pairing code
+docker run -d --name polyglot-server \
+  -p 127.0.0.1:8787:8787 \
+  -v polyglot-data:/data \
+  ghcr.io/polyglot-acp/polyglot-server:relay \
+  --addr 0.0.0.0:8787 --data-dir /data --pair-if-empty
+
+# Build locally (relay by default, or --target c2s)
+docker build -t polyglot-server:relay .
+docker build --target c2s -t polyglot-server:c2s .
 ```
 
 ### HTTP & WebSocket Endpoints (v1)

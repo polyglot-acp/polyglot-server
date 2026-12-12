@@ -135,3 +135,42 @@ func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
 		t.Fatalf("POST /v1/pair (Desktop B) status = %d, want 201", pairBResp.StatusCode)
 	}
 }
+
+func TestShouldMintStartupPairingCode(t *testing.T) {
+	t.Parallel()
+
+	store, err := auth.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("auth.Open() error = %v", err)
+	}
+
+	if shouldMintStartupPairingCode(store, false, false) {
+		t.Fatalf("expected false when neither flag is set")
+	}
+	if !shouldMintStartupPairingCode(store, false, true) {
+		t.Fatalf("expected true when --pair-if-empty is set on empty store")
+	}
+
+	code, err := store.GeneratePairingCode(time.Minute, "test")
+	if err != nil {
+		t.Fatalf("GeneratePairingCode() error = %v", err)
+	}
+	dev, _, err := store.RedeemPairingCode(code.Code, "Primary", auth.RoleDual)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode() error = %v", err)
+	}
+
+	if shouldMintStartupPairingCode(store, false, true) {
+		t.Fatalf("expected false when active device exists and only --pair-if-empty is set")
+	}
+	if !shouldMintStartupPairingCode(store, true, false) {
+		t.Fatalf("expected true when --pair is explicitly set")
+	}
+
+	if err := store.RevokeDevice(dev.ID); err != nil {
+		t.Fatalf("RevokeDevice() error = %v", err)
+	}
+	if !shouldMintStartupPairingCode(store, false, true) {
+		t.Fatalf("expected true when all existing devices are revoked")
+	}
+}
