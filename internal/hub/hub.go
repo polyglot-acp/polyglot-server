@@ -83,6 +83,18 @@ func WithDevLatency(rtt time.Duration) Option {
 	}
 }
 
+// WithKeepalive configures the transport-level WebSocket Ping interval and Pong
+// timeout used to keep NAT/proxy C2C connections alive and evict dead peers.
+// Passing interval <= 0 disables periodic server-initiated pings.
+func WithKeepalive(interval, timeout time.Duration) Option {
+	return func(h *Hub) {
+		h.keepaliveInterval = interval
+		if timeout > 0 {
+			h.keepaliveTimeout = timeout
+		}
+	}
+}
+
 // Hub is the concurrent Milestone 1 C2C WebSocket router, Node presence registry,
 // bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
 // orchestration dispatcher.
@@ -91,6 +103,8 @@ type Hub struct {
 	now                func() time.Time
 	maxMessageBytes    int64
 	writeTimeout       time.Duration
+	keepaliveInterval  time.Duration
+	keepaliveTimeout   time.Duration
 	maxDelegationDepth int
 	devLatency         time.Duration
 	peerSeq            atomic.Uint64
@@ -113,6 +127,8 @@ func New(opts ...Option) *Hub {
 		now:                func() time.Time { return time.Now().UTC() },
 		maxMessageBytes:    defaultMaxMessageSize,
 		writeTimeout:       defaultWriteTimeout,
+		keepaliveInterval:  defaultKeepaliveInterval,
+		keepaliveTimeout:   defaultKeepaliveTimeout,
 		maxDelegationDepth: DefaultMaxDelegationDepth,
 		peers:              make(map[string]*Peer),
 		nodes:              make(map[string]*nodeEntry),
@@ -176,10 +192,17 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 		peer.writeLoop(connCtx)
 	}()
 
+	keepaliveDone := make(chan struct{})
+	go func() {
+		defer close(keepaliveDone)
+		peer.keepaliveLoop(connCtx, h.keepaliveInterval, h.keepaliveTimeout)
+	}()
+
 	defer func() {
 		h.unregisterPeer(peer)
 		peer.Close()
 		<-writerDone
+		<-keepaliveDone
 	}()
 
 	for {

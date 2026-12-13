@@ -764,3 +764,144 @@ func TestDevLatencyInjection(t *testing.T) {
 		t.Fatalf("expected synthetic RTT >= 75ms, got %v", elapsed)
 	}
 }
+
+type blockingPingTransport struct {
+	readCh  chan protocol.Envelope
+	pingCh  chan struct{}
+	closed  chan struct{}
+	closeMu sync.Mutex
+	isClose bool
+}
+
+func newBlockingPingTransport() *blockingPingTransport {
+	return &blockingPingTransport{
+		readCh: make(chan protocol.Envelope, 4),
+		pingCh: make(chan struct{}, 4),
+		closed: make(chan struct{}),
+	}
+}
+
+func (b *blockingPingTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, error) {
+	select {
+	case <-ctx.Done():
+		return protocol.Envelope{}, ctx.Err()
+	case <-b.closed:
+		return protocol.Envelope{}, context.Canceled
+	case env := <-b.readCh:
+		return env, nil
+	}
+}
+
+func (b *blockingPingTransport) WriteEnvelope(_ context.Context, _ protocol.Envelope) error {
+	return nil
+}
+
+func (b *blockingPingTransport) Ping(ctx context.Context) error {
+	select {
+	case b.pingCh <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (b *blockingPingTransport) Close(_ string) error {
+	b.closeMu.Lock()
+	defer b.closeMu.Unlock()
+	if !b.isClose {
+		b.isClose = true
+		close(b.closed)
+	}
+	return nil
+}
+
+func TestHubKeepaliveKeepsHealthyPeerAlive(t *testing.T) {
+	t.Parallel()
+	th := newTestHarness(t, hub.WithKeepalive(40*time.Millisecond, 250*time.Millisecond))
+	_, nodeWS := th.pairAndDial("NodeKeepalive", "dual")
+
+	registerNode(t, nodeWS, "node-ka", "Keepalive Node", nil)
+
+	// Keep the client read loop active (coder/websocket processes Ping/Pong inside Read).
+	readerErr := make(chan error, 1)
+	hbReplies := make(chan protocol.Envelope, 4)
+	readCtx, stopReader := context.WithCancel(context.Background())
+	defer stopReader()
+	go func() {
+		for {
+			var env protocol.Envelope
+			if err := wsjson.Read(readCtx, nodeWS, &env); err != nil {
+				readerErr <- err
+				return
+			}
+			if env.Type == protocol.TypeNodeHeartbeat {
+				hbReplies <- env
+			}
+		}
+	}()
+
+	// Wait across multiple 40ms ping intervals — healthy peer must stay registered & responsive.
+	time.Sleep(160 * time.Millisecond)
+
+	hb, _ := protocol.NewEnvelope(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
+		NodeID: "node-ka",
+		Status: "online",
+	})
+	writeEnvelope(t, nodeWS, hb)
+
+	select {
+	case reply := <-hbReplies:
+		if reply.CorrelationID != hb.ID {
+			t.Fatalf("heartbeat reply correlationId = %q, want %q", reply.CorrelationID, hb.ID)
+		}
+	case err := <-readerErr:
+		t.Fatalf("healthy peer disconnected prematurely during keepalive: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for heartbeat reply")
+	}
+
+	if _, online := th.hub.FindNode("node-ka"); !online {
+		t.Fatal("expected node-ka to remain online across keepalive cycles")
+	}
+}
+
+func TestHubKeepaliveEvictsUnresponsivePeer(t *testing.T) {
+	t.Parallel()
+	h := hub.New(hub.WithKeepalive(25*time.Millisecond, 40*time.Millisecond))
+	defer h.Close()
+
+	tr := newBlockingPingTransport()
+	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+		NodeID:   "node-zombie",
+		Name:     "Zombie Desktop",
+		Kind:     "desktop",
+		Platform: "windows",
+	})
+	tr.readCh <- regEnv
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeTransport(context.Background(), tr, auth.DeviceRecord{
+			ID:   "dev_zombie",
+			Name: "Zombie Desktop",
+			Role: auth.RoleDual,
+		})
+	}()
+
+	select {
+	case <-tr.pingCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected Hub keepalive loop to issue Ping")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected unresponsive peer to be evicted after keepalive timeout")
+	}
+
+	if _, online := h.FindNode("node-zombie"); online {
+		t.Fatal("expected zombie node to be unregistered after keepalive timeout")
+	}
+}

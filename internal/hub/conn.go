@@ -13,11 +13,19 @@ import (
 )
 
 const (
-	defaultPriorityBuffer = 64
-	defaultDeltaBuffer    = 256
-	defaultWriteTimeout   = 10 * time.Second
-	defaultMaxMessageSize = 16 << 20 // 16 MiB (supports remote image/artifact previews)
+	defaultPriorityBuffer    = 64
+	defaultDeltaBuffer       = 256
+	defaultWriteTimeout      = 10 * time.Second
+	defaultKeepaliveInterval = 25 * time.Second
+	defaultKeepaliveTimeout  = 10 * time.Second
+	defaultMaxMessageSize    = 16 << 20 // 16 MiB (supports remote image/artifact previews)
 )
+
+// KeepalivePinger is optionally implemented by FrameTransport implementations
+// (such as WebSocket) that support transport-level Ping/Pong keepalives.
+type KeepalivePinger interface {
+	Ping(ctx context.Context) error
+}
 
 // FrameTransport abstracts the bidirectional Envelope wire stream underlying a Hub Peer.
 // Remote clients/nodes use WebSocket (`wsTransport`), while a local `polyglot-acpd`
@@ -46,6 +54,13 @@ func (t *wsTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, erro
 
 func (t *wsTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
 	return wsjson.Write(ctx, t.ws, env)
+}
+
+func (t *wsTransport) Ping(ctx context.Context) error {
+	if t.ws == nil {
+		return context.Canceled
+	}
+	return t.ws.Ping(ctx)
 }
 
 func (t *wsTransport) Close(reason string) error {
@@ -203,6 +218,39 @@ func (p *Peer) writeLoop(ctx context.Context) {
 			}
 		case env := <-p.deltaCh:
 			if !p.writeFrame(ctx, env) {
+				return
+			}
+		}
+	}
+}
+
+func (p *Peer) keepaliveLoop(ctx context.Context, interval, timeout time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	pinger, ok := p.transport.(KeepalivePinger)
+	if !ok {
+		return
+	}
+	if timeout <= 0 {
+		timeout = defaultKeepaliveTimeout
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.done:
+			return
+		case <-ticker.C:
+			pctx, cancel := context.WithTimeout(ctx, timeout)
+			err := pinger.Ping(pctx)
+			cancel()
+			if err != nil {
+				p.closeWithStatus(websocket.StatusGoingAway, "keepalive ping timeout")
 				return
 			}
 		}
