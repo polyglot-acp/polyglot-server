@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/polyglot-acp/polyglot-server/internal/store"
 )
 
 func TestPairingLifecycleAndPersistence(t *testing.T) {
@@ -170,5 +173,47 @@ func TestRequireBearerMiddleware(t *testing.T) {
 	}
 	if body["deviceId"] != device.ID {
 		t.Fatalf("deviceId = %v, want %q", body["deviceId"], device.ID)
+	}
+}
+
+func TestAuthStoreWithSQLiteBackend(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dbPath := filepath.Join(t.TempDir(), "polyglot.db")
+	sq, err := store.OpenSQLite(ctx, dbPath, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite() error = %v", err)
+	}
+	defer sq.Close()
+
+	authStore, err := OpenWithBackend(sq)
+	if err != nil {
+		t.Fatalf("OpenWithBackend() error = %v", err)
+	}
+	code, err := authStore.GeneratePairingCode(5*time.Minute, "sqlite-test")
+	if err != nil {
+		t.Fatalf("GeneratePairingCode() error = %v", err)
+	}
+	dev, token, err := authStore.RedeemPairingCode(code.Code, "SQLite Laptop", RoleDual)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode() error = %v", err)
+	}
+	if dev.UserID != store.DefaultAdminUserID {
+		t.Fatalf("dev.UserID = %q, want %q", dev.UserID, store.DefaultAdminUserID)
+	}
+
+	reloaded, err := OpenWithBackend(sq)
+	if err != nil {
+		t.Fatalf("OpenWithBackend(reload) error = %v", err)
+	}
+	if _, ok := reloaded.Authenticate(token); !ok {
+		t.Fatal("expected SQLite-backed token to validate after reload")
+	}
+	if err := reloaded.RevokeDevice(dev.ID); err != nil {
+		t.Fatalf("RevokeDevice() error = %v", err)
+	}
+	if _, ok := reloaded.Authenticate(token); ok {
+		t.Fatal("expected revoked SQLite-backed token to fail")
 	}
 }

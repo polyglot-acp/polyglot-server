@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "quotas": {
+    "maxCustomMRolesPerAdmin": 5,
+    "maxCustomMRolesOrgTotal": 20
+  },
+  "adminPermissions": [
+    "users:read",
+    "users:manage_m",
+    "roles:manage_m",
+    "credentials:manage_org",
+    "users:manage_a",
+    "roles:manage_a",
+    "system:manage"
+  ],
+  "presets": [
+    {
+      "id": "role_sa",
+      "name": "super_admin",
+      "baseTier": "SA",
+      "isPreset": true,
+      "permissions": [
+        "users:read",
+        "users:manage_m",
+        "roles:manage_m",
+        "credentials:manage_org",
+        "users:manage_a",
+        "roles:manage_a",
+        "system:manage"
+      ],
+      "capabilityPolicy": {
+        "allowShell": true,
+        "allowFileWrite": true,
+        "allowNetwork": true,
+        "allowComputerUse": true,
+        "monthlyBudgetCents": 0
+      }
+    },
+    {
+      "id": "role_admin",
+      "name": "org_admin",
+      "baseTier": "A",
+      "isPreset": true,
+      "permissions": [
+        "users:read",
+        "users:manage_m",
+        "roles:manage_m"
+      ],
+      "capabilityPolicy": {
+        "allowShell": true,
+        "allowFileWrite": true,
+        "allowNetwork": true,
+        "allowComputerUse": false,
+        "monthlyBudgetCents": 0
+      }
+    },
+    {
+      "id": "role_member",
+      "name": "org_member",
+      "baseTier": "M",
+      "isPreset": true,
+      "permissions": [],
+      "capabilityPolicy": {
+        "allowShell": true,
+        "allowFileWrite": true,
+        "allowNetwork": true,
+        "allowComputerUse": false,
+        "monthlyBudgetCents": 0
+      }
+    }
+  ]
+}
