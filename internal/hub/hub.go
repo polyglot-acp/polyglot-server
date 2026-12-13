@@ -241,6 +241,34 @@ func (h *Hub) ListNodes() []protocol.NodeInfo {
 	return out
 }
 
+// FindNode returns the live NodeInfo for nodeID if currently registered and online.
+func (h *Hub) FindNode(nodeID string) (protocol.NodeInfo, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, ok := h.nodes[strings.TrimSpace(nodeID)]
+	if !ok {
+		return protocol.NodeInfo{}, false
+	}
+	info := entry.info
+	info.Projects = cloneSlice(entry.info.Projects)
+	info.Sessions = cloneSlice(entry.info.Sessions)
+	info.Agents = cloneSlice(entry.info.Agents)
+	info.PendingApprovalCount = h.countNodeApprovalsLocked(entry.info.NodeID)
+	return info, true
+}
+
+// SendToNode enqueues a priority Hub Protocol v1 envelope directly to an online Node.
+// Returns false if nodeID is offline or its send queue is closed.
+func (h *Hub) SendToNode(nodeID string, env protocol.Envelope) bool {
+	h.mu.RLock()
+	entry, ok := h.nodes[strings.TrimSpace(nodeID)]
+	h.mu.RUnlock()
+	if !ok || entry == nil || entry.peer == nil {
+		return false
+	}
+	return entry.peer.SendPriority(env)
+}
+
 // PendingApprovalCount returns the number of currently active unresolved approvals.
 func (h *Hub) PendingApprovalCount() int {
 	h.mu.RLock()

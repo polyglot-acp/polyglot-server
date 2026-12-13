@@ -21,9 +21,11 @@ import (
 	"github.com/polyglot-acp/polyglot-server/internal/admin"
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/backend"
+	"github.com/polyglot-acp/polyglot-server/internal/directllm"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/launcher"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
+	"github.com/polyglot-acp/polyglot-server/internal/router"
 	"github.com/polyglot-acp/polyglot-server/internal/store"
 	"github.com/polyglot-acp/polyglot-server/internal/vault"
 )
@@ -168,6 +170,10 @@ func main() {
 	defer workerMgr.Close()
 	workerHandler := launcher.NewHandler(workerMgr, authStore)
 
+	directRegistry := directllm.NewDefaultRegistry(nil)
+	cloudRouterMgr := router.NewManager(backendStore, credVault, directRegistry, workerMgr, h)
+	cloudRouterHandler := router.NewHandler(cloudRouterMgr, authStore)
+
 	limiterCfg := auth.DefaultPairRateLimiterConfig()
 	limiterCfg.TrustPrivateProxy = *trustProxy
 	pairLimiter := auth.NewIPRateLimiter(limiterCfg)
@@ -176,6 +182,8 @@ func main() {
 		adminHandler:    adminHandler,
 		workerManager:   workerMgr,
 		workerHandler:   workerHandler,
+		directRegistry:  directRegistry,
+		routerHandler:   cloudRouterHandler,
 		enableDocs:      *enableDocs,
 		apiBaseURL:      *apiBaseURL,
 		vaultConfigured: credVault != nil,
@@ -299,6 +307,8 @@ type httpHandlerOptions struct {
 	adminHandler    *admin.Handler
 	workerManager   *launcher.Manager
 	workerHandler   *launcher.Handler
+	directRegistry  *directllm.Registry
+	routerHandler   *router.Handler
 	enableDocs      bool
 	apiBaseURL      string
 	vaultConfigured bool
@@ -332,6 +342,9 @@ func newHTTPHandler(
 	if cfg.workerHandler != nil {
 		cfg.workerHandler.RegisterRoutes(mux, requireAuth)
 	}
+	if cfg.routerHandler != nil {
+		cfg.routerHandler.RegisterRoutes(mux, requireAuth)
+	}
 
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -354,6 +367,12 @@ func newHTTPHandler(
 		resp["vaultConfigured"] = cfg.vaultConfigured
 		if cfg.workerManager != nil {
 			resp["workerLauncher"] = cfg.workerManager.Status()
+		}
+		if cfg.directRegistry != nil {
+			resp["directLLM"] = map[string]any{
+				"providers":          cfg.directRegistry.SupportedProviders(),
+				"defaultGeminiModel": directllm.DefaultGeminiModel,
+			}
 		}
 		if acpdBridge != nil {
 			resp["acpdBackend"] = acpdBridge.Status()

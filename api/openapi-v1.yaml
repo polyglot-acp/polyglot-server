@@ -29,6 +29,8 @@ tags:
     description: User workspace profiles and AES-256-GCM encrypted provider credential bindings
   - name: Workers
     description: Cloud-agnostic isolated compute worker lifecycle orchestration ($WORKER_BRIDGE_URL)
+  - name: Cloud Sessions
+    description: Dual-track execution routing (sandbox-free direct REST/SSE + seamless switching & upgrade to isolated worker or C2C node)
 
 components:
   securitySchemes:
@@ -738,3 +740,167 @@ paths:
           description: Caller does not own this worker
         "404":
           description: Worker not found
+
+  /v1/cloud-sessions:
+    get:
+      tags: [Cloud Sessions]
+      summary: List routed cloud sessions and supported sandbox-free direct LLM providers
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cloud sessions list
+    post:
+      tags: [Cloud Sessions]
+      summary: Create a cloud session routed across direct (sandbox-free api_key), isolated worker, or C2C node
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                profileId:
+                  type: string
+                title:
+                  type: string
+                mode:
+                  type: string
+                  enum: [auto, direct, worker, c2c]
+                  default: auto
+                providerId:
+                  type: string
+                  default: gemini
+                model:
+                  type: string
+                  example: gemini-4-hydrogen
+                systemPrompt:
+                  type: string
+                enableGoogleSearch:
+                  type: boolean
+                targetNodeId:
+                  type: string
+                requirements:
+                  type: object
+                  properties:
+                    needShell:
+                      type: boolean
+                    needFileWrite:
+                      type: boolean
+                    needComputerUse:
+                      type: boolean
+      responses:
+        "201":
+          description: Routed cloud session created
+        "403":
+          description: Effective CapabilityPolicy forbids requested provider, model, or OS capability
+        "422":
+          description: Compliance policy rejected track (e.g. oauth_home on direct track)
+
+  /v1/cloud-sessions/{id}:
+    get:
+      tags: [Cloud Sessions]
+      summary: Fetch cloud session state, active track, and canonical transcript
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cloud session record
+        "404":
+          description: Cloud session not found
+
+  /v1/cloud-sessions/{id}/turns:
+    post:
+      tags: [Cloud Sessions]
+      summary: Execute a sandbox-free direct LLM turn (returns JSON or SSE stream when Accept text/event-stream)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt:
+                  type: string
+                model:
+                  type: string
+                enableGoogleSearch:
+                  type: boolean
+                maxOutputTokens:
+                  type: integer
+      responses:
+        "200":
+          description: Completed turn (JSON) or incremental SSE event stream (delta, done)
+        "409":
+          description: Session is not currently on the direct execution track
+
+  /v1/cloud-sessions/{id}/switch:
+    post:
+      tags: [Cloud Sessions]
+      summary: Seamlessly switch, upgrade (direct -> worker/c2c with session.hydrate), or downgrade (worker -> direct, stopping worker)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetTrack]
+              properties:
+                targetTrack:
+                  type: string
+                  enum: [direct, worker, c2c]
+                targetNodeId:
+                  type: string
+                targetProvider:
+                  type: string
+                targetModel:
+                  type: string
+                workspacePath:
+                  type: string
+                requirements:
+                  type: object
+                  properties:
+                    needShell:
+                      type: boolean
+                    needFileWrite:
+                      type: boolean
+                    needComputerUse:
+                      type: boolean
+      responses:
+        "200":
+          description: Track switched and session hydrated when upgrading to worker/c2c
+        "403":
+          description: CapabilityPolicy prevents requested escalation
+        "422":
+          description: Compliance guardrail rejected requested track
