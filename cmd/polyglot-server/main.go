@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -184,14 +185,23 @@ func main() {
 	defer workerMgr.Close()
 	workerHandler := workers.NewHandler(workerMgr, authStore)
 
-	// 4. ext/chat: Dual-track cloud sessions + direct LLM streaming (wired via DI adapters)
+	// 4. ext/chat: Dual-track cloud sessions + vertical SQLite persistence + direct LLM streaming
+	var chatSQLDB *sql.DB
+	if sq, ok := backendStore.(*db.SQLiteStore); ok {
+		chatSQLDB = sq.SQLDB()
+	}
 	directRegistry := direct.NewDefaultRegistry(nil)
-	chatMgr := chat.NewManager(chat.Deps{
+	chatMgr, err := chat.NewManager(chat.Deps{
+		SQLDB:   chatSQLDB,
 		Creds:   chatCredentialsAdapter{svc: credsSvc},
 		Direct:  directRegistry,
 		Workers: chatWorkersAdapter{mgr: workerMgr},
 		Hub:     h,
 	})
+	if err != nil {
+		logger.Error("failed to initialize chat extension", "err", err)
+		os.Exit(1)
+	}
 	chatHandler := chat.NewHandler(chatMgr, authStore)
 
 	limiterCfg := auth.DefaultPairRateLimiterConfig()
@@ -204,6 +214,7 @@ func main() {
 		workerManager:   workerMgr,
 		workerHandler:   workerHandler,
 		directRegistry:  directRegistry,
+		chatManager:     chatMgr,
 		chatHandler:     chatHandler,
 		enableDocs:      *enableDocs,
 		apiBaseURL:      *apiBaseURL,
@@ -330,6 +341,7 @@ type httpHandlerOptions struct {
 	workerManager   *workers.Manager
 	workerHandler   *workers.Handler
 	directRegistry  *direct.Registry
+	chatManager     *chat.Manager
 	chatHandler     *chat.Handler
 	enableDocs      bool
 	apiBaseURL      string
@@ -394,10 +406,14 @@ func newHTTPHandler(
 			resp["workerLauncher"] = cfg.workerManager.Status()
 		}
 		if cfg.directRegistry != nil {
-			resp["directLLM"] = map[string]any{
+			directStatus := map[string]any{
 				"providers":          cfg.directRegistry.SupportedProviders(),
 				"defaultGeminiModel": direct.DefaultGeminiModel,
 			}
+			if cfg.chatManager != nil {
+				directStatus["persistent"] = cfg.chatManager.Persistent()
+			}
+			resp["directLLM"] = directStatus
 		}
 		if acpdBridge != nil {
 			resp["acpdBackend"] = acpdBridge.Status()

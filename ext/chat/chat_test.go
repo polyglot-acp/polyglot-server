@@ -309,12 +309,16 @@ func TestDirectGeminiTurnUpgradeToWorkerHydrateAndDowngrade(t *testing.T) {
 	}
 
 	reg := direct.NewDefaultRegistry(geminiSrv.Client())
-	chatMgr := NewManager(Deps{
+	chatMgr, err := NewManager(Deps{
+		SQLDB:   sqlStore.SQLDB(),
 		Creds:   credsFake,
 		Direct:  reg,
 		Workers: workerFake,
 		Hub:     h,
 	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
 
 	mux := http.NewServeMux()
 	NewHandler(chatMgr, authStore).RegisterRoutes(mux, auth.RequireBearer(authStore))
@@ -481,11 +485,15 @@ func TestDirectToC2CDesktopHandoffDeliversSessionHydrate(t *testing.T) {
 		}},
 	}
 
-	chatMgr := NewManager(Deps{
+	chatMgr, err := NewManager(Deps{
+		SQLDB:  sqlStore.SQLDB(),
 		Creds:  credsFake,
 		Direct: direct.NewDefaultRegistry(nil),
 		Hub:    h,
 	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
 
 	mux := http.NewServeMux()
 	NewHandler(chatMgr, authStore).RegisterRoutes(mux, auth.RequireBearer(authStore))

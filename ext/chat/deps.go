@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
@@ -61,6 +62,10 @@ type WorkerRunner interface {
 
 // Deps supplies Core and optional cross-extension dependencies to the chat Manager via constructor DI.
 type Deps struct {
+	// SQLDB is an optional SQLite handle obtained via (*db.SQLiteStore).SQLDB() in main.go.
+	// When non-nil, ext/chat autonomously manages and persists cloud_sessions and cloud_entries.
+	// When nil (e.g. --storage-driver=file), sessions operate purely in memory.
+	SQLDB   *sql.DB
 	Creds   CredentialResolver
 	Direct  *direct.Registry
 	Workers WorkerRunner

@@ -14,7 +14,7 @@ import (
 )
 
 // Handler exposes authenticated REST & SSE routes for dual-track cloud sessions
-// (sandbox-free direct LLM turns + seamless track switching & upgrade).
+// (sandbox-free direct LLM turns + seamless track switching & upgrade + rename/delete).
 type Handler struct {
 	manager   *Manager
 	authStore *auth.Store
@@ -33,6 +33,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handl
 	mux.Handle("GET /v1/cloud-sessions", requireAuth(http.HandlerFunc(h.handleListSessions)))
 	mux.Handle("POST /v1/cloud-sessions", requireAuth(http.HandlerFunc(h.handleCreateSession)))
 	mux.Handle("GET /v1/cloud-sessions/{id}", requireAuth(http.HandlerFunc(h.handleGetSession)))
+	mux.Handle("PATCH /v1/cloud-sessions/{id}", requireAuth(http.HandlerFunc(h.handleRenameSession)))
+	mux.Handle("DELETE /v1/cloud-sessions/{id}", requireAuth(http.HandlerFunc(h.handleDeleteSession)))
 	mux.Handle("POST /v1/cloud-sessions/{id}/turns", requireAuth(http.HandlerFunc(h.handleExecuteTurn)))
 	mux.Handle("POST /v1/cloud-sessions/{id}/switch", requireAuth(http.HandlerFunc(h.handleSwitchTrack)))
 }
@@ -47,6 +49,10 @@ type createSessionHTTPRequest struct {
 	EnableGoogleSearch bool                   `json:"enableGoogleSearch"`
 	TargetNodeID       string                 `json:"targetNodeId"`
 	Requirements       CapabilityRequirements `json:"requirements"`
+}
+
+type renameSessionHTTPRequest struct {
+	Title string `json:"title"`
 }
 
 type executeTurnHTTPRequest struct {
@@ -178,6 +184,63 @@ func (h *Handler) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"session": sess,
+	})
+}
+
+func (h *Handler) handleRenameSession(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.resolveCaller(w, r)
+	if !ok {
+		return
+	}
+	sessID := strings.TrimSpace(r.PathValue("id"))
+	sess, exists := h.manager.GetSession(sessID)
+	if !exists {
+		writeError(w, http.StatusNotFound, "Cloud session not found")
+		return
+	}
+	if sess.UserID != caller.User.ID && !caller.IsSA() {
+		writeError(w, http.StatusForbidden, "Cannot rename another user's cloud session")
+		return
+	}
+
+	var req renameSessionHTTPRequest
+	if !decodeJSON(w, r, 8<<10, &req) {
+		return
+	}
+	updated, err := h.manager.RenameSession(r.Context(), sessID, req.Title)
+	if err != nil {
+		writeChatError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"session": updated,
+	})
+}
+
+func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.resolveCaller(w, r)
+	if !ok {
+		return
+	}
+	sessID := strings.TrimSpace(r.PathValue("id"))
+	sess, exists := h.manager.GetSession(sessID)
+	if !exists {
+		writeError(w, http.StatusNotFound, "Cloud session not found")
+		return
+	}
+	if sess.UserID != caller.User.ID && !caller.IsSA() {
+		writeError(w, http.StatusForbidden, "Cannot delete another user's cloud session")
+		return
+	}
+	if err := h.manager.DeleteSession(r.Context(), sessID); err != nil {
+		writeChatError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"deleted": true,
+		"id":      sessID,
 	})
 }
 

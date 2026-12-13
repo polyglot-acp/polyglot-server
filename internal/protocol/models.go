@@ -1,6 +1,42 @@
 package protocol
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
+
+// Canonical TranscriptEntry type discriminators aligned with hub-protocol-v1.schema.json.
+const (
+	EntryTypeUserPrompt       = "user_prompt"
+	EntryTypeAssistantMessage = "assistant_message"
+	EntryTypeThought          = "thought"
+	EntryTypeToolCall         = "tool_call"
+	EntryTypeLocalShell       = "local_shell"
+	EntryTypeProviderHandoff  = "provider_handoff"
+)
+
+// BoolPtr returns a pointer to v (used for required boolean fields such as
+// AssistantMessageEntry.isStreaming under additionalProperties:false schemas).
+func BoolPtr(v bool) *bool { return &v }
+
+// Int64Ptr returns a pointer to v.
+func Int64Ptr(v int64) *int64 { return &v }
+
+// TokenUsage mirrors TokenUsage in hub-protocol-v1.schema.json.
+type TokenUsage struct {
+	InputTokens       *int64 `json:"inputTokens,omitempty"`
+	OutputTokens      *int64 `json:"outputTokens,omitempty"`
+	CachedReadTokens  *int64 `json:"cachedReadTokens,omitempty"`
+	CachedWriteTokens *int64 `json:"cachedWriteTokens,omitempty"`
+	ThoughtTokens     *int64 `json:"thoughtTokens,omitempty"`
+	TotalTokens       *int64 `json:"totalTokens,omitempty"`
+}
+
+// ToolCallLocation mirrors ToolCallLocation in hub-protocol-v1.schema.json.
+type ToolCallLocation struct {
+	Path string `json:"path"`
+	Line *int   `json:"line,omitempty"`
+}
 
 // WorktreeSummary mirrors GitWorktreeEntry in hub-protocol-v1.schema.json and polyglot-client.
 type WorktreeSummary struct {
@@ -104,16 +140,22 @@ type TranscriptEntry struct {
 	Type               string                    `json:"type"` // "user_prompt" | "assistant_message" | "thought" | "provider_handoff" | "local_shell" | "tool_call"
 	Text               string                    `json:"text,omitempty"`
 	Truncated          bool                      `json:"truncated,omitempty"`
-	IsStreaming        bool                      `json:"isStreaming,omitempty"`
+	IsStreaming        *bool                     `json:"isStreaming,omitempty"`
 	IsSteered          bool                      `json:"isSteered,omitempty"`
 	MessageID          string                    `json:"messageId,omitempty"`
 	AgentID            string                    `json:"agentId,omitempty"`
 	ModelID            string                    `json:"modelId,omitempty"`
 	ModelLabel         string                    `json:"modelLabel,omitempty"`
+	TurnUsage          *TokenUsage               `json:"turnUsage,omitempty"`
+	TurnDurationMs     *int64                    `json:"turnDurationMs,omitempty"`
 	Attachments        []PromptAttachmentSummary `json:"attachments,omitempty"`
+	InvokedSkillLabel  *string                   `json:"invokedSkillLabel,omitempty"`
+	CompatNotice       *string                   `json:"compatNotice,omitempty"`
 	SourceSessionID    string                    `json:"sourceSessionId,omitempty"`
 	SourceSessionTitle string                    `json:"sourceSessionTitle,omitempty"`
 	DelegationDepth    *int                      `json:"delegationDepth,omitempty"`
+	StartedAt          *time.Time                `json:"startedAt,omitempty"`
+	CompletedAt        *time.Time                `json:"completedAt,omitempty"`
 	FromAgentID        string                    `json:"fromAgentId,omitempty"`
 	ToAgentID          string                    `json:"toAgentId,omitempty"`
 	ToAgentName        string                    `json:"toAgentName,omitempty"`
@@ -124,14 +166,54 @@ type TranscriptEntry struct {
 	Stdout             string                    `json:"stdout,omitempty"`
 	Stderr             string                    `json:"stderr,omitempty"`
 	ExitCode           *int                      `json:"exitCode,omitempty"`
+	IsRunning          *bool                     `json:"isRunning,omitempty"`
 	SharedWithAgent    *bool                     `json:"sharedWithAgent,omitempty"`
+	ContextDelivered   *bool                     `json:"contextDelivered,omitempty"`
+	DurationMs         *int64                    `json:"durationMs,omitempty"`
 	ToolCallID         string                    `json:"toolCallId,omitempty"`
 	Title              string                    `json:"title,omitempty"`
 	Status             string                    `json:"status,omitempty"`
 	Kind               string                    `json:"kind,omitempty"`
+	Locations          []ToolCallLocation        `json:"locations,omitempty"`
+	Content            []json.RawMessage         `json:"content,omitempty"`
+	RawInput           json.RawMessage           `json:"rawInput,omitempty"`
+	RawOutput          json.RawMessage           `json:"rawOutput,omitempty"`
 	DiffFiles          []string                  `json:"diffFiles,omitempty"`
 	Output             string                    `json:"output,omitempty"`
 	OutputTruncated    bool                      `json:"outputTruncated,omitempty"`
+}
+
+// NewUserPromptEntry constructs a canonical UserPromptEntry conforming to hub-protocol-v1.schema.json.
+func NewUserPromptEntry(id, text string, ts time.Time) TranscriptEntry {
+	return TranscriptEntry{
+		ID:        id,
+		Timestamp: ts.UTC(),
+		Type:      EntryTypeUserPrompt,
+		Text:      text,
+	}
+}
+
+// NewAssistantMessageEntry constructs a canonical AssistantMessageEntry conforming to hub-protocol-v1.schema.json.
+func NewAssistantMessageEntry(
+	id string,
+	text string,
+	ts time.Time,
+	agentID string,
+	modelID string,
+	usage *TokenUsage,
+	durationMs *int64,
+) TranscriptEntry {
+	return TranscriptEntry{
+		ID:             id,
+		Timestamp:      ts.UTC(),
+		Type:           EntryTypeAssistantMessage,
+		Text:           text,
+		IsStreaming:    BoolPtr(false),
+		AgentID:        agentID,
+		ModelID:        modelID,
+		TurnUsage:      usage,
+		TurnDurationMs: durationMs,
+	}
 }
 
 // PlanEntry mirrors PlanEntry in hub-protocol-v1.schema.json and polyglot-client.

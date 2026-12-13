@@ -1,0 +1,381 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
+	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/db"
+	"github.com/polyglot-acp/polyglot-server/internal/protocol"
+)
+
+func TestSQLitePersistenceRestartHydrationRenameDeleteAndSoTSchema(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "polyglot-chat.db")
+	now := time.Date(2026, 12, 13, 16, 10, 0, 0, time.UTC)
+
+	sqlStore, err := db.OpenSQLite(ctx, dbPath, db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite #1: %v", err)
+	}
+
+	// Seed SA profile + a second Member user (Alice) for RBAC isolation checks.
+	prof := db.ProfileRecord{
+		ID:        "prof_persist",
+		UserID:    db.DefaultAdminUserID,
+		Name:      "Persist Home",
+		IsDefault: true,
+		CapabilityPolicy: db.CapabilityPolicy{
+			AllowedProviders: []string{"gemini"},
+			AllowedModels:    []string{"gemini-4-hydrogen"},
+			AllowNetwork:     true,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := sqlStore.UpsertProfile(ctx, prof); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if err := sqlStore.UpsertUser(ctx, db.UserRecord{
+		ID:          "usr_alice",
+		Username:    "alice",
+		DisplayName: "Alice",
+		RoleID:      db.PresetRoleMember,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("UpsertUser(alice): %v", err)
+	}
+
+	turnNum := 0
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		turnNum++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Reply #%d\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":%d,\"candidatesTokenCount\":%d,\"totalTokenCount\":%d}}\n",
+			turnNum, 10*turnNum, 5*turnNum, 15*turnNum)
+	}))
+	defer geminiSrv.Close()
+
+	credsFake := &fakeCredentialResolver{
+		entries: []fakeCredEntry{{
+			binding: CredentialBinding{
+				ID:         "cred_g",
+				ProfileID:  prof.ID,
+				ProviderID: "gemini",
+				Mode:       db.CredentialModeAPIKey,
+				BaseURL:    geminiSrv.URL,
+				Ref:        "profiles/prof_persist/credentials/gemini",
+			},
+			apiKey: "AIza-persist-test",
+		}},
+	}
+
+	tick := 0
+	clock := func() time.Time {
+		tick++
+		return now.Add(time.Duration(tick) * time.Second)
+	}
+
+	mgr1, err := NewManager(Deps{
+		SQLDB:  sqlStore.SQLDB(),
+		Creds:  credsFake,
+		Direct: direct.NewDefaultRegistry(geminiSrv.Client()),
+		Now:    clock,
+	})
+	if err != nil {
+		t.Fatalf("NewManager #1: %v", err)
+	}
+	if !mgr1.Persistent() {
+		t.Fatalf("expected Persistent() == true when SQLDB is provided")
+	}
+
+	sess, err := mgr1.CreateSession(ctx, CreateSessionInput{
+		UserID:          db.DefaultAdminUserID,
+		ProfileID:       prof.ID,
+		Title:           "Initial Title",
+		ModePreference:  ModeDirect,
+		ProviderID:      "gemini",
+		EffectivePolicy: prof.CapabilityPolicy,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Execute 2 turns so cloud_entries gets 4 O(1) appended rows (seq 0..3).
+	for i, prompt := range []string{"First prompt", "Second prompt"} {
+		_, updated, err := mgr1.ExecuteDirectTurn(ctx, DirectTurnInput{
+			SessionID:       sess.ID,
+			UserID:          db.DefaultAdminUserID,
+			Prompt:          prompt,
+			EffectivePolicy: prof.CapabilityPolicy,
+		}, nil)
+		if err != nil {
+			t.Fatalf("ExecuteDirectTurn #%d: %v", i+1, err)
+		}
+		if len(updated.Entries) != (i+1)*2 || len(updated.Transcript) != (i+1)*2 {
+			t.Fatalf("turn #%d lengths: entries=%d transcript=%d, want %d", i+1, len(updated.Entries), len(updated.Transcript), (i+1)*2)
+		}
+	}
+
+	// Validate EVERY persisted payload_json row in SQLite directly against the neutral SoT schema!
+	validatePersistedCloudEntriesAgainstSoTSchema(t, sqlStore, sess.ID, 4)
+
+	// Simulate full process restart: close SQLite #1, reopen SQLite #2 + brand-new Manager #2!
+	if err := sqlStore.Close(); err != nil {
+		t.Fatalf("Close SQLite #1: %v", err)
+	}
+
+	sqlStore2, err := db.OpenSQLite(ctx, dbPath, db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite #2: %v", err)
+	}
+	defer func() { _ = sqlStore2.Close() }()
+
+	authStore2, err := auth.OpenWithBackend(sqlStore2)
+	if err != nil {
+		t.Fatalf("OpenWithBackend #2: %v", err)
+	}
+
+	workerFake := &fakeWorkerRunner{enabled: true}
+	mgr2, err := NewManager(Deps{
+		SQLDB:   sqlStore2.SQLDB(),
+		Creds:   credsFake,
+		Direct:  direct.NewDefaultRegistry(geminiSrv.Client()),
+		Workers: workerFake,
+		Now:     clock,
+	})
+	if err != nil {
+		t.Fatalf("NewManager #2 (post-restart): %v", err)
+	}
+
+	restored, ok := mgr2.GetSession(sess.ID)
+	if !ok {
+		t.Fatalf("session %q was NOT restored after restart", sess.ID)
+	}
+	if restored.Title != "Initial Title" || len(restored.Entries) != 4 || len(restored.Transcript) != 4 {
+		t.Fatalf("unexpected restored session: title=%q entries=%d transcript=%d", restored.Title, len(restored.Entries), len(restored.Transcript))
+	}
+	if restored.Entries[0].Type != protocol.EntryTypeUserPrompt || restored.Entries[0].Text != "First prompt" {
+		t.Fatalf("restored entry[0] = %+v", restored.Entries[0])
+	}
+	if restored.Entries[3].Type != protocol.EntryTypeAssistantMessage || restored.Entries[3].Text != "Reply #2" ||
+		restored.Entries[3].IsStreaming == nil || *restored.Entries[3].IsStreaming != false ||
+		restored.Entries[3].TurnUsage == nil || restored.Entries[3].TurnUsage.TotalTokens == nil || *restored.Entries[3].TurnUsage.TotalTokens != 30 {
+		t.Fatalf("restored entry[3] missing canonical metadata: %+v", restored.Entries[3])
+	}
+
+	// HTTP REST tests: PATCH rename, RBAC isolation, DELETE cascade + worker stop.
+	mux := http.NewServeMux()
+	NewHandler(mgr2, authStore2).RegisterRoutes(mux, auth.RequireBearer(authStore2))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	saCode, _ := authStore2.GeneratePairingCodeForUser(time.Minute, "sa", db.DefaultAdminUserID)
+	_, saToken, _ := authStore2.RedeemPairingCode(saCode.Code, "SA Web", auth.RoleClient)
+
+	aliceCode, _ := authStore2.GeneratePairingCodeForUser(time.Minute, "alice", "usr_alice")
+	_, aliceToken, _ := authStore2.RedeemPairingCode(aliceCode.Code, "Alice Web", auth.RoleClient)
+
+	// 1. Alice (Member) CANNOT rename or delete SA's session -> 403 Forbidden.
+	for _, method := range []string{http.MethodPatch, http.MethodDelete} {
+		var body *strings.Reader
+		if method == http.MethodPatch {
+			body = strings.NewReader(`{"title":"Hacked"}`)
+		} else {
+			body = strings.NewReader("")
+		}
+		req, _ := http.NewRequest(method, srv.URL+"/v1/cloud-sessions/"+sess.ID, body)
+		req.Header.Set("Authorization", "Bearer "+aliceToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Alice %s error: %v", method, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("Alice %s status = %d, want 403", method, resp.StatusCode)
+		}
+	}
+
+	// 2. SA renames session via PATCH /v1/cloud-sessions/{id}.
+	patchReq, _ := http.NewRequest(http.MethodPatch, srv.URL+"/v1/cloud-sessions/"+sess.ID,
+		strings.NewReader(`{"title":"Renamed Durable Chat"}`))
+	patchReq.Header.Set("Authorization", "Bearer "+saToken)
+	patchResp, err := http.DefaultClient.Do(patchReq)
+	if err != nil {
+		t.Fatalf("PATCH session: %v", err)
+	}
+	var patchOut struct {
+		OK      bool          `json:"ok"`
+		Session SessionRecord `json:"session"`
+	}
+	_ = json.NewDecoder(patchResp.Body).Decode(&patchOut)
+	_ = patchResp.Body.Close()
+	if patchResp.StatusCode != http.StatusOK || !patchOut.OK || patchOut.Session.Title != "Renamed Durable Chat" {
+		t.Fatalf("PATCH failed: status=%d out=%+v", patchResp.StatusCode, patchOut)
+	}
+
+	// Verify rename hit SQLite directly.
+	var dbTitle string
+	if err := sqlStore2.SQLDB().QueryRowContext(ctx, `SELECT title FROM cloud_sessions WHERE id = ?`, sess.ID).Scan(&dbTitle); err != nil {
+		t.Fatalf("query renamed title: %v", err)
+	}
+	if dbTitle != "Renamed Durable Chat" {
+		t.Fatalf("SQLite title = %q, want Renamed Durable Chat", dbTitle)
+	}
+
+	// Attach a synthetic worker ID to verify DELETE also stops active workers to halt billing.
+	mgr2.mu.Lock()
+	mgr2.sessions[sess.ID].WorkerID = "wrk_cleanup_99"
+	mgr2.mu.Unlock()
+
+	// 3. SA deletes session via DELETE /v1/cloud-sessions/{id}.
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v1/cloud-sessions/"+sess.ID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+saToken)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE session: %v", err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE status = %d, want 200", delResp.StatusCode)
+	}
+
+	// Confirm session removed from memory, SQLite cloud_sessions, cascaded cloud_entries, and worker stopped.
+	if _, exists := mgr2.GetSession(sess.ID); exists {
+		t.Fatalf("deleted session still present in memory")
+	}
+	var sessCount, entryCount int
+	_ = sqlStore2.SQLDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM cloud_sessions WHERE id = ?`, sess.ID).Scan(&sessCount)
+	_ = sqlStore2.SQLDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM cloud_entries WHERE session_id = ?`, sess.ID).Scan(&entryCount)
+	if sessCount != 0 || entryCount != 0 {
+		t.Fatalf("SQLite cascade failed: sessions=%d entries=%d, want 0/0", sessCount, entryCount)
+	}
+	workerFake.mu.Lock()
+	if len(workerFake.stopped) != 1 || workerFake.stopped[0] != "wrk_cleanup_99" {
+		t.Fatalf("expected attached worker stopped on delete, got %+v", workerFake.stopped)
+	}
+	workerFake.mu.Unlock()
+}
+
+func TestInMemoryFallbackWhenSQLDBIsNil(t *testing.T) {
+	mgr, err := NewManager(Deps{
+		Direct: direct.NewDefaultRegistry(nil),
+	})
+	if err != nil {
+		t.Fatalf("NewManager(nil SQLDB): %v", err)
+	}
+	if mgr.Persistent() {
+		t.Fatalf("expected Persistent() == false when SQLDB is nil")
+	}
+	sess, err := mgr.CreateSession(context.Background(), CreateSessionInput{
+		UserID:          db.DefaultAdminUserID,
+		Title:           "Ephemeral Chat",
+		ModePreference:  ModeDirect,
+		ProviderID:      "gemini",
+		EffectivePolicy: db.CapabilityPolicy{AllowNetwork: true},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(in-memory): %v", err)
+	}
+	renamed, err := mgr.RenameSession(context.Background(), sess.ID, "Renamed In Memory")
+	if err != nil || renamed.Title != "Renamed In Memory" {
+		t.Fatalf("RenameSession(in-memory): (%+v, %v)", renamed, err)
+	}
+	if err := mgr.DeleteSession(context.Background(), sess.ID); err != nil {
+		t.Fatalf("DeleteSession(in-memory): %v", err)
+	}
+}
+
+// validatePersistedCloudEntriesAgainstSoTSchema reads the neutral hub-protocol-v1.schema.json
+// pinned in internal/protocol/testdata and verifies every cloud_entries.payload_json row conforms
+// to required properties and additionalProperties:false.
+func validatePersistedCloudEntriesAgainstSoTSchema(t *testing.T, sqlStore *db.SQLiteStore, sessionID string, wantCount int) {
+	t.Helper()
+
+	schemaRaw, err := os.ReadFile(filepath.Join("..", "..", "internal", "protocol", "testdata", "hub-protocol-v1.schema.json"))
+	if err != nil {
+		t.Fatalf("read pinned SoT schema: %v", err)
+	}
+	var doc struct {
+		Defs map[string]struct {
+			Required             []string               `json:"required"`
+			AdditionalProperties any                    `json:"additionalProperties"`
+			Properties           map[string]struct {
+				Const any `json:"const"`
+			} `json:"properties"`
+			OneOf []struct {
+				Ref string `json:"$ref"`
+			} `json:"oneOf"`
+		} `json:"$defs"`
+	}
+	if err := json.Unmarshal(schemaRaw, &doc); err != nil {
+		t.Fatalf("parse pinned SoT schema: %v", err)
+	}
+
+	rows, err := sqlStore.SQLDB().Query(`SELECT seq, kind, payload_json FROM cloud_entries WHERE session_id = ? ORDER BY seq ASC`, sessionID)
+	if err != nil {
+		t.Fatalf("query cloud_entries: %v", err)
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var seq int
+		var kind, payload string
+		if err := rows.Scan(&seq, &kind, &payload); err != nil {
+			t.Fatalf("scan cloud_entries: %v", err)
+		}
+		if seq != count {
+			t.Fatalf("expected contiguous seq=%d, got %d", count, seq)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(payload), &obj); err != nil {
+			t.Fatalf("unmarshal payload_json seq=%d: %v", seq, err)
+		}
+		if obj["type"] != kind {
+			t.Fatalf("seq=%d kind column (%q) != payload.type (%v)", seq, kind, obj["type"])
+		}
+
+		matchedDef := false
+		for _, branch := range doc.Defs["TranscriptEntry"].OneOf {
+			defName := strings.TrimPrefix(branch.Ref, "#/$defs/")
+			def := doc.Defs[defName]
+			if def.Properties["type"].Const != kind {
+				continue
+			}
+			matchedDef = true
+			for _, req := range def.Required {
+				if _, ok := obj[req]; !ok {
+					t.Fatalf("seq=%d (%s) missing SoT required field %q: %s", seq, defName, req, payload)
+				}
+			}
+			if allowExtra, ok := def.AdditionalProperties.(bool); ok && !allowExtra {
+				for k := range obj {
+					if _, allowed := def.Properties[k]; !allowed {
+						t.Fatalf("seq=%d (%s) has forbidden extra field %q: %s", seq, defName, k, payload)
+					}
+				}
+			}
+			tsStr, _ := obj["timestamp"].(string)
+			if _, err := time.Parse(time.RFC3339Nano, tsStr); err != nil {
+				t.Fatalf("seq=%d invalid RFC3339 timestamp %q: %v", seq, tsStr, err)
+			}
+		}
+		if !matchedDef {
+			t.Fatalf("seq=%d unknown entry type %q in SoT schema", seq, kind)
+		}
+		count++
+	}
+	if count != wantCount {
+		t.Fatalf("persisted cloud_entries count = %d, want %d", count, wantCount)
+	}
+}

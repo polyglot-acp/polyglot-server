@@ -27,9 +27,11 @@ const (
 	ModeWorker = "worker"
 	ModeC2C    = "c2c"
 
-	// DefaultMaxTranscriptMessages caps in-memory direct conversation history (20 turns)
-	// to prevent runaway input-token growth in long-lived family chat sessions.
+	// DefaultMaxTranscriptMessages caps the outbound direct-LLM prompt context window
+	// (20 user/assistant turns) while full session history remains durably persisted in SQLite.
 	DefaultMaxTranscriptMessages = 40
+
+	maxSessionTitleLen = 200
 )
 
 var (
@@ -167,29 +169,34 @@ func DecideTrack(in DecisionInput) (Decision, error) {
 }
 
 // SessionRecord stores the live routing state and canonical transcript of a cloud session.
+// Entries holds canonical hub-protocol-v1.schema.json TranscriptEntry objects;
+// Transcript is derived from Entries for backwards-compatible direct-chat views.
 type SessionRecord struct {
-	ID                 string           `json:"id"`
-	UserID             string           `json:"userId"`
-	ProfileID          string           `json:"profileId,omitempty"`
-	Title              string           `json:"title"`
-	Track              string           `json:"track"` // "direct" | "worker" | "c2c"
-	ModePreference     string           `json:"modePreference"`
-	RoutingReason      string           `json:"routingReason,omitempty"`
-	ProviderID         string           `json:"providerId"`
-	Model              string           `json:"model,omitempty"`
-	SystemPrompt       string           `json:"systemPrompt,omitempty"`
-	EnableGoogleSearch bool             `json:"enableGoogleSearch"`
-	WorkerID           string           `json:"workerId,omitempty"`
-	NodeID             string           `json:"nodeId,omitempty"`
-	UpgradedFrom       string           `json:"upgradedFrom,omitempty"`
-	Hydrated           bool             `json:"hydrated,omitempty"`
-	Transcript         []direct.Message `json:"transcript"`
-	CreatedAt          time.Time        `json:"createdAt"`
-	UpdatedAt          time.Time        `json:"updatedAt"`
+	ID                 string                     `json:"id"`
+	UserID             string                     `json:"userId"`
+	ProfileID          string                     `json:"profileId,omitempty"`
+	Title              string                     `json:"title"`
+	Track              string                     `json:"track"` // "direct" | "worker" | "c2c"
+	ModePreference     string                     `json:"modePreference"`
+	RoutingReason      string                     `json:"routingReason,omitempty"`
+	ProviderID         string                     `json:"providerId"`
+	Model              string                     `json:"model,omitempty"`
+	SystemPrompt       string                     `json:"systemPrompt,omitempty"`
+	EnableGoogleSearch bool                       `json:"enableGoogleSearch"`
+	WorkerID           string                     `json:"workerId,omitempty"`
+	NodeID             string                     `json:"nodeId,omitempty"`
+	UpgradedFrom       string                     `json:"upgradedFrom,omitempty"`
+	Hydrated           bool                       `json:"hydrated,omitempty"`
+	Entries            []protocol.TranscriptEntry `json:"entries"`
+	Transcript         []direct.Message           `json:"transcript"`
+	CreatedAt          time.Time                  `json:"createdAt"`
+	UpdatedAt          time.Time                  `json:"updatedAt"`
 }
 
-// Manager owns cloud session state, execution track routing, direct turns, and track switching/upgrade.
+// Manager owns cloud session state, durable vertical SQLite persistence, execution track routing,
+// direct turns, and track switching/upgrade.
 type Manager struct {
+	store          *sessionStore
 	creds          CredentialResolver
 	directRegistry *direct.Registry
 	workers        WorkerRunner
@@ -202,7 +209,8 @@ type Manager struct {
 }
 
 // NewManager constructs a dual-track cloud session Manager using explicit constructor DI.
-func NewManager(deps Deps) *Manager {
+// When deps.SQLDB is non-nil, it migrates cloud_sessions + cloud_entries and hydrates persisted sessions.
+func NewManager(deps Deps) (*Manager, error) {
 	reg := deps.Direct
 	if reg == nil {
 		reg = direct.NewDefaultRegistry(nil)
@@ -211,15 +219,31 @@ func NewManager(deps Deps) *Manager {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+
+	st, err := openSessionStore(context.Background(), deps.SQLDB)
+	if err != nil {
+		return nil, err
+	}
+	hydrated, err := st.loadAll(context.Background())
+	if err != nil {
+		return nil, err
+	}
+
 	return &Manager{
+		store:          st,
 		creds:          deps.Creds,
 		directRegistry: reg,
 		workers:        deps.Workers,
 		hub:            deps.Hub,
 		maxTranscript:  DefaultMaxTranscriptMessages,
 		now:            nowFn,
-		sessions:       make(map[string]*SessionRecord),
-	}
+		sessions:       hydrated,
+	}, nil
+}
+
+// Persistent reports whether vertical SQLite persistence (cloud_sessions + cloud_entries) is active.
+func (m *Manager) Persistent() bool {
+	return m != nil && m.store != nil
 }
 
 // CreateSessionInput configures a new routed cloud session.
@@ -237,7 +261,7 @@ type CreateSessionInput struct {
 	EffectivePolicy    db.CapabilityPolicy
 }
 
-// CreateSession evaluates execution track routing and creates a SessionRecord.
+// CreateSession evaluates execution track routing, persists the session row, and returns SessionRecord.
 func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (SessionRecord, error) {
 	providerID := strings.TrimSpace(in.ProviderID)
 	if providerID == "" {
@@ -290,13 +314,16 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (Ses
 		return SessionRecord{}, err
 	}
 
-	sessID, err := randomSessionID()
+	sessID, err := randomPrefixedID("csess_")
 	if err != nil {
 		return SessionRecord{}, err
 	}
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = "Cloud Session"
+	}
+	if len(title) > maxSessionTitleLen {
+		title = title[:maxSessionTitleLen]
 	}
 	modePref := strings.ToLower(strings.TrimSpace(in.ModePreference))
 	if modePref == "" {
@@ -316,6 +343,7 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (Ses
 		Model:              model,
 		SystemPrompt:       strings.TrimSpace(in.SystemPrompt),
 		EnableGoogleSearch: in.EnableGoogleSearch,
+		Entries:            []protocol.TranscriptEntry{},
 		Transcript:         []direct.Message{},
 		CreatedAt:          now,
 		UpdatedAt:          now,
@@ -340,6 +368,13 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (Ses
 		rec.NodeID = lease.NodeID
 	}
 
+	if err := m.store.insertSession(ctx, rec); err != nil {
+		if rec.WorkerID != "" && m.workers != nil {
+			_ = m.workers.StopWorker(ctx, rec.WorkerID, "persist_failed")
+		}
+		return SessionRecord{}, err
+	}
+
 	m.mu.Lock()
 	m.sessions[rec.ID] = rec
 	cp := cloneSession(rec)
@@ -358,7 +393,7 @@ func (m *Manager) GetSession(sessionID string) (SessionRecord, bool) {
 	return cloneSession(rec), true
 }
 
-// ListSessions lists cloud sessions, optionally filtered to a single userID.
+// ListSessions lists cloud sessions, optionally filtered to a single userID, sorted by updatedAt DESC.
 func (m *Manager) ListSessions(filterUserID string) []SessionRecord {
 	filter := strings.TrimSpace(filterUserID)
 	m.mu.RLock()
@@ -377,6 +412,69 @@ func (m *Manager) ListSessions(filterUserID string) []SessionRecord {
 	return out
 }
 
+// RenameSession updates a cloud session's title durably in SQLite and memory.
+func (m *Manager) RenameSession(ctx context.Context, sessionID, title string) (SessionRecord, error) {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		return SessionRecord{}, fmt.Errorf("title is required")
+	}
+	if len(cleanTitle) > maxSessionTitleLen {
+		return SessionRecord{}, fmt.Errorf("title exceeds maximum length (%d characters)", maxSessionTitleLen)
+	}
+	id := strings.TrimSpace(sessionID)
+
+	m.mu.RLock()
+	_, exists := m.sessions[id]
+	m.mu.RUnlock()
+	if !exists {
+		return SessionRecord{}, ErrSessionNotFound
+	}
+
+	now := m.now().UTC()
+	if err := m.store.renameSession(ctx, id, cleanTitle, now); err != nil {
+		return SessionRecord{}, err
+	}
+
+	m.mu.Lock()
+	live, ok := m.sessions[id]
+	if !ok {
+		m.mu.Unlock()
+		return SessionRecord{}, ErrSessionNotFound
+	}
+	live.Title = cleanTitle
+	live.UpdatedAt = now
+	updated := cloneSession(live)
+	m.mu.Unlock()
+	return updated, nil
+}
+
+// DeleteSession stops any attached compute worker, deletes the session and its cascaded entries
+// from SQLite, and removes it from memory.
+func (m *Manager) DeleteSession(ctx context.Context, sessionID string) error {
+	id := strings.TrimSpace(sessionID)
+
+	m.mu.RLock()
+	rec, exists := m.sessions[id]
+	if !exists {
+		m.mu.RUnlock()
+		return ErrSessionNotFound
+	}
+	workerID := rec.WorkerID
+	m.mu.RUnlock()
+
+	if workerID != "" && m.workers != nil {
+		_ = m.workers.StopWorker(ctx, workerID, "session_deleted")
+	}
+	if err := m.store.deleteSession(ctx, id); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	delete(m.sessions, id)
+	m.mu.Unlock()
+	return nil
+}
+
 // DirectTurnInput executes one sandbox-free direct turn on an active TrackDirect session.
 type DirectTurnInput struct {
 	SessionID          string
@@ -389,7 +487,8 @@ type DirectTurnInput struct {
 }
 
 // ExecuteDirectTurn decrypts the user+profile official api_key strictly in memory via DI,
-// calls the pure-Go direct LLM adapter, and appends both messages to the bounded canonical transcript.
+// calls the pure-Go direct LLM adapter, and atomically appends canonical user_prompt +
+// assistant_message TranscriptEntries to cloud_entries (O(1) append).
 func (m *Manager) ExecuteDirectTurn(
 	ctx context.Context,
 	in DirectTurnInput,
@@ -442,6 +541,7 @@ func (m *Manager) ExecuteDirectTurn(
 		messages = messages[len(messages)-m.maxTranscript:]
 	}
 
+	turnStart := m.now().UTC()
 	res, err := m.directRegistry.StreamTurn(ctx, direct.TurnRequest{
 		ProviderID:         snap.ProviderID,
 		Model:              model,
@@ -455,23 +555,49 @@ func (m *Manager) ExecuteDirectTurn(
 	if err != nil {
 		return direct.TurnResult{}, SessionRecord{}, err
 	}
+	turnEnd := m.now().UTC()
 
-	now := m.now().UTC()
+	userEntryID, err := randomPrefixedID("ent_")
+	if err != nil {
+		return direct.TurnResult{}, SessionRecord{}, err
+	}
+	asstEntryID, err := randomPrefixedID("ent_")
+	if err != nil {
+		return direct.TurnResult{}, SessionRecord{}, err
+	}
+
+	var durPtr *int64
+	if durMs := turnEnd.Sub(turnStart).Milliseconds(); durMs >= 0 {
+		durPtr = protocol.Int64Ptr(durMs)
+	}
+	newEntries := []protocol.TranscriptEntry{
+		protocol.NewUserPromptEntry(userEntryID, prompt, turnStart),
+		protocol.NewAssistantMessageEntry(
+			asstEntryID,
+			res.Text,
+			turnEnd,
+			snap.ProviderID,
+			res.Model,
+			toProtocolUsage(res.Usage),
+			durPtr,
+		),
+	}
+
 	m.mu.Lock()
 	live, exists := m.sessions[snap.ID]
 	if !exists {
 		m.mu.Unlock()
 		return direct.TurnResult{}, SessionRecord{}, ErrSessionNotFound
 	}
-	live.Model = res.Model
-	live.Transcript = append(live.Transcript,
-		direct.Message{Role: "user", Text: prompt},
-		direct.Message{Role: "assistant", Text: res.Text},
-	)
-	if m.maxTranscript > 0 && len(live.Transcript) > m.maxTranscript {
-		live.Transcript = append([]direct.Message(nil), live.Transcript[len(live.Transcript)-m.maxTranscript:]...)
+	startSeq := len(live.Entries)
+	if err := m.store.appendEntries(ctx, live.ID, startSeq, newEntries, res.Model, turnEnd); err != nil {
+		m.mu.Unlock()
+		return direct.TurnResult{}, SessionRecord{}, err
 	}
-	live.UpdatedAt = now
+	live.Model = res.Model
+	live.Entries = append(live.Entries, newEntries...)
+	live.Transcript = deriveMessagesFromEntries(live.Entries)
+	live.UpdatedAt = turnEnd
 	updated := cloneSession(live)
 	m.mu.Unlock()
 
@@ -601,18 +727,25 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (Session
 		m.mu.Unlock()
 		return SessionRecord{}, ErrSessionNotFound
 	}
+	next := *live
 	if prevTrack != decision.Track {
-		live.UpgradedFrom = prevTrack
+		next.UpgradedFrom = prevTrack
 	}
-	live.Track = decision.Track
-	live.ModePreference = targetTrack
-	live.RoutingReason = decision.Reason
-	live.ProviderID = providerID
-	live.Model = model
-	live.WorkerID = newWorkerID
-	live.NodeID = newNodeID
-	live.Hydrated = hydrated
-	live.UpdatedAt = now
+	next.Track = decision.Track
+	next.ModePreference = targetTrack
+	next.RoutingReason = decision.Reason
+	next.ProviderID = providerID
+	next.Model = model
+	next.WorkerID = newWorkerID
+	next.NodeID = newNodeID
+	next.Hydrated = hydrated
+	next.UpdatedAt = now
+
+	if err := m.store.updateSessionRouting(ctx, &next); err != nil {
+		m.mu.Unlock()
+		return SessionRecord{}, err
+	}
+	*live = next
 	updated := cloneSession(live)
 	m.mu.Unlock()
 
@@ -643,8 +776,12 @@ func (m *Manager) dispatchSessionHydrate(
 		}
 	}
 
-	history := make([]map[string]any, 0, len(sess.Transcript))
-	for _, msg := range sess.Transcript {
+	msgs := sess.Transcript
+	if len(msgs) == 0 && len(sess.Entries) > 0 {
+		msgs = deriveMessagesFromEntries(sess.Entries)
+	}
+	history := make([]map[string]any, 0, len(msgs))
+	for _, msg := range msgs {
 		history = append(history, map[string]any{
 			"role": msg.Role,
 			"text": msg.Text,
@@ -688,17 +825,49 @@ func (m *Manager) decryptDirectAPIKey(ctx context.Context, profileID, providerID
 	return m.creds.DecryptDirectAPIKey(ctx, profileID, providerID, m.directRegistry.CanonicalID)
 }
 
+func deriveMessagesFromEntries(entries []protocol.TranscriptEntry) []direct.Message {
+	out := make([]direct.Message, 0, len(entries))
+	for _, e := range entries {
+		switch e.Type {
+		case protocol.EntryTypeUserPrompt:
+			out = append(out, direct.Message{Role: "user", Text: e.Text})
+		case protocol.EntryTypeAssistantMessage:
+			out = append(out, direct.Message{Role: "assistant", Text: e.Text})
+		}
+	}
+	return out
+}
+
+func toProtocolUsage(u direct.Usage) *protocol.TokenUsage {
+	if u.InputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 {
+		return nil
+	}
+	out := &protocol.TokenUsage{}
+	if u.InputTokens > 0 {
+		out.InputTokens = protocol.Int64Ptr(int64(u.InputTokens))
+	}
+	if u.OutputTokens > 0 {
+		out.OutputTokens = protocol.Int64Ptr(int64(u.OutputTokens))
+	}
+	if u.TotalTokens > 0 {
+		out.TotalTokens = protocol.Int64Ptr(int64(u.TotalTokens))
+	}
+	return out
+}
+
 func cloneSession(s *SessionRecord) SessionRecord {
 	cp := *s
+	cp.Entries = make([]protocol.TranscriptEntry, len(s.Entries))
+	copy(cp.Entries, s.Entries)
 	cp.Transcript = make([]direct.Message, len(s.Transcript))
 	copy(cp.Transcript, s.Transcript)
 	return cp
 }
 
-func randomSessionID() (string, error) {
+func randomPrefixedID(prefix string) (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	return "csess_" + hex.EncodeToString(b[:]), nil
+	return prefix + hex.EncodeToString(b[:]), nil
 }

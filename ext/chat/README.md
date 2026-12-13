@@ -7,8 +7,9 @@ Self-contained dual-track cloud chat extension providing pure-Go stateless direc
 - **`internal/auth`**: `Store`, `ResolveCaller`, `RequireBearer` middleware.
 - **`internal/db`**: `CapabilityPolicy`, `CredentialMode*`, `ProfileRecord` lookup via `authStore.Backend()`, `ErrNotFound`.
 - **`internal/hub`**: `*hub.Hub` (`FindNode`, `SendToNode`) for dispatching `session.hydrate` envelopes during `direct` -> `worker` / `c2c` handoffs.
-- **`internal/protocol`**: `NewEnvelope`, `TypeSessionHydrate`.
+- **`internal/protocol`**: `NewEnvelope`, `TypeSessionHydrate`, `TranscriptEntry`, `TokenUsage`, `NewUserPromptEntry`, `NewAssistantMessageEntry`.
 - **Internal Subpackage:** `ext/chat/direct` (pure-Go stdlib HTTP/SSE adapters for `gemini`, `openai`, and `anthropic`).
+- **Database Handle (via DI):** Optional `*sql.DB` injected from `(*db.SQLiteStore).SQLDB()` in `cmd/polyglot-server/main.go`.
 
 ## 2. Exposed APIs
 
@@ -16,8 +17,10 @@ Yes — mounted behind `auth.RequireBearer` via `(*Handler).RegisterRoutes(mux, 
 
 - `GET /v1/cloud-sessions` — List cloud sessions visible to the caller plus supported direct LLM providers.
 - `POST /v1/cloud-sessions` — Evaluate `DecideTrack` against RBAC `CapabilityPolicy` & ADR 0003 guardrails and create a routed session (`auto` | `direct` | `worker` | `c2c`).
-- `GET /v1/cloud-sessions/{id}` — Retrieve a single cloud session and its transcript.
-- `POST /v1/cloud-sessions/{id}/turns` — Execute a sandbox-free direct LLM turn (returns JSON or `text/event-stream` SSE deltas).
+- `GET /v1/cloud-sessions/{id}` — Retrieve a single cloud session with canonical SoT `entries` (`TranscriptEntry[]`) and derived `transcript`.
+- `PATCH /v1/cloud-sessions/{id}` — Rename a cloud session (`{"title": "..."}`), persisted durably in SQLite (owner or `SA` only).
+- `DELETE /v1/cloud-sessions/{id}` — Delete a cloud session, cascade-delete its `cloud_entries`, and stop any attached compute worker (owner or `SA` only).
+- `POST /v1/cloud-sessions/{id}/turns` — Execute a sandbox-free direct LLM turn (returns JSON or `text/event-stream` SSE deltas) and atomically append `user_prompt` + `assistant_message` entries to `cloud_entries`.
 - `POST /v1/cloud-sessions/{id}/switch` — Seamlessly upgrade/downgrade/handoff between `direct`, `worker`, and `c2c` while preserving transcript context and enforcing policy ceilings.
 
 ## 3. Business Responsibility & Mechanism
@@ -30,7 +33,10 @@ Provides instant, zero-sandbox cloud chat (`gemini-4-hydrogen` / OpenAI / Anthro
 
 ## 4. Infrastructure & Configuration Footprint
 
-- **Database Tables:** Currently stores active session records in memory (`DefaultMaxTranscriptMessages = 40`); vertical SQLite persistence (`cloud_sessions` + `cloud_entries` via `(*db.SQLiteStore).SQLDB()`) is scheduled in Checkpoint 3 per ADR 0004.
+- **Database Tables (Vertically Owned by `ext/chat`):**
+  - `cloud_sessions`: Stores routing metadata, provider/model, title, track, and timestamps (`idx_cloud_sessions_user_updated` on `(user_id, updated_at_ms DESC)`).
+  - `cloud_entries`: 1:1 isomorphic with Desktop `polyglot_db.dart`'s `transcript_entries` (`(id, session_id, seq, kind, agent_id, model_id, model_label, payload_json, timestamp_ms)`, `PRIMARY KEY (session_id, seq)`, `ON DELETE CASCADE`), storing canonical `hub-protocol-v1.schema.json` `TranscriptEntry` JSON payloads via `O(1)` incremental append transactions.
+  - Automatically created and hydrated on startup when `--storage-driver=sqlite` (via injected `*sql.DB`); gracefully falls back to in-memory operation on `--storage-driver=file`.
 - **Environment Variables / Flags:** None directly (outbound HTTPS calls use the container's standard CA bundle).
 - **External Infrastructure:** Outbound HTTPS access to official provider APIs (`generativelanguage.googleapis.com`, `api.openai.com`, `api.anthropic.com`, or profile-configured `baseUrl`).
 

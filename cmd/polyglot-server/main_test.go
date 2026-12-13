@@ -475,18 +475,23 @@ func TestFederationDIWiringCredentialsAndChat(t *testing.T) {
 	defer workerMgr.Close()
 	directReg := direct.NewDefaultRegistry(geminiSrv.Client())
 
-	chatMgr := chat.NewManager(chat.Deps{
+	chatMgr, err := chat.NewManager(chat.Deps{
+		SQLDB:   sqlStore.SQLDB(),
 		Creds:   chatCredentialsAdapter{svc: credsSvc},
 		Direct:  directReg,
 		Workers: chatWorkersAdapter{mgr: workerMgr},
 		Hub:     h,
 	})
+	if err != nil {
+		t.Fatalf("chat.NewManager: %v", err)
+	}
 	ts := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, nil, httpHandlerOptions{
 		adminHandler:    adminHandler,
 		credentialsSvc:  credsSvc,
 		workerManager:   workerMgr,
 		workerHandler:   workers.NewHandler(workerMgr, authStore),
 		directRegistry:  directReg,
+		chatManager:     chatMgr,
 		chatHandler:     chat.NewHandler(chatMgr, authStore),
 		vaultConfigured: credsSvc.VaultConfigured(),
 	}))

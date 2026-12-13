@@ -831,7 +831,7 @@ paths:
   /v1/cloud-sessions/{id}:
     get:
       tags: [Cloud Sessions]
-      summary: Fetch cloud session state, active track, and canonical transcript
+      summary: Fetch cloud session state, active track, canonical SoT entries (TranscriptEntry[]), and derived transcript
       security:
         - BearerAuth: []
       parameters:
@@ -842,7 +842,54 @@ paths:
             type: string
       responses:
         "200":
-          description: Cloud session record
+          description: Cloud session record (includes canonical entries[] aligned with hub-protocol-v1.schema.json and backwards-compatible transcript[])
+        "404":
+          description: Cloud session not found
+    patch:
+      tags: [Cloud Sessions]
+      summary: Rename a cloud session durably (owner or SA only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title:
+                  type: string
+                  maxLength: 200
+      responses:
+        "200":
+          description: Updated cloud session record
+        "403":
+          description: Cannot rename another user's cloud session
+        "404":
+          description: Cloud session not found
+    delete:
+      tags: [Cloud Sessions]
+      summary: Delete a cloud session, cascade-delete its cloud_entries, and stop any attached worker (owner or SA only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cloud session deleted
+        "403":
+          description: Cannot delete another user's cloud session
         "404":
           description: Cloud session not found
 
