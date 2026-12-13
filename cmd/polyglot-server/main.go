@@ -50,6 +50,7 @@ func main() {
 	sqlitePath := flag.String("sqlite-path", os.Getenv("POLYGLOT_SQLITE_PATH"), "SQLite database path when --storage-driver=sqlite (defaults to <data-dir>/polyglot.db)")
 	trustProxy := flag.Bool("trust-proxy", true, "Trust right-most non-private X-Forwarded-For IP when requests arrive from loopback/private reverse proxies")
 	enableDocs := flag.Bool("enable-docs", true, "Serve embedded OpenAPI YAML (/openapi.yaml, /v1/openapi.yaml) and interactive docs UI (/docs)")
+	apiBaseURL := flag.String("api-base-url", os.Getenv("POLYGLOT_API_BASE_URL"), "Optional public Hub base URL injected into served OpenAPI YAML (e.g. https://hub.example.com)")
 	corsAllowedOrigins := flag.String("cors-allowed-origins", os.Getenv("POLYGLOT_CORS_ALLOWED_ORIGINS"), "Comma-separated Origin allowlist for browser CORS (e.g. https://docs.example.com,https://app.example.com)")
 	exportSnapshotPath := flag.String("export-snapshot", "", "Export CanonicalSnapshot JSON to the given file path (or '-' for stdout) and exit")
 	importSnapshotPath := flag.String("import-snapshot", "", "Import CanonicalSnapshot JSON from the given file path into the configured storage driver and exit")
@@ -152,9 +153,11 @@ func main() {
 	pairLimiter := auth.NewIPRateLimiter(limiterCfg)
 
 	handler := newHTTPHandler(authStore, h, version, acpdBridge, pairLimiter, httpHandlerOptions{
-		adminHandler:   adminHandler,
-		enableDocs:     *enableDocs,
-		allowedOrigins: parseOriginAllowlist(*corsAllowedOrigins),
+		adminHandler:    adminHandler,
+		enableDocs:      *enableDocs,
+		apiBaseURL:      *apiBaseURL,
+		vaultConfigured: credVault != nil,
+		allowedOrigins:  parseOriginAllowlist(*corsAllowedOrigins),
 	})
 
 	srv := &http.Server{
@@ -271,9 +274,11 @@ func runImportSnapshot(ctx context.Context, dst store.Store, inputPath string) e
 }
 
 type httpHandlerOptions struct {
-	adminHandler   *admin.Handler
-	enableDocs     bool
-	allowedOrigins map[string]struct{}
+	adminHandler    *admin.Handler
+	enableDocs      bool
+	apiBaseURL      string
+	vaultConfigured bool
+	allowedOrigins  map[string]struct{}
 }
 
 func newHTTPHandler(
@@ -295,7 +300,7 @@ func newHTTPHandler(
 	}
 
 	if cfg.enableDocs {
-		api.RegisterDocsRoutes(mux)
+		api.RegisterDocsRoutes(mux, cfg.apiBaseURL)
 	}
 	if cfg.adminHandler != nil {
 		cfg.adminHandler.RegisterRoutes(mux, requireAuth)
@@ -319,6 +324,7 @@ func newHTTPHandler(
 		if authStore != nil && authStore.Backend() != nil {
 			resp["storageDriver"] = authStore.Backend().Driver()
 		}
+		resp["vaultConfigured"] = cfg.vaultConfigured
 		if acpdBridge != nil {
 			resp["acpdBackend"] = acpdBridge.Status()
 		}
