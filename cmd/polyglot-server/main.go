@@ -17,11 +17,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/polyglot-acp/polyglot-server/api"
+	"github.com/polyglot-acp/polyglot-server/internal/admin"
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/backend"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 	"github.com/polyglot-acp/polyglot-server/internal/store"
+	"github.com/polyglot-acp/polyglot-server/internal/vault"
 )
 
 // version is overridden at release build time via -ldflags "-X main.version=...".
@@ -46,6 +49,8 @@ func main() {
 	storageDriver := flag.String("storage-driver", envOrDefault("POLYGLOT_STORAGE_DRIVER", store.DriverFile), "Storage driver: file (C2C devices.json) or sqlite (pure-Go multi-user DB)")
 	sqlitePath := flag.String("sqlite-path", os.Getenv("POLYGLOT_SQLITE_PATH"), "SQLite database path when --storage-driver=sqlite (defaults to <data-dir>/polyglot.db)")
 	trustProxy := flag.Bool("trust-proxy", true, "Trust right-most non-private X-Forwarded-For IP when requests arrive from loopback/private reverse proxies")
+	enableDocs := flag.Bool("enable-docs", true, "Serve embedded OpenAPI YAML (/openapi.yaml, /v1/openapi.yaml) and interactive docs UI (/docs)")
+	corsAllowedOrigins := flag.String("cors-allowed-origins", os.Getenv("POLYGLOT_CORS_ALLOWED_ORIGINS"), "Comma-separated Origin allowlist for browser CORS (e.g. https://docs.example.com,https://app.example.com)")
 	exportSnapshotPath := flag.String("export-snapshot", "", "Export CanonicalSnapshot JSON to the given file path (or '-' for stdout) and exit")
 	importSnapshotPath := flag.String("import-snapshot", "", "Import CanonicalSnapshot JSON from the given file path into the configured storage driver and exit")
 	pair := flag.Bool("pair", false, "Mint and print a short-lived single-use pairing code on startup")
@@ -99,6 +104,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	credVault, err := vault.OpenFromEnv()
+	if err != nil {
+		logger.Error("failed to initialize credential vault", "env", vault.KeyEnvVar, "err", err)
+		os.Exit(1)
+	}
+
+	adminHandler, err := admin.NewHandler(authStore, credVault)
+	if err != nil {
+		logger.Error("failed to initialize admin API handler", "err", err)
+		os.Exit(1)
+	}
+
 	if shouldMintStartupPairingCode(authStore, *pair, *pairIfEmpty) {
 		label := "startup"
 		if !*pair && *pairIfEmpty {
@@ -134,7 +151,11 @@ func main() {
 	limiterCfg.TrustPrivateProxy = *trustProxy
 	pairLimiter := auth.NewIPRateLimiter(limiterCfg)
 
-	handler := newHTTPHandler(authStore, h, version, acpdBridge, pairLimiter)
+	handler := newHTTPHandler(authStore, h, version, acpdBridge, pairLimiter, httpHandlerOptions{
+		adminHandler:   adminHandler,
+		enableDocs:     *enableDocs,
+		allowedOrigins: parseOriginAllowlist(*corsAllowedOrigins),
+	})
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -161,6 +182,8 @@ func main() {
 			"addr", ln.Addr().String(),
 			"dataDir", *dataDir,
 			"storageDriver", backendStore.Driver(),
+			"vaultConfigured", credVault != nil,
+			"docsEnabled", *enableDocs,
 			"version", version,
 			"protocolVersion", protocol.ProtocolVersion,
 		)
@@ -247,17 +270,35 @@ func runImportSnapshot(ctx context.Context, dst store.Store, inputPath string) e
 	return store.ImportSnapshot(ctx, dst, snap)
 }
 
+type httpHandlerOptions struct {
+	adminHandler   *admin.Handler
+	enableDocs     bool
+	allowedOrigins map[string]struct{}
+}
+
 func newHTTPHandler(
 	authStore *auth.Store,
 	h *hub.Hub,
 	serverVersion string,
 	acpdBridge *backend.Bridge,
 	pairLimiter *auth.IPRateLimiter,
+	opts ...httpHandlerOptions,
 ) http.Handler {
+	var cfg httpHandlerOptions
+	if len(opts) > 0 {
+		cfg = opts[0]
+	}
 	mux := http.NewServeMux()
 	requireAuth := auth.RequireBearer(authStore)
 	if pairLimiter == nil {
 		pairLimiter = auth.NewIPRateLimiter(auth.DefaultPairRateLimiterConfig())
+	}
+
+	if cfg.enableDocs {
+		api.RegisterDocsRoutes(mux)
+	}
+	if cfg.adminHandler != nil {
+		cfg.adminHandler.RegisterRoutes(mux, requireAuth)
 	}
 
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
@@ -422,7 +463,7 @@ func newHTTPHandler(
 		})
 	})
 
-	return mux
+	return withCORS(mux, cfg.allowedOrigins)
 }
 
 func shouldMintStartupPairingCode(authStore *auth.Store, pair, pairIfEmpty bool) bool {

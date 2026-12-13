@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/polyglot-acp/polyglot-server/internal/admin"
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/store"
@@ -267,5 +268,67 @@ func TestSnapshotCLIExportAndImportFileToSQLite(t *testing.T) {
 	got, ok := migratedAuth.Authenticate(token)
 	if !ok || got.ID != dev.ID {
 		t.Fatalf("migrated device auth = (%+v, %v), want %q", got, ok, dev.ID)
+	}
+}
+
+func TestDocsAndCORSAllowlistMiddleware(t *testing.T) {
+	t.Parallel()
+
+	authStore, err := auth.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("auth.Open() error = %v", err)
+	}
+	adminHandler, err := admin.NewHandler(authStore, nil)
+	if err != nil {
+		t.Fatalf("admin.NewHandler() error = %v", err)
+	}
+	h := hub.New()
+	defer h.Close()
+
+	ts := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, nil, httpHandlerOptions{
+		adminHandler:   adminHandler,
+		enableDocs:     true,
+		allowedOrigins: parseOriginAllowlist("https://docs.example.com, *"),
+	}))
+	defer ts.Close()
+
+	// 1. /openapi.yaml and /docs return 200.
+	respYAML, err := http.Get(ts.URL + "/openapi.yaml")
+	if err != nil || respYAML.StatusCode != http.StatusOK {
+		t.Fatalf("GET /openapi.yaml = (%v, %v)", respYAML, err)
+	}
+	_ = respYAML.Body.Close()
+
+	respDocs, err := http.Get(ts.URL + "/docs")
+	if err != nil || respDocs.StatusCode != http.StatusOK {
+		t.Fatalf("GET /docs = (%v, %v)", respDocs, err)
+	}
+	_ = respDocs.Body.Close()
+
+	// 2. Allowed origin gets exact Access-Control-Allow-Origin on preflight OPTIONS.
+	preReq, _ := http.NewRequest(http.MethodOptions, ts.URL+"/v1/me", nil)
+	preReq.Header.Set("Origin", "https://docs.example.com")
+	preResp, err := http.DefaultClient.Do(preReq)
+	if err != nil {
+		t.Fatalf("OPTIONS /v1/me error = %v", err)
+	}
+	_ = preResp.Body.Close()
+	if preResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("OPTIONS status = %d, want 204", preResp.StatusCode)
+	}
+	if got := preResp.Header.Get("Access-Control-Allow-Origin"); got != "https://docs.example.com" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want https://docs.example.com", got)
+	}
+
+	// 3. Disallowed origin gets no CORS header (even though '*' was passed in input CSV).
+	badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/health", nil)
+	badReq.Header.Set("Origin", "https://evil.example.net")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("GET /v1/health error = %v", err)
+	}
+	_ = badResp.Body.Close()
+	if got := badResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("unexpected CORS header for disallowed origin: %q", got)
 	}
 }
