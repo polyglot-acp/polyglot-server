@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -23,6 +22,7 @@ import (
 	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
 	"github.com/polyglot-acp/polyglot-server/ext/credentials"
 	"github.com/polyglot-acp/polyglot-server/ext/docs"
+	"github.com/polyglot-acp/polyglot-server/ext/o11y"
 	"github.com/polyglot-acp/polyglot-server/ext/workers"
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/db"
@@ -71,12 +71,31 @@ func main() {
 	workerBridgeToken := flag.String("worker-bridge-token", firstEnv("WORKER_BRIDGE_TOKEN", "POLYGLOT_WORKER_BRIDGE_TOKEN"), "Optional Bearer token sent when calling --worker-bridge-url")
 	hubWSURL := flag.String("hub-ws-url", os.Getenv("POLYGLOT_HUB_WS_URL"), "Public WebSocket URL passed to outbound workers (defaults to deriving wss://<api-base-url>/v1/ws)")
 	workerIdleTTL := flag.Duration("worker-idle-ttl", workers.DefaultIdleTTL, "Idle timeout before reaping inactive worker leases")
+	otlpEndpoint := flag.String("otlp-endpoint", firstEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "POLYGLOT_OTLP_ENDPOINT"), "Optional OTLP/HTTP collector endpoint for metrics and traces (e.g. http://polyglot-fluent-bit:4318)")
+	logFormat := flag.String("log-format", os.Getenv("POLYGLOT_LOG_FORMAT"), "Log format: json or text (defaults to json when --otlp-endpoint is configured)")
 	flag.Parse()
-
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	tel, err := o11y.Init(ctx, o11y.Config{
+		ServiceName:    "polyglot-server",
+		ServiceVersion: version,
+		OTLPEndpoint:   *otlpEndpoint,
+		LogFormat:      *logFormat,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize observability extension: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if shutErr := tel.Shutdown(shutCtx); shutErr != nil {
+			tel.Logger().Warn("observability shutdown error", "err", shutErr)
+		}
+	}()
+	logger := tel.Logger()
 
 	// ── Core (internal/*): Minimal C2C Hub, DB, Identity & Frozen RBAC ──────────
 	backendStore, err := openStorageBackend(ctx, *storageDriver, *dataDir, *sqlitePath)
@@ -127,7 +146,10 @@ func main() {
 		fmt.Printf("Redeem via: POST http://%s/v1/pair {\"pairingCode\":%q,\"deviceName\":\"My Device\",\"role\":\"dual\"}\n", *addr, code.Code)
 	}
 
-	opts := []hub.Option{hub.WithLogger(logger)}
+	opts := []hub.Option{
+		hub.WithLogger(logger),
+		hub.WithObserver(tel.HubObserver()),
+	}
 	if *devLatency > 0 {
 		logger.Warn("dev latency injection enabled", "rtt", devLatency.String())
 		opts = append(opts, hub.WithDevLatency(*devLatency))
@@ -216,6 +238,7 @@ func main() {
 		directRegistry:  directRegistry,
 		chatManager:     chatMgr,
 		chatHandler:     chatHandler,
+		telemetry:       tel,
 		enableDocs:      *enableDocs,
 		apiBaseURL:      *apiBaseURL,
 		vaultConfigured: credsSvc.VaultConfigured(),
@@ -343,6 +366,7 @@ type httpHandlerOptions struct {
 	directRegistry  *direct.Registry
 	chatManager     *chat.Manager
 	chatHandler     *chat.Handler
+	telemetry       *o11y.Telemetry
 	enableDocs      bool
 	apiBaseURL      string
 	vaultConfigured bool
@@ -417,6 +441,9 @@ func newHTTPHandler(
 		}
 		if acpdBridge != nil {
 			resp["acpdBackend"] = acpdBridge.Status()
+		}
+		if cfg.telemetry != nil {
+			resp["observability"] = cfg.telemetry.Status()
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})
@@ -591,7 +618,11 @@ func newHTTPHandler(
 		})
 	})
 
-	return withCORS(mux, cfg.allowedOrigins)
+	var root http.Handler = mux
+	if cfg.telemetry != nil {
+		root = cfg.telemetry.HTTPMiddleware(root)
+	}
+	return withCORS(root, cfg.allowedOrigins)
 }
 
 func shouldMintStartupPairingCode(authStore *auth.Store, pair, pairIfEmpty bool) bool {

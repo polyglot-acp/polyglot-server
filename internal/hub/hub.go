@@ -95,11 +95,22 @@ func WithKeepalive(interval, timeout time.Duration) Option {
 	}
 }
 
+// WithObserver attaches an optional observability sink for Hub gauges, dispatch
+// metrics, and trace spans without coupling internal/hub to any OTel SDK.
+func WithObserver(obs Observer) Option {
+	return func(h *Hub) {
+		if obs != nil {
+			h.observer = obs
+		}
+	}
+}
+
 // Hub is the concurrent Milestone 1 C2C WebSocket router, Node presence registry,
 // bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
 // orchestration dispatcher.
 type Hub struct {
 	logger             *slog.Logger
+	observer           Observer
 	now                func() time.Time
 	maxMessageBytes    int64
 	writeTimeout       time.Duration
@@ -124,6 +135,7 @@ type Hub struct {
 func New(opts ...Option) *Hub {
 	h := &Hub{
 		logger:             slog.Default(),
+		observer:           noopObserver{},
 		now:                func() time.Time { return time.Now().UTC() },
 		maxMessageBytes:    defaultMaxMessageSize,
 		writeTimeout:       defaultWriteTimeout,
@@ -185,6 +197,8 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 	h.mu.Lock()
 	h.peers[peer.id] = peer
 	h.mu.Unlock()
+	h.notifyStats()
+	h.logger.Info("hub peer connected", "peerId", peer.id, "deviceId", device.ID, "role", device.Role)
 
 	writerDone := make(chan struct{})
 	go func() {
@@ -199,7 +213,10 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 	}()
 
 	defer func() {
+		nodeID := peer.NodeID()
 		h.unregisterPeer(peer)
+		h.notifyStats()
+		h.logger.Info("hub peer disconnected", "peerId", peer.id, "deviceId", device.ID, "nodeId", nodeID)
 		peer.Close()
 		<-writerDone
 		<-keepaliveDone
@@ -226,7 +243,10 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 				}
 			}
 		}
+		start := time.Now()
+		_, finishDispatch := h.observer.StartDispatch(connCtx, env.Type, peer.id, firstNonEmpty(env.NodeID, peer.NodeID()))
 		h.dispatch(peer, env)
+		finishDispatch(time.Since(start))
 	}
 }
 
@@ -297,6 +317,22 @@ func (h *Hub) PendingApprovalCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return len(h.approvals)
+}
+
+// Stats returns a point-in-time snapshot of live Hub connections, online nodes,
+// and unresolved approvals.
+func (h *Hub) Stats() Stats {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return Stats{
+		OnlineNodes:      len(h.nodes),
+		ConnectedPeers:   len(h.peers),
+		PendingApprovals: len(h.approvals),
+	}
+}
+
+func (h *Hub) notifyStats() {
+	h.observer.OnStatsChanged(h.Stats())
 }
 
 func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
@@ -433,6 +469,8 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	for _, target := range broadcastTargets {
 		target.SendDelta(presenceEnv)
 	}
+	h.notifyStats()
+	h.logger.Info("hub node registered", "nodeId", nodeID, "deviceId", peer.device.ID, "kind", kind)
 }
 
 func (h *Hub) handleNodeHeartbeat(peer *Peer, env protocol.Envelope) {
@@ -1152,6 +1190,7 @@ func (h *Hub) handleApprovalRequest(peer *Peer, env protocol.Envelope) {
 	}
 	entry.info.PendingApprovalCount = h.countNodeApprovalsLocked(nodeID)
 	h.mu.Unlock()
+	h.notifyStats()
 
 	fwd, err := protocol.NewEnvelope(env.Type, payload)
 	if err != nil {
@@ -1257,6 +1296,7 @@ func (h *Hub) handleApprovalDecision(peer *Peer, env protocol.Envelope) {
 		broadcastPeers = append(broadcastPeers, p)
 	}
 	h.mu.Unlock()
+	h.notifyStats()
 
 	// Forward winning decision exclusively to owning Node.
 	payload.NodeID = nodeID
