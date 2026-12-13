@@ -61,19 +61,25 @@ docker build --target c2s -t polyglot-server:c2s .
 | Endpoint | Auth | Description |
 | :--- | :--- | :--- |
 | `GET /v1/health` | Public | Liveness, protocol version, `storageDriver`, and `acpdBackend` status |
+| `GET /openapi.yaml` / `GET /docs` | Public (`--enable-docs`) | Embedded OpenAPI 3.1 spec and Swagger UI interactive docs shell |
 | `POST /v1/pair` | Pairing code (IP rate-limited) | Exchange a short-lived pairing code for a revocable device Bearer token |
 | `POST /v1/pairing-codes` | Bearer token | Mint an additional single-use pairing code without restarting the Hub |
 | `GET /v1/nodes` | Bearer token | List currently online Desktop / `acpd_daemon` Nodes, projects, and sessions |
 | `GET /v1/ws` | Bearer token | Polyglot Node/Hub Protocol v1 WebSocket stream |
+| `GET /v1/me` / `/v1/admin/*` | Bearer token (SA/A/M RBAC) | Single-org Users, hierarchical `SA`/`A`/`M` Roles, user-scoped invitations, and Device revocation |
+| `/v1/profiles/*` | Bearer token | User workspace Profiles and AES-256-GCM encrypted provider Credential Bindings |
 
 ## Repository Layout
 
 ```text
 polyglot-server/
-├── cmd/polyglot-server/    # CLI entrypoint, config flags, sidecar lifecycle
+├── api/                    # Embedded OpenAPI 3.1 spec (openapi-v1.yaml) & interactive /docs shell
+├── cmd/polyglot-server/    # CLI entrypoint, config flags, CORS middleware, sidecar lifecycle
 ├── internal/
 │   ├── protocol/           # Node & Hub Protocol v1 envelope and payload models
 │   ├── auth/               # Pairing codes, device tokens, Bearer middleware, proxy-aware IP rate limiter
+│   ├── admin/              # Single-org SA/A/M RBAC, User/Role/Profile/Credential REST APIs
+│   ├── vault/              # AES-256-GCM credential encryption with per-binding AAD authentication
 │   ├── hub/                # FrameTransport, WebSocket router, C2C pub/sub, sync ring, approval arbitration
 │   ├── backend/            # Cross-platform AF_UNIX UDS / WS bridge & managed polyglot-acpd supervisor
 │   ├── store/              # Pluggable Store (file C2C · pure-Go SQLite + embedded migrations · presets.json · CanonicalSnapshot)

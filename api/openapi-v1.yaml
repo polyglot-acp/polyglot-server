@@ -1,0 +1,665 @@
+openapi: 3.1.0
+info:
+  title: Polyglot Server Hub API
+  version: 1.0.0
+  description: >
+    Cloud-agnostic Control Plane REST & WebSocket API for Polyglot C2C Relay,
+    C2S Cloud Execution, Hierarchical SA/A/M RBAC, Profiles, and AES-256-GCM
+    Encrypted Credential Bindings.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+
+servers:
+  - url: /
+    description: Current Hub Origin
+
+tags:
+  - name: System
+    description: Liveness, health, and OpenAPI documentation endpoints
+  - name: Pairing & Hub
+    description: Device pairing, Bearer token bootstrap, online nodes, and WebSocket stream
+  - name: Identity & Presets
+    description: Authenticated caller identity and static RBAC preset metadata
+  - name: Admin - Roles
+    description: Three-tier SA/A/M preset and bounded custom role management
+  - name: Admin - Users & Devices
+    description: Single-organization user governance, user-scoped invitations, and device revocation
+  - name: Profiles & Credentials
+    description: User workspace profiles and AES-256-GCM encrypted provider credential bindings
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: pgt_<base64url>
+      description: Per-device revocable Bearer token issued by POST /v1/pair
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [ok, error]
+      properties:
+        ok:
+          type: boolean
+          const: false
+        error:
+          type: string
+
+    CapabilityPolicy:
+      type: object
+      properties:
+        allowedProviders:
+          type: array
+          items:
+            type: string
+          description: Empty means unrestricted
+        allowedModels:
+          type: array
+          items:
+            type: string
+          description: Empty means unrestricted
+        allowShell:
+          type: boolean
+        allowFileWrite:
+          type: boolean
+        allowNetwork:
+          type: boolean
+        allowComputerUse:
+          type: boolean
+        monthlyBudgetCents:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 0 means unrestricted
+
+    RoleRecord:
+      type: object
+      required: [id, name, baseTier, isPreset, permissions, capabilityPolicy]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        baseTier:
+          type: string
+          enum: [SA, A, M]
+        isPreset:
+          type: boolean
+        createdByUserId:
+          type: string
+        permissions:
+          type: array
+          items:
+            type: string
+        capabilityPolicy:
+          $ref: "#/components/schemas/CapabilityPolicy"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    UserRecord:
+      type: object
+      required: [id, username, displayName, roleId]
+      properties:
+        id:
+          type: string
+        username:
+          type: string
+        displayName:
+          type: string
+        roleId:
+          type: string
+        disabledAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    DeviceView:
+      type: object
+      required: [id, name, role, createdAt]
+      properties:
+        id:
+          type: string
+        userId:
+          type: string
+        name:
+          type: string
+        role:
+          type: string
+          enum: [dual, node, client]
+        createdAt:
+          type: string
+          format: date-time
+        lastSeenAt:
+          type: string
+          format: date-time
+        revokedAt:
+          type: string
+          format: date-time
+
+    ProfileRecord:
+      type: object
+      required: [id, userId, name, isDefault, capabilityPolicy]
+      properties:
+        id:
+          type: string
+        userId:
+          type: string
+        name:
+          type: string
+        isDefault:
+          type: boolean
+        capabilityPolicy:
+          $ref: "#/components/schemas/CapabilityPolicy"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    CredentialBindingView:
+      type: object
+      required: [id, profileId, providerId, mode, keyVersion, hasSecret]
+      properties:
+        id:
+          type: string
+        profileId:
+          type: string
+        providerId:
+          type: string
+        mode:
+          type: string
+          enum: [remote_node, oauth_home, api_key]
+        keyVersion:
+          type: integer
+        hasSecret:
+          type: boolean
+        meta:
+          type: object
+          additionalProperties: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+paths:
+  /v1/health:
+    get:
+      tags: [System]
+      summary: Service health, storage driver, and online node count
+      responses:
+        "200":
+          description: Service is healthy
+
+  /v1/pair:
+    post:
+      tags: [Pairing & Hub]
+      summary: Redeem a single-use pairing code for a device Bearer token (IP rate-limited)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pairingCode]
+              properties:
+                pairingCode:
+                  type: string
+                  example: ABCD-EFGH-2345
+                deviceName:
+                  type: string
+                  example: Workstation
+                role:
+                  type: string
+                  enum: [dual, node, client]
+                  default: dual
+      responses:
+        "201":
+          description: Paired successfully; raw token is returned once
+        "401":
+          description: Invalid or expired pairing code
+        "429":
+          description: Too many pairing attempts from this IP
+
+  /v1/pairing-codes:
+    post:
+      tags: [Pairing & Hub]
+      summary: Mint a single-use pairing code for the authenticated caller's account
+      security:
+        - BearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttlSeconds:
+                  type: integer
+                  minimum: 30
+                  maximum: 86400
+                label:
+                  type: string
+      responses:
+        "201":
+          description: Pairing code minted
+
+  /v1/nodes:
+    get:
+      tags: [Pairing & Hub]
+      summary: List currently connected Polyglot Nodes
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Connected nodes list
+
+  /v1/ws:
+    get:
+      tags: [Pairing & Hub]
+      summary: Upgrade to Polyglot Node/Hub Protocol v1 WebSocket stream
+      security:
+        - BearerAuth: []
+      responses:
+        "101":
+          description: Switching Protocols
+
+  /v1/me:
+    get:
+      tags: [Identity & Presets]
+      summary: Inspect authenticated user, effective role, device, quotas, and vault status
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Caller identity and runtime capabilities
+
+  /v1/admin/presets:
+    get:
+      tags: [Identity & Presets]
+      summary: Return canonical built-in SA/A/M presets, permission catalog, and default quotas
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Static presets.json metadata
+
+  /v1/admin/roles:
+    get:
+      tags: [Admin - Roles]
+      summary: List all built-in and custom roles with current A-tier quota usage
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Roles list
+    post:
+      tags: [Admin - Roles]
+      summary: Create a custom role (SA can create A/M; A can create bounded M roles within quota)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, baseTier]
+              properties:
+                name:
+                  type: string
+                baseTier:
+                  type: string
+                  enum: [A, M]
+                permissions:
+                  type: array
+                  items:
+                    type: string
+                capabilityPolicy:
+                  $ref: "#/components/schemas/CapabilityPolicy"
+      responses:
+        "201":
+          description: Custom role created
+        "403":
+          description: Privilege escalation rejected or custom role quota exceeded
+
+  /v1/admin/roles/{id}:
+    patch:
+      tags: [Admin - Roles]
+      summary: Update a custom role (enforces creator ownership for A-tier and strict subset rules)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                permissions:
+                  type: array
+                  items:
+                    type: string
+                capabilityPolicy:
+                  $ref: "#/components/schemas/CapabilityPolicy"
+      responses:
+        "200":
+          description: Custom role updated
+        "403":
+          description: Preset immutable, not role owner, or privilege escalation rejected
+    delete:
+      tags: [Admin - Roles]
+      summary: Delete an unassigned custom role
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Role deleted
+        "409":
+          description: Role is still assigned to one or more users
+
+  /v1/admin/users:
+    get:
+      tags: [Admin - Users & Devices]
+      summary: List organization users
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Users list
+    post:
+      tags: [Admin - Users & Devices]
+      summary: Create a new user and seed their default Profile
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username]
+              properties:
+                username:
+                  type: string
+                displayName:
+                  type: string
+                roleId:
+                  type: string
+                  default: role_member
+      responses:
+        "201":
+          description: User created
+
+  /v1/admin/users/{id}:
+    patch:
+      tags: [Admin - Users & Devices]
+      summary: Update user displayName, role assignment, or disabled state (protects last active SA)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                displayName:
+                  type: string
+                roleId:
+                  type: string
+                disabled:
+                  type: boolean
+      responses:
+        "200":
+          description: User updated
+        "409":
+          description: Cannot disable or demote the last active super admin
+
+  /v1/admin/users/{id}/pairing-codes:
+    post:
+      tags: [Admin - Users & Devices]
+      summary: Mint a single-use device invitation pairing code bound to target user
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttlSeconds:
+                  type: integer
+                label:
+                  type: string
+      responses:
+        "201":
+          description: User-scoped pairing code minted
+
+  /v1/admin/devices:
+    get:
+      tags: [Admin - Users & Devices]
+      summary: List paired devices (token hashes omitted)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Devices list
+
+  /v1/admin/devices/{id}/revoke:
+    post:
+      tags: [Admin - Users & Devices]
+      summary: Immediately revoke a paired device's Bearer token
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Device revoked
+
+  /v1/profiles:
+    get:
+      tags: [Profiles & Credentials]
+      summary: List profiles for the authenticated user (or target userId for authorized admins)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Profiles list
+    post:
+      tags: [Profiles & Credentials]
+      summary: Create a profile whose CapabilityPolicy narrows the owner's role policy
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                userId:
+                  type: string
+                name:
+                  type: string
+                isDefault:
+                  type: boolean
+                capabilityPolicy:
+                  $ref: "#/components/schemas/CapabilityPolicy"
+      responses:
+        "201":
+          description: Profile created
+        "403":
+          description: Profile policy widens beyond owner's role ceiling
+
+  /v1/profiles/{id}:
+    patch:
+      tags: [Profiles & Credentials]
+      summary: Update a profile (re-validates role policy ceiling)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                isDefault:
+                  type: boolean
+                capabilityPolicy:
+                  $ref: "#/components/schemas/CapabilityPolicy"
+      responses:
+        "200":
+          description: Profile updated
+    delete:
+      tags: [Profiles & Credentials]
+      summary: Delete a profile and its credential bindings
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Profile deleted
+
+  /v1/profiles/{id}/credentials:
+    get:
+      tags: [Profiles & Credentials]
+      summary: List sanitized credential bindings (never exposes ciphertext or plaintext secrets)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Sanitized credential bindings list
+
+  /v1/profiles/{id}/credentials/{providerId}:
+    put:
+      tags: [Profiles & Credentials]
+      summary: Create or update a provider credential binding (AES-256-GCM sealed for api_key/oauth_home)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: providerId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties:
+                mode:
+                  type: string
+                  enum: [remote_node, oauth_home, api_key]
+                nodeId:
+                  type: string
+                  description: Required for remote_node mode
+                secret:
+                  type: string
+                  writeOnly: true
+                  description: Required for api_key or oauth_home mode; sealed with AES-256-GCM
+                meta:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: Credential binding saved (sanitized view returned)
+        "503":
+          description: POLYGLOT_VAULT_KEY is not configured on the server
+    delete:
+      tags: [Profiles & Credentials]
+      summary: Delete a provider credential binding from a profile
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: providerId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Credential binding deleted
