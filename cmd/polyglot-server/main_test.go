@@ -2,14 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
+	"github.com/polyglot-acp/polyglot-server/internal/store"
 )
 
 func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
@@ -22,7 +25,7 @@ func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
 	h := hub.New()
 	defer h.Close()
 
-	ts := httptest.NewServer(newHTTPHandler(store, h, "0.1.0-test", nil))
+	ts := httptest.NewServer(newHTTPHandler(store, h, "0.1.0-test", nil, nil))
 	defer ts.Close()
 
 	// 1. Health endpoint responds cleanly.
@@ -172,5 +175,97 @@ func TestShouldMintStartupPairingCode(t *testing.T) {
 	}
 	if !shouldMintStartupPairingCode(store, false, true) {
 		t.Fatalf("expected true when all existing devices are revoked")
+	}
+}
+
+func TestPairEndpointEnforcesIPRateLimit(t *testing.T) {
+	t.Parallel()
+
+	authStore, err := auth.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("auth.Open() error = %v", err)
+	}
+	h := hub.New()
+	defer h.Close()
+
+	now := time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)
+	limiter := auth.NewIPRateLimiter(auth.RateLimiterConfig{
+		Burst:             2,
+		RefillPerSecond:   0.1,
+		TrustPrivateProxy: true,
+		Now:               func() time.Time { return now },
+	})
+	ts := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, limiter))
+	defer ts.Close()
+
+	body := []byte(`{"pairingCode":"XXXX-XXXX-XXXX","deviceName":"Attacker"}`)
+	for i := 0; i < 2; i++ {
+		resp, err := http.Post(ts.URL+"/v1/pair", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("attempt %d error = %v", i+1, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, resp.StatusCode)
+		}
+	}
+
+	resp3, err := http.Post(ts.URL+"/v1/pair", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("attempt 3 error = %v", err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("attempt 3 status = %d, want 429", resp3.StatusCode)
+	}
+}
+
+func TestSnapshotCLIExportAndImportFileToSQLite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	fileDir := t.TempDir()
+	fileBackend, err := openStorageBackend(ctx, store.DriverFile, fileDir, "")
+	if err != nil {
+		t.Fatalf("openStorageBackend(file) error = %v", err)
+	}
+	defer fileBackend.Close()
+
+	authStore, err := auth.OpenWithBackend(fileBackend)
+	if err != nil {
+		t.Fatalf("OpenWithBackend(file) error = %v", err)
+	}
+	code, err := authStore.GeneratePairingCode(time.Minute, "migrate")
+	if err != nil {
+		t.Fatalf("GeneratePairingCode() error = %v", err)
+	}
+	dev, token, err := authStore.RedeemPairingCode(code.Code, "Primary Desktop", auth.RoleDual)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode() error = %v", err)
+	}
+
+	snapPath := filepath.Join(t.TempDir(), "snapshot.json")
+	if err := runExportSnapshot(ctx, fileBackend, snapPath); err != nil {
+		t.Fatalf("runExportSnapshot() error = %v", err)
+	}
+
+	sqliteDir := t.TempDir()
+	sqliteBackend, err := openStorageBackend(ctx, store.DriverSQLite, sqliteDir, "")
+	if err != nil {
+		t.Fatalf("openStorageBackend(sqlite) error = %v", err)
+	}
+	defer sqliteBackend.Close()
+
+	if err := runImportSnapshot(ctx, sqliteBackend, snapPath); err != nil {
+		t.Fatalf("runImportSnapshot() error = %v", err)
+	}
+
+	migratedAuth, err := auth.OpenWithBackend(sqliteBackend)
+	if err != nil {
+		t.Fatalf("OpenWithBackend(sqlite) error = %v", err)
+	}
+	got, ok := migratedAuth.Authenticate(token)
+	if !ok || got.ID != dev.ID {
+		t.Fatalf("migrated device auth = (%+v, %v), want %q", got, ok, dev.ID)
 	}
 }

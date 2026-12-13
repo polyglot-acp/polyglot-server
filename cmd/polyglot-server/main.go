@@ -21,6 +21,7 @@ import (
 	"github.com/polyglot-acp/polyglot-server/internal/backend"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
+	"github.com/polyglot-acp/polyglot-server/internal/store"
 )
 
 // version is overridden at release build time via -ldflags "-X main.version=...".
@@ -42,6 +43,11 @@ type mintPairingCodeRequest struct {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8787", "TCP listen address (loopback by default)")
 	dataDir := flag.String("data-dir", defaultDataDir(), "Directory for persisted device tokens and server state")
+	storageDriver := flag.String("storage-driver", envOrDefault("POLYGLOT_STORAGE_DRIVER", store.DriverFile), "Storage driver: file (C2C devices.json) or sqlite (pure-Go multi-user DB)")
+	sqlitePath := flag.String("sqlite-path", os.Getenv("POLYGLOT_SQLITE_PATH"), "SQLite database path when --storage-driver=sqlite (defaults to <data-dir>/polyglot.db)")
+	trustProxy := flag.Bool("trust-proxy", true, "Trust right-most non-private X-Forwarded-For IP when requests arrive from loopback/private reverse proxies")
+	exportSnapshotPath := flag.String("export-snapshot", "", "Export CanonicalSnapshot JSON to the given file path (or '-' for stdout) and exit")
+	importSnapshotPath := flag.String("import-snapshot", "", "Import CanonicalSnapshot JSON from the given file path into the configured storage driver and exit")
 	pair := flag.Bool("pair", false, "Mint and print a short-lived single-use pairing code on startup")
 	pairIfEmpty := flag.Bool("pair-if-empty", false, "Mint and print a startup pairing code only when no active paired devices exist")
 	pairTTL := flag.Duration("pair-ttl", auth.DefaultPairingTTL, "Lifetime of the startup pairing code when --pair or --pair-if-empty triggers")
@@ -56,18 +62,49 @@ func main() {
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	store, err := auth.Open(*dataDir)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	backendStore, err := openStorageBackend(ctx, *storageDriver, *dataDir, *sqlitePath)
 	if err != nil {
-		logger.Error("failed to initialize auth store", "dataDir", *dataDir, "err", err)
+		logger.Error("failed to initialize storage backend", "driver", *storageDriver, "err", err)
+		os.Exit(1)
+	}
+	defer func() {
+		if closeErr := backendStore.Close(); closeErr != nil {
+			logger.Warn("failed to close storage backend cleanly", "err", closeErr)
+		}
+	}()
+
+	if strings.TrimSpace(*exportSnapshotPath) != "" {
+		if err := runExportSnapshot(ctx, backendStore, *exportSnapshotPath); err != nil {
+			logger.Error("snapshot export failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if strings.TrimSpace(*importSnapshotPath) != "" {
+		if err := runImportSnapshot(ctx, backendStore, *importSnapshotPath); err != nil {
+			logger.Error("snapshot import failed", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("snapshot imported successfully", "driver", backendStore.Driver(), "file", *importSnapshotPath)
+		return
+	}
+
+	authStore, err := auth.OpenWithBackend(backendStore)
+	if err != nil {
+		logger.Error("failed to initialize auth store", "driver", backendStore.Driver(), "err", err)
 		os.Exit(1)
 	}
 
-	if shouldMintStartupPairingCode(store, *pair, *pairIfEmpty) {
+	if shouldMintStartupPairingCode(authStore, *pair, *pairIfEmpty) {
 		label := "startup"
 		if !*pair && *pairIfEmpty {
 			label = "bootstrap"
 		}
-		code, err := store.GeneratePairingCode(*pairTTL, label)
+		code, err := authStore.GeneratePairingCode(*pairTTL, label)
 		if err != nil {
 			logger.Error("failed to generate pairing code", "err", err)
 			os.Exit(1)
@@ -92,7 +129,12 @@ func main() {
 		NodeName:     *acpdNodeName,
 		Logger:       logger,
 	}, h)
-	handler := newHTTPHandler(store, h, version, acpdBridge)
+
+	limiterCfg := auth.DefaultPairRateLimiterConfig()
+	limiterCfg.TrustPrivateProxy = *trustProxy
+	pairLimiter := auth.NewIPRateLimiter(limiterCfg)
+
+	handler := newHTTPHandler(authStore, h, version, acpdBridge, pairLimiter)
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -107,9 +149,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	if err := acpdBridge.Start(ctx); err != nil {
 		logger.Error("failed to start polyglot-acpd backend bridge", "err", err)
 		os.Exit(1)
@@ -121,6 +160,7 @@ func main() {
 		logger.Info("polyglot-server listening",
 			"addr", ln.Addr().String(),
 			"dataDir", *dataDir,
+			"storageDriver", backendStore.Driver(),
 			"version", version,
 			"protocolVersion", protocol.ProtocolVersion,
 		)
@@ -148,9 +188,77 @@ func main() {
 	}
 }
 
-func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string, acpdBridge *backend.Bridge) http.Handler {
+func openStorageBackend(ctx context.Context, driver, dataDir, sqlitePath string) (store.Store, error) {
+	switch strings.ToLower(strings.TrimSpace(driver)) {
+	case "", store.DriverFile:
+		return store.OpenFile(dataDir)
+	case store.DriverSQLite:
+		dbPath := strings.TrimSpace(sqlitePath)
+		if dbPath == "" {
+			if strings.TrimSpace(dataDir) == "" {
+				dbPath = ":memory:"
+			} else {
+				dbPath = filepath.Join(dataDir, "polyglot.db")
+			}
+		}
+		legacyPath := ""
+		if strings.TrimSpace(dataDir) != "" {
+			legacyPath = filepath.Join(dataDir, store.DevicesFileName)
+		}
+		return store.OpenSQLite(ctx, dbPath, store.SQLiteOptions{
+			LegacyDevicesJSONPath: legacyPath,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported --storage-driver %q (expected %q or %q)", driver, store.DriverFile, store.DriverSQLite)
+	}
+}
+
+func runExportSnapshot(ctx context.Context, src store.Store, outputPath string) error {
+	snap, err := store.ExportSnapshot(ctx, src)
+	if err != nil {
+		return err
+	}
+	payload, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	if strings.TrimSpace(outputPath) == "-" {
+		_, err = os.Stdout.Write(payload)
+		return err
+	}
+	if dir := filepath.Dir(outputPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(outputPath, payload, 0o600)
+}
+
+func runImportSnapshot(ctx context.Context, dst store.Store, inputPath string) error {
+	raw, err := os.ReadFile(inputPath)
+	if err != nil {
+		return fmt.Errorf("read snapshot %q: %w", inputPath, err)
+	}
+	var snap store.CanonicalSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return fmt.Errorf("parse snapshot %q: %w", inputPath, err)
+	}
+	return store.ImportSnapshot(ctx, dst, snap)
+}
+
+func newHTTPHandler(
+	authStore *auth.Store,
+	h *hub.Hub,
+	serverVersion string,
+	acpdBridge *backend.Bridge,
+	pairLimiter *auth.IPRateLimiter,
+) http.Handler {
 	mux := http.NewServeMux()
-	requireAuth := auth.RequireBearer(store)
+	requireAuth := auth.RequireBearer(authStore)
+	if pairLimiter == nil {
+		pairLimiter = auth.NewIPRateLimiter(auth.DefaultPairRateLimiterConfig())
+	}
 
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -167,13 +275,16 @@ func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string, acpdBri
 			"protocolVersion": protocol.ProtocolVersion,
 			"onlineNodes":     len(h.ListNodes()),
 		}
+		if authStore != nil && authStore.Backend() != nil {
+			resp["storageDriver"] = authStore.Backend().Driver()
+		}
 		if acpdBridge != nil {
 			resp["acpdBackend"] = acpdBridge.Status()
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})
 
-	mux.HandleFunc("/v1/pair", func(w http.ResponseWriter, r *http.Request) {
+	pairHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
 				"ok":    false,
@@ -201,7 +312,7 @@ func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string, acpdBri
 			deviceName = strings.TrimSpace(req.Name)
 		}
 
-		device, token, err := store.RedeemPairingCode(code, deviceName, req.Role)
+		device, token, err := authStore.RedeemPairingCode(code, deviceName, req.Role)
 		if err != nil {
 			switch {
 			case errors.Is(err, auth.ErrInvalidPairingCode):
@@ -232,6 +343,7 @@ func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string, acpdBri
 			"issuedAt":   device.CreatedAt.UTC().Format(time.RFC3339),
 		})
 	})
+	mux.Handle("/v1/pair", pairLimiter.Middleware(pairHandler))
 
 	mux.Handle("/v1/pairing-codes", requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -263,12 +375,14 @@ func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string, acpdBri
 			}
 		}
 		label := strings.TrimSpace(req.Label)
-		if label == "" {
-			if device, ok := auth.DeviceFromContext(r.Context()); ok && strings.TrimSpace(device.Name) != "" {
+		userID := ""
+		if device, ok := auth.DeviceFromContext(r.Context()); ok {
+			userID = device.UserID
+			if label == "" && strings.TrimSpace(device.Name) != "" {
 				label = "issued-by:" + device.Name
 			}
 		}
-		code, err := store.GeneratePairingCode(ttl, label)
+		code, err := authStore.GeneratePairingCodeForUser(ttl, label, userID)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{
 				"ok":    false,
@@ -311,19 +425,26 @@ func newHTTPHandler(store *auth.Store, h *hub.Hub, serverVersion string, acpdBri
 	return mux
 }
 
-func shouldMintStartupPairingCode(store *auth.Store, pair, pairIfEmpty bool) bool {
+func shouldMintStartupPairingCode(authStore *auth.Store, pair, pairIfEmpty bool) bool {
 	if pair {
 		return true
 	}
-	if !pairIfEmpty || store == nil {
+	if !pairIfEmpty || authStore == nil {
 		return false
 	}
-	for _, dev := range store.ListDevices() {
+	for _, dev := range authStore.ListDevices() {
 		if !dev.IsRevoked() {
 			return false
 		}
 	}
 	return true
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
 }
 
 func defaultDataDir() string {
