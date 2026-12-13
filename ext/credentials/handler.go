@@ -13,6 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/db"
 )
@@ -121,6 +125,16 @@ func (s *Service) DecryptDirectAPIKey(
 	providerID string,
 	canonical func(string) string,
 ) (apiKey string, baseURL string, err error) {
+	ctx, span := otel.Tracer("polyglot-server/credentials").Start(ctx, "credentials.decrypt_api_key")
+	span.SetAttributes(attribute.String("provider.id", strings.ToLower(strings.TrimSpace(providerID))))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	rec, found, err := s.findRawBinding(ctx, profileID, providerID, canonical)
 	if err != nil {
 		return "", "", err
@@ -128,6 +142,7 @@ func (s *Service) DecryptDirectAPIKey(
 	if !found {
 		return "", "", ErrMissingAPIKey
 	}
+	span.SetAttributes(attribute.String("credential.mode", rec.Mode))
 	if rec.Mode == db.CredentialModeOAuthHome {
 		return "", "", fmt.Errorf("%w: oauth_home credentials are prohibited on sandbox-free direct track", ErrNonAPIKeyBinding)
 	}
@@ -476,11 +491,20 @@ func (s *Service) handlePutCredential(w http.ResponseWriter, r *http.Request, ca
 			writeError(w, http.StatusBadRequest, mode+" mode requires non-empty secret")
 			return
 		}
+		_, sealSpan := otel.Tracer("polyglot-server/credentials").Start(r.Context(), "credentials.vault_seal")
+		sealSpan.SetAttributes(
+			attribute.String("provider.id", providerID),
+			attribute.String("credential.mode", mode),
+		)
 		ct, iv, kv, err := s.vault.Seal(profID, providerID, []byte(secret))
 		if err != nil {
+			sealSpan.RecordError(err)
+			sealSpan.SetStatus(codes.Error, "vault seal failed")
+			sealSpan.End()
 			writeStoreError(w, err, "Failed to encrypt credential")
 			return
 		}
+		sealSpan.End()
 		encryptedBlob = ct
 		nonce = iv
 		keyVersion = kv

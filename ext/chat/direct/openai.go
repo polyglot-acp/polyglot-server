@@ -9,6 +9,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const defaultOpenAIBaseURL = "https://api.openai.com"
@@ -60,7 +66,7 @@ type openAIStreamChunk struct {
 	} `json:"usage"`
 }
 
-func (p *OpenAIProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelta DeltaFunc) (TurnResult, error) {
+func (p *OpenAIProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelta DeltaFunc) (out TurnResult, err error) {
 	base := p.baseURL
 	if override := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/"); override != "" {
 		base = override
@@ -69,6 +75,25 @@ func (p *OpenAIProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelt
 	if model == "" {
 		model = p.DefaultModel()
 	}
+
+	ctx, span := otel.Tracer("polyglot-server/chat-direct").Start(
+		ctx,
+		"llm.direct.openai",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("llm.provider", ProviderOpenAI),
+			attribute.String("llm.model", model),
+			attribute.Bool("llm.stream", true),
+			attribute.String("http.request.method", http.MethodPost),
+		),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 
 	msgs := make([]openAIMessage, 0, len(req.Messages)+1)
 	if sys := strings.TrimSpace(req.SystemPrompt); sys != "" {
@@ -100,12 +125,14 @@ func (p *OpenAIProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelt
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(req.APIKey))
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpReq.Header))
 
 	resp, err := p.httpClient.Do(httpReq)
 	if err != nil {
 		return TurnResult{}, fmt.Errorf("openai stream request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -156,6 +183,11 @@ func (p *OpenAIProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelt
 		return TurnResult{}, fmt.Errorf("read openai SSE stream: %w", err)
 	}
 
+	span.SetAttributes(
+		attribute.String("llm.finish_reason", finishReason),
+		attribute.Int("llm.usage.input_tokens", usage.InputTokens),
+		attribute.Int("llm.usage.output_tokens", usage.OutputTokens),
+	)
 	return TurnResult{
 		ProviderID:   ProviderOpenAI,
 		Model:        model,

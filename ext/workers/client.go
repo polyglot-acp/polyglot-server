@@ -11,6 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/polyglot-acp/polyglot-server/internal/db"
 )
 
@@ -131,7 +137,24 @@ func (c *BridgeClient) Stop(ctx context.Context, req StopRequest) error {
 	return c.postJSON(ctx, "/v1/workers/stop", req, &resp)
 }
 
-func (c *BridgeClient) postJSON(ctx context.Context, path string, payload any, out any) error {
+func (c *BridgeClient) postJSON(ctx context.Context, path string, payload any, out any) (err error) {
+	ctx, span := otel.Tracer("polyglot-server/workers").Start(
+		ctx,
+		"workers.bridge"+path,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("http.request.method", http.MethodPost),
+			attribute.String("url.path", path),
+		),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal worker bridge request: %w", err)
@@ -144,12 +167,14 @@ func (c *BridgeClient) postJSON(ctx context.Context, path string, payload any, o
 	if c.authToken != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.authToken)
 	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpReq.Header))
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("worker bridge %s: %w", path, err)
 	}
 	defer func() { _ = httpResp.Body.Close() }()
+	span.SetAttributes(attribute.Int("http.response.status_code", httpResp.StatusCode))
 
 	raw, err := io.ReadAll(io.LimitReader(httpResp.Body, maxBridgeResponseBytes))
 	if err != nil {

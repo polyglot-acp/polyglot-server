@@ -13,6 +13,8 @@ import (
 
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestInitNoopModeAndLoggerFormat(t *testing.T) {
@@ -154,9 +156,12 @@ func TestNormalizeRoutePreventsCardinalityExplosion(t *testing.T) {
 		"/v1/nodes":                                  "/v1/nodes",
 		"/v1/cloud-sessions/sess_abc123":             "/v1/cloud-sessions/:id",
 		"/v1/cloud-sessions/sess_abc123/messages":    "/v1/cloud-sessions/:id/messages",
+		"/v1/cloud-sessions/sess_abc123/turns":       "/v1/cloud-sessions/:id/turns",
+		"/v1/cloud-sessions/sess_abc123/switch":      "/v1/cloud-sessions/:id/switch",
 		"/v1/cloud-sessions/sess_abc123/unknown-foo": "/v1/cloud-sessions/:id/:sub",
 		"/v1/profiles/prof_99":                       "/v1/profiles/:id",
 		"/v1/admin/users/usr_1":                      "/v1/admin/users/:id",
+		"/v1/admin/users/usr_1/invitations":          "/v1/admin/users/:id/invitations",
 		"/v1/admin/devices/dev_1/revoke":             "/v1/admin/devices/:id/revoke",
 		"/random/path":                               "/other",
 	}
@@ -186,5 +191,73 @@ func TestParseOTLPEndpoint(t *testing.T) {
 
 	if _, err := parseOTLPEndpoint("ftp://invalid"); err == nil {
 		t.Fatalf("expected error for unsupported scheme")
+	}
+}
+
+func TestHTTPMiddlewareExtractsInboundTraceparent(t *testing.T) {
+	prevTP := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+	})
+
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+
+	var logBuf bytes.Buffer
+	tel, err := Init(context.Background(), Config{
+		ServiceName:  "polyglot-server-test",
+		OTLPEndpoint: collector.URL,
+		LogFormat:    "json",
+		LogOutput:    &logBuf,
+	})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = tel.Shutdown(context.Background()) }()
+
+	recorder := tracetest.NewSpanRecorder()
+	tel.tracerProvider.RegisterSpanProcessor(recorder)
+
+	const (
+		inboundTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+		inboundSpanID  = "00f067aa0ba902b7"
+	)
+	wrapped := tel.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, child := otel.Tracer("polyglot-server/test-child").Start(r.Context(), "test.child")
+		child.End()
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
+	req.Header.Set("traceparent", "00-"+inboundTraceID+"-"+inboundSpanID+"-01")
+	rr := httptest.NewRecorder()
+	wrapped.ServeHTTP(rr, req)
+
+	spans := recorder.Ended()
+	if len(spans) < 2 {
+		t.Fatalf("expected at least 2 recorded spans (server + child), got %d", len(spans))
+	}
+	var serverSpanID string
+	var childParentSpanID string
+	for _, sp := range spans {
+		if got := sp.SpanContext().TraceID().String(); got != inboundTraceID {
+			t.Errorf("span %q traceID = %q, want %q", sp.Name(), got, inboundTraceID)
+		}
+		if sp.Name() == "GET /v1/me" {
+			serverSpanID = sp.SpanContext().SpanID().String()
+			if got := sp.Parent().SpanID().String(); got != inboundSpanID {
+				t.Errorf("server span parent = %q, want %q", got, inboundSpanID)
+			}
+		}
+		if sp.Name() == "test.child" {
+			childParentSpanID = sp.Parent().SpanID().String()
+		}
+	}
+	if serverSpanID == "" || childParentSpanID != serverSpanID {
+		t.Fatalf("expected child span parent %q to match server span %q", childParentSpanID, serverSpanID)
 	}
 }

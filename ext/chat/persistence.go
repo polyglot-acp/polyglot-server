@@ -8,6 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
@@ -133,6 +137,21 @@ func (s *sessionStore) loadEntriesPage(
 	if s == nil {
 		return []protocol.TranscriptEntry{}, false, nil, nil
 	}
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.sqlite.load_entries_page")
+	span.SetAttributes(
+		attribute.String("db.system", "sqlite"),
+		attribute.String("db.operation", "SELECT"),
+		attribute.String("db.sql.table", "cloud_entries"),
+		attribute.Int("db.page_limit", limit),
+	)
+	defer func() {
+		span.SetAttributes(attribute.Int("db.rows_returned", len(entries)))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	if limit <= 0 {
 		limit = DefaultEntryPageLimit
 	}
@@ -197,10 +216,24 @@ LIMIT ?`, sessionID, fetchLimit)
 	return entries, hasMoreBefore, oldestSeq, nil
 }
 
-func (s *sessionStore) loadAllEntries(ctx context.Context, sessionID string) ([]protocol.TranscriptEntry, error) {
+func (s *sessionStore) loadAllEntries(ctx context.Context, sessionID string) (out []protocol.TranscriptEntry, err error) {
 	if s == nil {
 		return []protocol.TranscriptEntry{}, nil
 	}
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.sqlite.load_all_entries")
+	span.SetAttributes(
+		attribute.String("db.system", "sqlite"),
+		attribute.String("db.operation", "SELECT"),
+		attribute.String("db.sql.table", "cloud_entries"),
+	)
+	defer func() {
+		span.SetAttributes(attribute.Int("db.rows_returned", len(out)))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	rows, err := s.db.QueryContext(ctx, `
 SELECT seq, payload_json
 FROM cloud_entries
@@ -211,7 +244,7 @@ ORDER BY seq ASC`, sessionID)
 	}
 	defer rows.Close()
 
-	out := make([]protocol.TranscriptEntry, 0)
+	out = make([]protocol.TranscriptEntry, 0)
 	for rows.Next() {
 		var seq int
 		var payload string
@@ -231,11 +264,24 @@ ORDER BY seq ASC`, sessionID)
 	return out, nil
 }
 
-func (s *sessionStore) insertSession(ctx context.Context, rec *SessionRecord) error {
+func (s *sessionStore) insertSession(ctx context.Context, rec *SessionRecord) (err error) {
 	if s == nil {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.sqlite.insert_session")
+	span.SetAttributes(
+		attribute.String("db.system", "sqlite"),
+		attribute.String("db.operation", "INSERT"),
+		attribute.String("db.sql.table", "cloud_sessions"),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	_, err = s.db.ExecContext(ctx, `
 INSERT INTO cloud_sessions (
   id, user_id, profile_id, title, track, mode_preference, routing_reason,
   provider_id, model, system_prompt, enable_google_search,
@@ -262,10 +308,24 @@ func (s *sessionStore) appendEntries(
 	entries []protocol.TranscriptEntry,
 	model string,
 	updatedAt time.Time,
-) error {
+) (err error) {
 	if s == nil {
 		return nil
 	}
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.sqlite.append_entries")
+	span.SetAttributes(
+		attribute.String("db.system", "sqlite"),
+		attribute.String("db.operation", "INSERT"),
+		attribute.String("db.sql.table", "cloud_entries"),
+		attribute.Int("db.rows_inserted", len(entries)),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin append cloud_entries tx: %w", err)
@@ -317,11 +377,24 @@ WHERE id = ?`,
 	return nil
 }
 
-func (s *sessionStore) updateSessionRouting(ctx context.Context, rec *SessionRecord) error {
+func (s *sessionStore) updateSessionRouting(ctx context.Context, rec *SessionRecord) (err error) {
 	if s == nil {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.sqlite.update_routing")
+	span.SetAttributes(
+		attribute.String("db.system", "sqlite"),
+		attribute.String("db.operation", "UPDATE"),
+		attribute.String("db.sql.table", "cloud_sessions"),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	_, err = s.db.ExecContext(ctx, `
 UPDATE cloud_sessions
 SET track = ?, mode_preference = ?, routing_reason = ?, provider_id = ?, model = ?,
     worker_id = ?, node_id = ?, upgraded_from = ?, hydrated = ?, updated_at_ms = ?
@@ -336,11 +409,24 @@ WHERE id = ?`,
 	return nil
 }
 
-func (s *sessionStore) renameSession(ctx context.Context, sessionID, title string, updatedAt time.Time) error {
+func (s *sessionStore) renameSession(ctx context.Context, sessionID, title string, updatedAt time.Time) (err error) {
 	if s == nil {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.sqlite.rename_session")
+	span.SetAttributes(
+		attribute.String("db.system", "sqlite"),
+		attribute.String("db.operation", "UPDATE"),
+		attribute.String("db.sql.table", "cloud_sessions"),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	_, err = s.db.ExecContext(ctx, `
 UPDATE cloud_sessions
 SET title = ?, updated_at_ms = ?
 WHERE id = ?`,
@@ -352,11 +438,24 @@ WHERE id = ?`,
 	return nil
 }
 
-func (s *sessionStore) deleteSession(ctx context.Context, sessionID string) error {
+func (s *sessionStore) deleteSession(ctx context.Context, sessionID string) (err error) {
 	if s == nil {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM cloud_sessions WHERE id = ?`, sessionID)
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.sqlite.delete_session")
+	span.SetAttributes(
+		attribute.String("db.system", "sqlite"),
+		attribute.String("db.operation", "DELETE"),
+		attribute.String("db.sql.table", "cloud_sessions"),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	_, err = s.db.ExecContext(ctx, `DELETE FROM cloud_sessions WHERE id = ?`, sessionID)
 	if err != nil {
 		return fmt.Errorf("delete cloud_sessions %q: %w", sessionID, err)
 	}

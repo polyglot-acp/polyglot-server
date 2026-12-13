@@ -13,6 +13,10 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/polyglot-acp/polyglot-server/ext/chat"
 	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
@@ -580,5 +584,151 @@ func TestFederationDIWiringCredentialsAndChat(t *testing.T) {
 	_ = turnResp.Body.Close()
 	if turnOut.Result.Text != "Wired OK" {
 		t.Fatalf("turn result = %q, want %q", turnOut.Result.Text, "Wired OK")
+	}
+}
+
+func TestInternalChildSpansAndOutboundTracePropagation(t *testing.T) {
+	prevTP := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+	})
+
+	ctx := context.Background()
+	sqlStore, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = sqlStore.Close() }()
+
+	authStore, err := auth.OpenWithBackend(sqlStore)
+	if err != nil {
+		t.Fatalf("OpenWithBackend: %v", err)
+	}
+	masterKey, _ := credentials.ParseMasterKey(strings.Repeat("ab", 32))
+	credVault, _ := credentials.NewVault(masterKey, 1)
+	credsSvc, _ := credentials.New(credentials.Deps{AuthStore: authStore, Vault: credVault})
+	adminHandler, _ := auth.NewAdminHandler(authStore, credsSvc.VaultConfigured)
+
+	var outboundTraceparent string
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outboundTraceparent = r.Header.Get("traceparent")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"Traced OK"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer geminiSrv.Close()
+
+	h := hub.New()
+	defer h.Close()
+	workerMgr := workers.NewManager(workers.ManagerConfig{}, authStore, h)
+	defer workerMgr.Close()
+	directReg := direct.NewDefaultRegistry(geminiSrv.Client())
+	chatMgr, _ := chat.NewManager(chat.Deps{
+		SQLDB:   sqlStore.SQLDB(),
+		Creds:   chatCredentialsAdapter{svc: credsSvc},
+		Direct:  directReg,
+		Workers: chatWorkersAdapter{mgr: workerMgr},
+		Hub:     h,
+	})
+
+	baseHandler := newHTTPHandler(authStore, h, "0.1.0-test", nil, nil, httpHandlerOptions{
+		adminHandler:    adminHandler,
+		credentialsSvc:  credsSvc,
+		workerManager:   workerMgr,
+		workerHandler:   workers.NewHandler(workerMgr, authStore),
+		directRegistry:  directReg,
+		chatManager:     chatMgr,
+		chatHandler:     chat.NewHandler(chatMgr, authStore),
+		vaultConfigured: true,
+	})
+	// Simulate edge/HTTPMiddleware extracting traceparent before routing.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCtx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		reqCtx, sp := otel.Tracer("test-http").Start(reqCtx, r.Method+" "+r.URL.Path)
+		defer sp.End()
+		baseHandler.ServeHTTP(w, r.WithContext(reqCtx))
+	}))
+	defer ts.Close()
+
+	code, _ := authStore.GeneratePairingCodeForUser(time.Minute, "sa", db.DefaultAdminUserID)
+	_, saToken, _ := authStore.RedeemPairingCode(code.Code, "SA Web", auth.RoleClient)
+
+	const rootTraceID = "0af7651916cd43dd8448eb211c80319c"
+	const parentSpanID = "b7ad6b7169203331"
+	tpHeader := "00-" + rootTraceID + "-" + parentSpanID + "-01"
+
+	doReq := func(method, path, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+saToken)
+		req.Header.Set("traceparent", tpHeader)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s error: %v", method, path, err)
+		}
+		return resp
+	}
+
+	profResp := doReq(http.MethodPost, "/v1/profiles", `{"name":"Traced","isDefault":true}`)
+	var profOut struct {
+		Profile struct{ ID string `json:"id"` } `json:"profile"`
+	}
+	_ = json.NewDecoder(profResp.Body).Decode(&profOut)
+	_ = profResp.Body.Close()
+
+	bindBody := fmt.Sprintf(`{"mode":"api_key","secret":"AIza-trace-key","meta":{"baseUrl":%q}}`, geminiSrv.URL)
+	bindResp := doReq(http.MethodPut, "/v1/profiles/"+profOut.Profile.ID+"/credentials/gemini", bindBody)
+	_ = bindResp.Body.Close()
+
+	sessResp := doReq(http.MethodPost, "/v1/cloud-sessions", `{"mode":"auto","providerId":"gemini"}`)
+	var sessOut struct {
+		Session struct{ ID string `json:"id"` } `json:"session"`
+	}
+	_ = json.NewDecoder(sessResp.Body).Decode(&sessOut)
+	_ = sessResp.Body.Close()
+
+	turnResp := doReq(http.MethodPost, "/v1/cloud-sessions/"+sessOut.Session.ID+"/turns", `{"prompt":"trace me"}`)
+	_ = turnResp.Body.Close()
+	if turnResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST turn status = %d, want 200", turnResp.StatusCode)
+	}
+
+	if !strings.HasPrefix(outboundTraceparent, "00-"+rootTraceID+"-") {
+		t.Fatalf("expected outbound LLM traceparent with trace %s, got %q", rootTraceID, outboundTraceparent)
+	}
+
+	seen := map[string]bool{}
+	for _, sp := range recorder.Ended() {
+		if sp.SpanContext().TraceID().String() == rootTraceID {
+			seen[sp.Name()] = true
+		}
+	}
+	wantSpans := []string{
+		"auth.require_bearer",
+		"auth.resolve_caller",
+		"credentials.vault_seal",
+		"chat.create_session",
+		"chat.sqlite.insert_session",
+		"chat.execute_direct_turn",
+		"credentials.decrypt_api_key",
+		"llm.direct.gemini",
+		"chat.sqlite.append_entries",
+	}
+	for _, name := range wantSpans {
+		if !seen[name] {
+			t.Errorf("missing expected child span %q under trace %s (seen: %v)", name, rootTraceID, seen)
+		}
 	}
 }

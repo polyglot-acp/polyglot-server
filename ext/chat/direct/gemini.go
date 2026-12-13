@@ -10,6 +10,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const defaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
@@ -74,7 +80,7 @@ type geminiStreamChunk struct {
 	} `json:"usageMetadata"`
 }
 
-func (p *GeminiProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelta DeltaFunc) (TurnResult, error) {
+func (p *GeminiProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelta DeltaFunc) (out TurnResult, err error) {
 	base := p.baseURL
 	if override := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/"); override != "" {
 		base = override
@@ -83,6 +89,25 @@ func (p *GeminiProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelt
 	if model == "" {
 		model = p.DefaultModel()
 	}
+
+	ctx, span := otel.Tracer("polyglot-server/chat-direct").Start(
+		ctx,
+		"llm.direct.gemini",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("llm.provider", ProviderGemini),
+			attribute.String("llm.model", model),
+			attribute.Bool("llm.stream", true),
+			attribute.String("http.request.method", http.MethodPost),
+		),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 
 	contents := make([]geminiContent, 0, len(req.Messages))
 	for _, m := range req.Messages {
@@ -127,12 +152,14 @@ func (p *GeminiProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelt
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("x-goog-api-key", strings.TrimSpace(req.APIKey))
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpReq.Header))
 
 	resp, err := p.httpClient.Do(httpReq)
 	if err != nil {
 		return TurnResult{}, fmt.Errorf("gemini stream request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -198,6 +225,11 @@ func (p *GeminiProvider) StreamTurn(ctx context.Context, req TurnRequest, onDelt
 		return TurnResult{}, fmt.Errorf("read gemini SSE stream: %w", err)
 	}
 
+	span.SetAttributes(
+		attribute.String("llm.finish_reason", finishReason),
+		attribute.Int("llm.usage.input_tokens", usage.InputTokens),
+		attribute.Int("llm.usage.output_tokens", usage.OutputTokens),
+	)
 	return TurnResult{
 		ProviderID:       ProviderGemini,
 		Model:            model,

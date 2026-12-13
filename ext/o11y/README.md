@@ -16,7 +16,7 @@ Self-contained observability extension exporting `polyglot-server` business metr
 Provides full three-pillar telemetry aligned with `polyglot-o11y` and Grafana Cloud without coupling `internal/hub` or sibling `ext/*` packages to OpenTelemetry:
 
 - **Metrics (OTLP/HTTP → Prometheus/Mimir):** Exports `polyglot_hub_online_nodes`, `polyglot_hub_connected_peers`, `polyglot_hub_pending_approvals`, `polyglot_hub_dispatch` (`_total`), `polyglot_hub_dispatch_duration` (`_seconds` explicit histogram), `polyglot_http_requests` (`_total`), `polyglot_http_request_duration` (`_seconds`), `go_memstats_heap_inuse_bytes`, and `go_goroutines`.
-- **Traces (OTLP/HTTP → Tempo):** Emits W3C `traceparent`-aware spans for REST API requests (excluding healthy `/v1/health` probes and `/v1/ws` long-lived streams) and Hub RPC frames (`hub.dispatch.<msg_type>`), normalizing dynamic path IDs to prevent cardinality explosion.
+- **Traces (OTLP/HTTP → Tempo):** Emits W3C `traceparent`-aware spans for REST API requests (excluding healthy `/v1/health` probes and `/v1/ws` long-lived streams) and Hub RPC frames (`hub.dispatch.<msg_type>`), normalizing dynamic path IDs to prevent cardinality explosion. Core auth (`internal/auth`) and vertical extensions (`ext/chat`, `ext/chat/direct`, `ext/credentials`, `ext/workers`) emit lightweight OTel API child spans and inject outbound W3C `traceparent` headers without importing `ext/o11y` or the OTel SDK.
 - **Structured Logs (stdout/stderr → journald → Fluent Bit → Loki):** Wraps `log/slog` to emit JSON (or text) logs automatically enriched with `trace_id` and `span_id` whenever an active span exists in `context.Context`.
 
 ## 4. Infrastructure & Configuration Footprint

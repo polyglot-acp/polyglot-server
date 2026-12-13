@@ -11,6 +11,10 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
 	"github.com/polyglot-acp/polyglot-server/internal/db"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
@@ -296,7 +300,16 @@ type CreateSessionInput struct {
 }
 
 // CreateSession evaluates execution track routing, persists the session row, and returns SessionRecord.
-func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (SessionRecord, error) {
+func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (created SessionRecord, err error) {
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.create_session")
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	providerID := strings.TrimSpace(in.ProviderID)
 	if providerID == "" {
 		providerID = direct.ProviderGemini
@@ -307,6 +320,11 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (Ses
 			model = p.DefaultModel()
 		}
 	}
+	span.SetAttributes(
+		attribute.String("chat.provider", providerID),
+		attribute.String("chat.model", model),
+		attribute.String("chat.mode_preference", strings.ToLower(strings.TrimSpace(in.ModePreference))),
+	)
 
 	binding, hasBinding, err := m.findCredentialBinding(ctx, in.ProfileID, providerID)
 	if err != nil {
@@ -347,6 +365,10 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (Ses
 	if err != nil {
 		return SessionRecord{}, err
 	}
+	span.SetAttributes(
+		attribute.String("chat.track", decision.Track),
+		attribute.String("chat.routing_reason", decision.Reason),
+	)
 
 	sessID, err := randomPrefixedID("csess_")
 	if err != nil {
@@ -478,7 +500,16 @@ func (m *Manager) GetSessionPage(
 	sessionID string,
 	limit int,
 	beforeSeq *int,
-) (SessionDetailPage, bool, error) {
+) (page SessionDetailPage, found bool, err error) {
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.get_session_page")
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	id := strings.TrimSpace(sessionID)
 	if limit <= 0 {
 		limit = DefaultEntryPageLimit
@@ -486,6 +517,7 @@ func (m *Manager) GetSessionPage(
 	if limit > MaxEntryPageLimit {
 		limit = MaxEntryPageLimit
 	}
+	span.SetAttributes(attribute.Int("chat.page_limit", limit))
 
 	m.mu.RLock()
 	rec, ok := m.sessions[id]
@@ -505,6 +537,7 @@ func (m *Manager) GetSessionPage(
 	m.mu.RUnlock()
 
 	if !useMemory {
+		span.SetAttributes(attribute.String("chat.source", "sqlite"))
 		entries, hasMoreBefore, oldestSeq, err := m.store.loadEntriesPage(ctx, id, limit, beforeSeq)
 		if err != nil {
 			return SessionDetailPage{}, true, err
@@ -520,6 +553,7 @@ func (m *Manager) GetSessionPage(
 			Limit:           limit,
 		}, true, nil
 	}
+	span.SetAttributes(attribute.String("chat.source", "memory"))
 
 	// In-memory slice pagination (used when SQLite is disabled or already hydrated).
 	end := len(memEntries)
@@ -698,7 +732,16 @@ func (m *Manager) ExecuteDirectTurn(
 	ctx context.Context,
 	in DirectTurnInput,
 	onDelta direct.DeltaFunc,
-) (direct.TurnResult, SessionRecord, error) {
+) (turnRes direct.TurnResult, turnSession SessionRecord, err error) {
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.execute_direct_turn")
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	prompt := strings.TrimSpace(in.Prompt)
 	if prompt == "" {
 		return direct.TurnResult{}, SessionRecord{}, fmt.Errorf("prompt is required")
@@ -760,6 +803,11 @@ func (m *Manager) ExecuteDirectTurn(
 	if m.maxTranscript > 0 && len(messages) > m.maxTranscript {
 		messages = messages[len(messages)-m.maxTranscript:]
 	}
+	span.SetAttributes(
+		attribute.String("chat.provider", snap.ProviderID),
+		attribute.String("chat.model", model),
+		attribute.Int("chat.history_messages", len(messages)),
+	)
 
 	turnStart := m.now().UTC()
 	res, err := m.directRegistry.StreamTurn(ctx, direct.TurnRequest{
@@ -775,6 +823,12 @@ func (m *Manager) ExecuteDirectTurn(
 	if err != nil {
 		return direct.TurnResult{}, SessionRecord{}, err
 	}
+	span.SetAttributes(
+		attribute.String("llm.model", res.Model),
+		attribute.String("llm.finish_reason", res.FinishReason),
+		attribute.Int("llm.usage.input_tokens", res.Usage.InputTokens),
+		attribute.Int("llm.usage.output_tokens", res.Usage.OutputTokens),
+	)
 	turnEnd := m.now().UTC()
 
 	userEntryID, err := randomPrefixedID("ent_")
@@ -853,8 +907,18 @@ type SwitchTrackInput struct {
 //   - direct -> worker: launches isolated worker + dispatches session.hydrate with transcript & in-memory envOverrides
 //   - direct -> c2c: dispatches session.hydrate to the online personal Desktop Node
 //   - worker -> direct: verifies official api_key compliance, stops the worker immediately to halt billing, preserves transcript
-func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (SessionRecord, error) {
+func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switched SessionRecord, err error) {
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.switch_track")
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	targetTrack := strings.ToLower(strings.TrimSpace(in.TargetTrack))
+	span.SetAttributes(attribute.String("chat.target_track", targetTrack))
 	if targetTrack != TrackDirect && targetTrack != TrackWorker && targetTrack != TrackC2C {
 		return SessionRecord{}, fmt.Errorf("invalid targetTrack %q (expected direct, worker, or c2c)", targetTrack)
 	}
@@ -919,6 +983,10 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (Session
 
 	prevTrack := snap.Track
 	prevWorkerID := snap.WorkerID
+	span.SetAttributes(
+		attribute.String("chat.from_track", prevTrack),
+		attribute.String("chat.routing_reason", decision.Reason),
+	)
 	var newWorkerID, newNodeID string
 	hydrated := false
 
@@ -984,6 +1052,7 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (Session
 	*live = next
 	updated := cloneSession(live)
 	m.mu.Unlock()
+	span.SetAttributes(attribute.Bool("chat.hydrated", hydrated))
 
 	return updated, nil
 }
@@ -998,7 +1067,15 @@ func (m *Manager) dispatchSessionHydrate(
 	providerID string,
 	workspacePath string,
 ) bool {
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.dispatch_session_hydrate")
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("chat.provider", providerID),
+		attribute.String("hub.node_id", strings.TrimSpace(nodeID)),
+	)
+
 	if m.hub == nil || strings.TrimSpace(nodeID) == "" {
+		span.SetAttributes(attribute.Bool("chat.hydrated", false))
 		return false
 	}
 

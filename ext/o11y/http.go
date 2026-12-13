@@ -197,9 +197,9 @@ func normalizeRoute(rawPath string) string {
 
 func sanitizeSegment(seg string) string {
 	switch seg {
-	case "messages", "stream", "upgrade", "rename", "cancel",
+	case "messages", "turns", "switch", "entries", "stream", "upgrade", "rename", "cancel",
 		"bindings", "rotate", "revoke", "ensure", "stop",
-		"users", "roles", "devices", "credentials":
+		"users", "roles", "devices", "credentials", "presets", "invitations":
 		return seg
 	default:
 		return ":sub"

@@ -12,6 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/polyglot-acp/polyglot-server/internal/db"
 )
 
@@ -37,8 +41,12 @@ func (c Caller) IsA() bool {
 // (Device + User + Role). On single-operator file-backed stores without user/role tables,
 // it synthesizes the default SA caller cleanly.
 func ResolveCaller(ctx context.Context, authStore *Store) (Caller, int, string) {
+	ctx, span := otel.Tracer("polyglot-server/auth").Start(ctx, "auth.resolve_caller")
+	defer span.End()
+
 	dev, ok := DeviceFromContext(ctx)
 	if !ok {
+		span.SetStatus(codes.Error, "missing device in context")
 		return Caller{}, http.StatusUnauthorized, "Unauthorized"
 	}
 
@@ -56,6 +64,10 @@ func ResolveCaller(ctx context.Context, authStore *Store) (Caller, int, string) 
 		if userID == "" {
 			userID = db.DefaultAdminUserID
 		}
+		span.SetAttributes(
+			attribute.Bool("auth.multi_user", false),
+			attribute.String("auth.base_tier", string(saRole.BaseTier)),
+		)
 		return Caller{
 			Device: dev,
 			User:   db.UserRecord{ID: userID, Username: db.DefaultAdminUsername, RoleID: db.PresetRoleSA},
@@ -70,18 +82,28 @@ func ResolveCaller(ctx context.Context, authStore *Store) (Caller, int, string) 
 	}
 	user, err := backend.GetUser(ctx, userID)
 	if err != nil {
+		span.RecordError(err)
 		if errors.Is(err, db.ErrNotFound) {
+			span.SetStatus(codes.Error, "user not found")
 			return Caller{}, http.StatusForbidden, "Device user account not found"
 		}
+		span.SetStatus(codes.Error, "failed to load user")
 		return Caller{}, http.StatusInternalServerError, "Failed to resolve caller account"
 	}
 	if user.IsDisabled() {
+		span.SetStatus(codes.Error, "user disabled")
 		return Caller{}, http.StatusForbidden, "User account is disabled"
 	}
 	role, err := backend.GetRole(ctx, user.RoleID)
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "failed to load role")
 		return Caller{}, http.StatusInternalServerError, "Failed to resolve caller role"
 	}
+	span.SetAttributes(
+		attribute.Bool("auth.multi_user", true),
+		attribute.String("auth.base_tier", string(role.BaseTier)),
+	)
 	return Caller{
 		Device: dev,
 		User:   user,

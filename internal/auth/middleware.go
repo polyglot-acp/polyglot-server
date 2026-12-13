@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 type contextKey int
@@ -61,16 +65,29 @@ func ExtractBearerToken(headerValue string) (string, bool) {
 func RequireBearer(store *Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, span := otel.Tracer("polyglot-server/auth").Start(r.Context(), "auth.require_bearer")
 			token, ok := ExtractBearerToken(r.Header.Get("Authorization"))
 			if !ok {
+				span.SetAttributes(attribute.String("auth.result", "missing_header"))
+				span.SetStatus(codes.Error, "missing bearer token")
+				span.End()
 				writeUnauthorized(w)
 				return
 			}
 			device, valid := store.Authenticate(token)
 			if !valid {
+				span.SetAttributes(attribute.String("auth.result", "invalid_token"))
+				span.SetStatus(codes.Error, "invalid bearer token")
+				span.End()
 				writeUnauthorized(w)
 				return
 			}
+			span.SetAttributes(
+				attribute.String("auth.result", "ok"),
+				attribute.String("auth.method", "device_bearer"),
+				attribute.String("auth.device_role", string(device.Role)),
+			)
+			span.End()
 			next.ServeHTTP(w, r.WithContext(WithDevice(r.Context(), device)))
 		})
 	}
@@ -83,26 +100,51 @@ func RequireBearer(store *Store) func(http.Handler) http.Handler {
 func RequireBearerOrWorker(store *Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, span := otel.Tracer("polyglot-server/auth").Start(r.Context(), "auth.require_bearer_or_worker")
 			if token, ok := ExtractBearerToken(r.Header.Get("Authorization")); ok {
 				if device, valid := store.Authenticate(token); valid {
+					span.SetAttributes(
+						attribute.String("auth.result", "ok"),
+						attribute.String("auth.method", "device_bearer"),
+						attribute.String("auth.device_role", string(device.Role)),
+					)
+					span.End()
 					next.ServeHTTP(w, r.WithContext(WithDevice(r.Context(), device)))
 					return
 				}
 				if worker, valid := store.AuthenticateWorker(token); valid {
+					span.SetAttributes(
+						attribute.String("auth.result", "ok"),
+						attribute.String("auth.method", "worker_bearer"),
+						attribute.String("auth.device_role", string(RoleNode)),
+					)
+					span.End()
 					ctx := WithWorker(r.Context(), worker)
 					ctx = WithDevice(ctx, worker.SyntheticDevice())
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
 				}
+				span.SetAttributes(attribute.String("auth.result", "invalid_token"))
+				span.SetStatus(codes.Error, "invalid bearer or worker token")
+				span.End()
 				writeUnauthorized(w)
 				return
 			}
 			if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
 				if device, valid := store.ConsumeWSTicket(ticket); valid {
+					span.SetAttributes(
+						attribute.String("auth.result", "ok"),
+						attribute.String("auth.method", "ws_ticket"),
+						attribute.String("auth.device_role", string(device.Role)),
+					)
+					span.End()
 					next.ServeHTTP(w, r.WithContext(WithDevice(r.Context(), device)))
 					return
 				}
 			}
+			span.SetAttributes(attribute.String("auth.result", "unauthorized"))
+			span.SetStatus(codes.Error, "unauthorized")
+			span.End()
 			writeUnauthorized(w)
 		})
 	}

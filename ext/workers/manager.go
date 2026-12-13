@@ -11,10 +11,13 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
-	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/db"
+	"github.com/polyglot-acp/polyglot-server/internal/hub"
 )
 
 const (
@@ -241,7 +244,16 @@ func (m *Manager) Close() {
 
 // EnsureWorker ensures an isolated compute worker is running for (UserID, ProfileID, SessionID),
 // reusing an existing unexpired lease if one is already active.
-func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (WorkerLease, error) {
+func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (leaseOut WorkerLease, err error) {
+	ctx, span := otel.Tracer("polyglot-server/workers").Start(ctx, "workers.ensure")
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	if !m.Enabled() {
 		return WorkerLease{}, ErrBridgeNotConfigured
 	}
@@ -265,11 +277,16 @@ func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (Worke
 			entry.lease.LastUsedAt = now
 			lease := m.enrichStateLocked(entry.lease)
 			m.mu.Unlock()
+			span.SetAttributes(
+				attribute.Bool("workers.reused", true),
+				attribute.String("workers.mode", lease.Mode),
+			)
 			return lease, nil
 		}
 		delete(m.byScope, key)
 	}
 	m.mu.Unlock()
+	span.SetAttributes(attribute.Bool("workers.reused", false))
 
 	tokRec, plainToken, err := m.authStore.MintWorkerToken(auth.WorkerTokenOptions{
 		UserID:    userID,
@@ -350,6 +367,7 @@ func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (Worke
 	m.byScope[key] = workerID
 	enriched := m.enrichStateLocked(lease)
 	m.mu.Unlock()
+	span.SetAttributes(attribute.String("workers.mode", resp.Mode))
 
 	m.logger.Info("ensured isolated compute worker",
 		"workerId", workerID,
@@ -363,7 +381,17 @@ func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (Worke
 
 // StopWorker immediately revokes the worker's ephemeral token, terminates any inbound_ws dialer,
 // removes the lease, and calls POST $WORKER_BRIDGE_URL/v1/workers/stop.
-func (m *Manager) StopWorker(ctx context.Context, workerID, reason string) error {
+func (m *Manager) StopWorker(ctx context.Context, workerID, reason string) (err error) {
+	ctx, span := otel.Tracer("polyglot-server/workers").Start(ctx, "workers.stop")
+	span.SetAttributes(attribute.String("workers.stop_reason", strings.TrimSpace(reason)))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	workerID = strings.TrimSpace(workerID)
 	if workerID == "" {
 		return ErrWorkerNotFound
