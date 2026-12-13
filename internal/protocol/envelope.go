@@ -29,6 +29,7 @@ const (
 	TypeNodeMcpCall    = "node.mcp.call"
 
 	TypeSessionCreate      = "session.create"
+	TypeSessionHydrate     = "session.hydrate"
 	TypeSessionConfigSet   = "session.config.set"
 	TypeSessionShell       = "session.shell"
 	TypeShellHighlight     = "shell.highlight"
