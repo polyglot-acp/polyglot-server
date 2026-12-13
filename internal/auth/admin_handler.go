@@ -1,0 +1,228 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/polyglot-acp/polyglot-server/internal/db"
+)
+
+// Caller represents a resolved authenticated caller (Device + User + Role).
+type Caller struct {
+	Device DeviceRecord
+	User   db.UserRecord
+	Role   db.RoleRecord
+	Multi  bool // true on multi-user DB drivers (e.g. sqlite); false on single-operator file store
+}
+
+// IsSA reports whether the caller holds the Super Account (SA) tier.
+func (c Caller) IsSA() bool {
+	return c.Role.BaseTier == db.TierSA
+}
+
+// IsA reports whether the caller holds the Organization Admin (A) tier.
+func (c Caller) IsA() bool {
+	return c.Role.BaseTier == db.TierA
+}
+
+// ResolveCaller resolves the authenticated DeviceRecord in ctx into a full Caller
+// (Device + User + Role). On single-operator file-backed stores without user/role tables,
+// it synthesizes the default SA caller cleanly.
+func ResolveCaller(ctx context.Context, authStore *Store) (Caller, int, string) {
+	dev, ok := DeviceFromContext(ctx)
+	if !ok {
+		return Caller{}, http.StatusUnauthorized, "Unauthorized"
+	}
+
+	backend := authStore.Backend()
+	if backend == nil || backend.Driver() == db.DriverFile {
+		presets, _ := db.LoadPresets()
+		var saRole db.RoleRecord
+		for _, p := range presets.Presets {
+			if p.BaseTier == db.TierSA {
+				saRole = p
+				break
+			}
+		}
+		userID := strings.TrimSpace(dev.UserID)
+		if userID == "" {
+			userID = db.DefaultAdminUserID
+		}
+		return Caller{
+			Device: dev,
+			User:   db.UserRecord{ID: userID, Username: db.DefaultAdminUsername, RoleID: db.PresetRoleSA},
+			Role:   saRole,
+			Multi:  false,
+		}, http.StatusOK, ""
+	}
+
+	userID := strings.TrimSpace(dev.UserID)
+	if userID == "" {
+		userID = db.DefaultAdminUserID
+	}
+	user, err := backend.GetUser(ctx, userID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return Caller{}, http.StatusForbidden, "Device user account not found"
+		}
+		return Caller{}, http.StatusInternalServerError, "Failed to resolve caller account"
+	}
+	if user.IsDisabled() {
+		return Caller{}, http.StatusForbidden, "User account is disabled"
+	}
+	role, err := backend.GetRole(ctx, user.RoleID)
+	if err != nil {
+		return Caller{}, http.StatusInternalServerError, "Failed to resolve caller role"
+	}
+	return Caller{
+		Device: dev,
+		User:   user,
+		Role:   role,
+		Multi:  true,
+	}, http.StatusOK, ""
+}
+
+// CanManageUser reports whether caller is authorized to manage target under the frozen SA/A/M hierarchy.
+func CanManageUser(ctx context.Context, st db.Store, caller Caller, target db.UserRecord) (bool, error) {
+	if caller.IsSA() {
+		return true, nil
+	}
+	if !caller.IsA() || !caller.Role.HasPermission(db.PermUsersManageM) {
+		return false, nil
+	}
+	targetRole, err := st.GetRole(ctx, target.RoleID)
+	if err != nil {
+		return false, err
+	}
+	return targetRole.BaseTier == db.TierM, nil
+}
+
+// AdminHandler serves the frozen Core identity & hierarchical RBAC/ABAC REST APIs:
+// /v1/me, /v1/admin/presets, /v1/admin/roles*, /v1/admin/users*, and /v1/admin/devices*.
+type AdminHandler struct {
+	authStore       *Store
+	db              db.Store
+	vaultConfigured func() bool
+	presets         db.PresetConfig
+	now             func() time.Time
+}
+
+// NewAdminHandler constructs a Core identity/RBAC AdminHandler.
+// vaultConfigured is an optional DI callback reporting whether the credentials extension
+// has an active master key (keeps internal/auth decoupled from ext/credentials).
+func NewAdminHandler(authStore *Store, vaultConfigured func() bool) (*AdminHandler, error) {
+	if authStore == nil || authStore.Backend() == nil {
+		return nil, fmt.Errorf("admin handler requires non-nil authStore with backend")
+	}
+	presets, err := db.LoadPresets()
+	if err != nil {
+		return nil, err
+	}
+	return &AdminHandler{
+		authStore:       authStore,
+		db:              authStore.Backend(),
+		vaultConfigured: vaultConfigured,
+		presets:         presets,
+		now:             func() time.Time { return time.Now().UTC() },
+	}, nil
+}
+
+func (h *AdminHandler) isVaultConfigured() bool {
+	return h.vaultConfigured != nil && h.vaultConfigured()
+}
+
+// RegisterRoutes mounts /v1/me and /v1/admin/* identity & RBAC endpoints behind requireAuth.
+func (h *AdminHandler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+	protect := func(fn func(http.ResponseWriter, *http.Request, Caller)) http.Handler {
+		return requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			caller, status, errMsg := ResolveCaller(r.Context(), h.authStore)
+			if errMsg != "" {
+				writeError(w, status, errMsg)
+				return
+			}
+			fn(w, r, caller)
+		}))
+	}
+
+	// Self-inspection & static preset metadata
+	mux.Handle("GET /v1/me", protect(h.handleGetMe))
+	mux.Handle("GET /v1/admin/presets", protect(h.handleGetPresets))
+
+	// Roles (SA/A/M presets + bounded custom roles)
+	mux.Handle("GET /v1/admin/roles", protect(h.handleListRoles))
+	mux.Handle("POST /v1/admin/roles", protect(h.handleCreateRole))
+	mux.Handle("PATCH /v1/admin/roles/{id}", protect(h.handleUpdateRole))
+	mux.Handle("DELETE /v1/admin/roles/{id}", protect(h.handleDeleteRole))
+
+	// Users & user-scoped pairing invitations
+	mux.Handle("GET /v1/admin/users", protect(h.handleListUsers))
+	mux.Handle("POST /v1/admin/users", protect(h.handleCreateUser))
+	mux.Handle("PATCH /v1/admin/users/{id}", protect(h.handleUpdateUser))
+	mux.Handle("POST /v1/admin/users/{id}/pairing-codes", protect(h.handleMintUserPairingCode))
+
+	// Devices
+	mux.Handle("GET /v1/admin/devices", protect(h.handleListDevices))
+	mux.Handle("POST /v1/admin/devices/{id}/revoke", protect(h.handleRevokeDevice))
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) bool {
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "Expected JSON object body")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "Expected JSON object body")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body")
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{
+		"ok":    false,
+		"error": msg,
+	})
+}
+
+func writeStoreError(w http.ResponseWriter, err error, fallbackMsg string) {
+	switch {
+	case errors.Is(err, db.ErrNotFound):
+		writeError(w, http.StatusNotFound, "Resource not found")
+	case errors.Is(err, db.ErrUnsupported):
+		writeError(w, http.StatusNotImplemented, err.Error())
+	case errors.Is(err, db.ErrRoleInUse), errors.Is(err, db.ErrConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, db.ErrPrivilegeEscalation), errors.Is(err, db.ErrQuotaExceeded):
+		writeError(w, http.StatusForbidden, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, fallbackMsg)
+	}
+}
+
+func randomID(prefix string) (string, error) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(buf), nil
+}

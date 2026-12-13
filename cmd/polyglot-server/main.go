@@ -17,17 +17,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/polyglot-acp/polyglot-server/api"
-	"github.com/polyglot-acp/polyglot-server/internal/admin"
+	"github.com/polyglot-acp/polyglot-server/ext/acpdsidecar"
+	"github.com/polyglot-acp/polyglot-server/ext/chat"
+	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
+	"github.com/polyglot-acp/polyglot-server/ext/credentials"
+	"github.com/polyglot-acp/polyglot-server/ext/docs"
+	"github.com/polyglot-acp/polyglot-server/ext/workers"
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
-	"github.com/polyglot-acp/polyglot-server/internal/backend"
-	"github.com/polyglot-acp/polyglot-server/internal/directllm"
+	"github.com/polyglot-acp/polyglot-server/internal/db"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
-	"github.com/polyglot-acp/polyglot-server/internal/launcher"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
-	"github.com/polyglot-acp/polyglot-server/internal/router"
-	"github.com/polyglot-acp/polyglot-server/internal/store"
-	"github.com/polyglot-acp/polyglot-server/internal/vault"
 )
 
 // version is overridden at release build time via -ldflags "-X main.version=...".
@@ -49,7 +48,7 @@ type mintPairingCodeRequest struct {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8787", "TCP listen address (loopback by default)")
 	dataDir := flag.String("data-dir", defaultDataDir(), "Directory for persisted device tokens and server state")
-	storageDriver := flag.String("storage-driver", envOrDefault("POLYGLOT_STORAGE_DRIVER", store.DriverFile), "Storage driver: file (C2C devices.json) or sqlite (pure-Go multi-user DB)")
+	storageDriver := flag.String("storage-driver", envOrDefault("POLYGLOT_STORAGE_DRIVER", db.DriverFile), "Storage driver: file (C2C devices.json) or sqlite (pure-Go multi-user DB)")
 	sqlitePath := flag.String("sqlite-path", os.Getenv("POLYGLOT_SQLITE_PATH"), "SQLite database path when --storage-driver=sqlite (defaults to <data-dir>/polyglot.db)")
 	trustProxy := flag.Bool("trust-proxy", true, "Trust right-most non-private X-Forwarded-For IP when requests arrive from loopback/private reverse proxies")
 	enableDocs := flag.Bool("enable-docs", true, "Serve embedded OpenAPI YAML (/openapi.yaml, /v1/openapi.yaml) and interactive docs UI (/docs)")
@@ -70,7 +69,7 @@ func main() {
 	workerBridgeURL := flag.String("worker-bridge-url", firstEnv("WORKER_BRIDGE_URL", "POLYGLOT_WORKER_BRIDGE_URL"), "Optional cloud-agnostic worker bridge base URL (POST /v1/workers/ensure, /v1/workers/stop)")
 	workerBridgeToken := flag.String("worker-bridge-token", firstEnv("WORKER_BRIDGE_TOKEN", "POLYGLOT_WORKER_BRIDGE_TOKEN"), "Optional Bearer token sent when calling --worker-bridge-url")
 	hubWSURL := flag.String("hub-ws-url", os.Getenv("POLYGLOT_HUB_WS_URL"), "Public WebSocket URL passed to outbound workers (defaults to deriving wss://<api-base-url>/v1/ws)")
-	workerIdleTTL := flag.Duration("worker-idle-ttl", launcher.DefaultIdleTTL, "Idle timeout before reaping inactive worker leases")
+	workerIdleTTL := flag.Duration("worker-idle-ttl", workers.DefaultIdleTTL, "Idle timeout before reaping inactive worker leases")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -78,6 +77,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// ── Core (internal/*): Minimal C2C Hub, DB, Identity & Frozen RBAC ──────────
 	backendStore, err := openStorageBackend(ctx, *storageDriver, *dataDir, *sqlitePath)
 	if err != nil {
 		logger.Error("failed to initialize storage backend", "driver", *storageDriver, "err", err)
@@ -112,18 +112,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	credVault, err := vault.OpenFromEnv()
-	if err != nil {
-		logger.Error("failed to initialize credential vault", "env", vault.KeyEnvVar, "err", err)
-		os.Exit(1)
-	}
-
-	adminHandler, err := admin.NewHandler(authStore, credVault)
-	if err != nil {
-		logger.Error("failed to initialize admin API handler", "err", err)
-		os.Exit(1)
-	}
-
 	if shouldMintStartupPairingCode(authStore, *pair, *pairIfEmpty) {
 		label := "startup"
 		if !*pair && *pairIfEmpty {
@@ -144,7 +132,32 @@ func main() {
 		opts = append(opts, hub.WithDevLatency(*devLatency))
 	}
 	h := hub.New(opts...)
-	acpdBridge := backend.NewBridge(backend.Config{
+
+	// ── Extensions (ext/*): Independent Vertical Capabilities Wired via DI ──────
+
+	// 1. ext/credentials: BYOK Profiles + AES-256-GCM Vault
+	credVault, err := credentials.OpenVaultFromEnv()
+	if err != nil {
+		logger.Error("failed to initialize credential vault", "env", credentials.KeyEnvVar, "err", err)
+		os.Exit(1)
+	}
+	credsSvc, err := credentials.New(credentials.Deps{
+		AuthStore: authStore,
+		Vault:     credVault,
+	})
+	if err != nil {
+		logger.Error("failed to initialize credentials extension", "err", err)
+		os.Exit(1)
+	}
+
+	adminHandler, err := auth.NewAdminHandler(authStore, credsSvc.VaultConfigured)
+	if err != nil {
+		logger.Error("failed to initialize core admin API handler", "err", err)
+		os.Exit(1)
+	}
+
+	// 2. ext/acpdsidecar: Optional single-user local polyglot-acpd C2S bridge
+	acpdBridge := acpdsidecar.NewBridge(acpdsidecar.Config{
 		UDSPath:      *acpdUDS,
 		WSURL:        *acpdWS,
 		BinaryPath:   *acpdBin,
@@ -155,11 +168,12 @@ func main() {
 		Logger:       logger,
 	}, h)
 
+	// 3. ext/workers: Isolated sandbox compute worker lifecycle
 	resolvedHubWSURL := strings.TrimSpace(*hubWSURL)
 	if resolvedHubWSURL == "" {
-		resolvedHubWSURL = launcher.DeriveHubWSURL(*apiBaseURL)
+		resolvedHubWSURL = workers.DeriveHubWSURL(*apiBaseURL)
 	}
-	workerMgr := launcher.NewManager(launcher.ManagerConfig{
+	workerMgr := workers.NewManager(workers.ManagerConfig{
 		BridgeURL:   *workerBridgeURL,
 		BridgeToken: *workerBridgeToken,
 		HubWSURL:    resolvedHubWSURL,
@@ -168,11 +182,17 @@ func main() {
 	}, authStore, h)
 	workerMgr.Start(ctx)
 	defer workerMgr.Close()
-	workerHandler := launcher.NewHandler(workerMgr, authStore)
+	workerHandler := workers.NewHandler(workerMgr, authStore)
 
-	directRegistry := directllm.NewDefaultRegistry(nil)
-	cloudRouterMgr := router.NewManager(backendStore, credVault, directRegistry, workerMgr, h)
-	cloudRouterHandler := router.NewHandler(cloudRouterMgr, authStore)
+	// 4. ext/chat: Dual-track cloud sessions + direct LLM streaming (wired via DI adapters)
+	directRegistry := direct.NewDefaultRegistry(nil)
+	chatMgr := chat.NewManager(chat.Deps{
+		Creds:   chatCredentialsAdapter{svc: credsSvc},
+		Direct:  directRegistry,
+		Workers: chatWorkersAdapter{mgr: workerMgr},
+		Hub:     h,
+	})
+	chatHandler := chat.NewHandler(chatMgr, authStore)
 
 	limiterCfg := auth.DefaultPairRateLimiterConfig()
 	limiterCfg.TrustPrivateProxy = *trustProxy
@@ -180,13 +200,14 @@ func main() {
 
 	handler := newHTTPHandler(authStore, h, version, acpdBridge, pairLimiter, httpHandlerOptions{
 		adminHandler:    adminHandler,
+		credentialsSvc:  credsSvc,
 		workerManager:   workerMgr,
 		workerHandler:   workerHandler,
 		directRegistry:  directRegistry,
-		routerHandler:   cloudRouterHandler,
+		chatHandler:     chatHandler,
 		enableDocs:      *enableDocs,
 		apiBaseURL:      *apiBaseURL,
-		vaultConfigured: credVault != nil,
+		vaultConfigured: credsSvc.VaultConfigured(),
 		allowedOrigins:  parseOriginAllowlist(*corsAllowedOrigins),
 	})
 
@@ -204,7 +225,7 @@ func main() {
 	}
 
 	if err := acpdBridge.Start(ctx); err != nil {
-		logger.Error("failed to start polyglot-acpd backend bridge", "err", err)
+		logger.Error("failed to start polyglot-acpd sidecar bridge", "err", err)
 		os.Exit(1)
 	}
 	defer acpdBridge.Close()
@@ -215,7 +236,7 @@ func main() {
 			"addr", ln.Addr().String(),
 			"dataDir", *dataDir,
 			"storageDriver", backendStore.Driver(),
-			"vaultConfigured", credVault != nil,
+			"vaultConfigured", credsSvc.VaultConfigured(),
 			"docsEnabled", *enableDocs,
 			"version", version,
 			"protocolVersion", protocol.ProtocolVersion,
@@ -244,11 +265,11 @@ func main() {
 	}
 }
 
-func openStorageBackend(ctx context.Context, driver, dataDir, sqlitePath string) (store.Store, error) {
+func openStorageBackend(ctx context.Context, driver, dataDir, sqlitePath string) (db.Store, error) {
 	switch strings.ToLower(strings.TrimSpace(driver)) {
-	case "", store.DriverFile:
-		return store.OpenFile(dataDir)
-	case store.DriverSQLite:
+	case "", db.DriverFile:
+		return db.OpenFile(dataDir)
+	case db.DriverSQLite:
 		dbPath := strings.TrimSpace(sqlitePath)
 		if dbPath == "" {
 			if strings.TrimSpace(dataDir) == "" {
@@ -259,18 +280,18 @@ func openStorageBackend(ctx context.Context, driver, dataDir, sqlitePath string)
 		}
 		legacyPath := ""
 		if strings.TrimSpace(dataDir) != "" {
-			legacyPath = filepath.Join(dataDir, store.DevicesFileName)
+			legacyPath = filepath.Join(dataDir, db.DevicesFileName)
 		}
-		return store.OpenSQLite(ctx, dbPath, store.SQLiteOptions{
+		return db.OpenSQLite(ctx, dbPath, db.SQLiteOptions{
 			LegacyDevicesJSONPath: legacyPath,
 		})
 	default:
-		return nil, fmt.Errorf("unsupported --storage-driver %q (expected %q or %q)", driver, store.DriverFile, store.DriverSQLite)
+		return nil, fmt.Errorf("unsupported --storage-driver %q (expected %q or %q)", driver, db.DriverFile, db.DriverSQLite)
 	}
 }
 
-func runExportSnapshot(ctx context.Context, src store.Store, outputPath string) error {
-	snap, err := store.ExportSnapshot(ctx, src)
+func runExportSnapshot(ctx context.Context, src db.Store, outputPath string) error {
+	snap, err := db.ExportSnapshot(ctx, src)
 	if err != nil {
 		return err
 	}
@@ -291,24 +312,25 @@ func runExportSnapshot(ctx context.Context, src store.Store, outputPath string) 
 	return os.WriteFile(outputPath, payload, 0o600)
 }
 
-func runImportSnapshot(ctx context.Context, dst store.Store, inputPath string) error {
+func runImportSnapshot(ctx context.Context, dst db.Store, inputPath string) error {
 	raw, err := os.ReadFile(inputPath)
 	if err != nil {
 		return fmt.Errorf("read snapshot %q: %w", inputPath, err)
 	}
-	var snap store.CanonicalSnapshot
+	var snap db.CanonicalSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return fmt.Errorf("parse snapshot %q: %w", inputPath, err)
 	}
-	return store.ImportSnapshot(ctx, dst, snap)
+	return db.ImportSnapshot(ctx, dst, snap)
 }
 
 type httpHandlerOptions struct {
-	adminHandler    *admin.Handler
-	workerManager   *launcher.Manager
-	workerHandler   *launcher.Handler
-	directRegistry  *directllm.Registry
-	routerHandler   *router.Handler
+	adminHandler    *auth.AdminHandler
+	credentialsSvc  *credentials.Service
+	workerManager   *workers.Manager
+	workerHandler   *workers.Handler
+	directRegistry  *direct.Registry
+	chatHandler     *chat.Handler
 	enableDocs      bool
 	apiBaseURL      string
 	vaultConfigured bool
@@ -319,7 +341,7 @@ func newHTTPHandler(
 	authStore *auth.Store,
 	h *hub.Hub,
 	serverVersion string,
-	acpdBridge *backend.Bridge,
+	acpdBridge *acpdsidecar.Bridge,
 	pairLimiter *auth.IPRateLimiter,
 	opts ...httpHandlerOptions,
 ) http.Handler {
@@ -334,16 +356,19 @@ func newHTTPHandler(
 	}
 
 	if cfg.enableDocs {
-		api.RegisterDocsRoutes(mux, cfg.apiBaseURL)
+		docs.RegisterDocsRoutes(mux, cfg.apiBaseURL)
 	}
 	if cfg.adminHandler != nil {
 		cfg.adminHandler.RegisterRoutes(mux, requireAuth)
 	}
+	if cfg.credentialsSvc != nil {
+		cfg.credentialsSvc.RegisterRoutes(mux, requireAuth)
+	}
 	if cfg.workerHandler != nil {
 		cfg.workerHandler.RegisterRoutes(mux, requireAuth)
 	}
-	if cfg.routerHandler != nil {
-		cfg.routerHandler.RegisterRoutes(mux, requireAuth)
+	if cfg.chatHandler != nil {
+		cfg.chatHandler.RegisterRoutes(mux, requireAuth)
 	}
 
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
@@ -371,7 +396,7 @@ func newHTTPHandler(
 		if cfg.directRegistry != nil {
 			resp["directLLM"] = map[string]any{
 				"providers":          cfg.directRegistry.SupportedProviders(),
-				"defaultGeminiModel": directllm.DefaultGeminiModel,
+				"defaultGeminiModel": direct.DefaultGeminiModel,
 			}
 		}
 		if acpdBridge != nil {

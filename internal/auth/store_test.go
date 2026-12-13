@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/polyglot-acp/polyglot-server/internal/store"
+	"github.com/polyglot-acp/polyglot-server/internal/db"
 )
 
 func TestPairingLifecycleAndPersistence(t *testing.T) {
@@ -181,7 +181,7 @@ func TestAuthStoreWithSQLiteBackend(t *testing.T) {
 	ctx := context.Background()
 
 	dbPath := filepath.Join(t.TempDir(), "polyglot.db")
-	sq, err := store.OpenSQLite(ctx, dbPath, store.SQLiteOptions{})
+	sq, err := db.OpenSQLite(ctx, dbPath, db.SQLiteOptions{})
 	if err != nil {
 		t.Fatalf("OpenSQLite() error = %v", err)
 	}
@@ -199,8 +199,8 @@ func TestAuthStoreWithSQLiteBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RedeemPairingCode() error = %v", err)
 	}
-	if dev.UserID != store.DefaultAdminUserID {
-		t.Fatalf("dev.UserID = %q, want %q", dev.UserID, store.DefaultAdminUserID)
+	if dev.UserID != db.DefaultAdminUserID {
+		t.Fatalf("dev.UserID = %q, want %q", dev.UserID, db.DefaultAdminUserID)
 	}
 
 	reloaded, err := OpenWithBackend(sq)

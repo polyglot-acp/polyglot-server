@@ -65,28 +65,32 @@ docker build --target c2s -t polyglot-server:c2s .
 | `POST /v1/pair` | Pairing code (IP rate-limited) | Exchange a short-lived pairing code for a revocable device Bearer token |
 | `POST /v1/pairing-codes` | Bearer token | Mint an additional single-use pairing code without restarting the Hub |
 | `GET /v1/nodes` | Bearer token | List currently online Desktop / `acpd_daemon` Nodes, projects, and sessions |
-| `GET /v1/ws` | Bearer token | Polyglot Node/Hub Protocol v1 WebSocket stream |
-| `GET /v1/me` / `/v1/admin/*` | Bearer token (SA/A/M RBAC) | Single-org Users, hierarchical `SA`/`A`/`M` Roles, user-scoped invitations, and Device revocation |
-| `/v1/profiles/*` | Bearer token | User workspace Profiles and AES-256-GCM encrypted provider Credential Bindings |
+| `POST /v1/ws-ticket` | Bearer token | Mint a single-use, 30-second TTL WebSocket ticket (`pgtkt_*`) for browser `/v1/ws?ticket=...` upgrades |
+| `GET /v1/ws` | Bearer token / worker token / `?ticket=` | Polyglot Node/Hub Protocol v1 WebSocket stream |
+| `GET /v1/me` / `/v1/admin/*` | Bearer token (SA/A/M RBAC) | Core identity, frozen `SA`/`A`/`M` Roles, user-scoped invitations, and Device revocation |
+| `/v1/profiles/*` | Bearer token (`ext/credentials`) | User workspace Profiles and AES-256-GCM encrypted provider Credential Bindings |
+| `/v1/cloud-sessions/*` | Bearer token (`ext/chat`) | Dual-track cloud sessions, sandbox-free direct LLM SSE turns, and `direct` ↔ `worker`/`c2c` track switching |
+| `/v1/workers/*` | Bearer token (`ext/workers`) | Cloud-agnostic isolated compute worker lifecycle (`ensure`, `list`, `stop`) |
 
-## Repository Layout
+## Repository Layout (Loose Federation — [ADR 0004](docs/adr/0004-canonical-session-persistence-realtime-ws-and-artifacts.md))
 
 ```text
 polyglot-server/
-├── api/                    # Embedded OpenAPI 3.1 spec (openapi-v1.yaml) & interactive /docs shell
-├── cmd/polyglot-server/    # CLI entrypoint, config flags, CORS middleware, sidecar lifecycle
-├── internal/
-│   ├── protocol/           # Node & Hub Protocol v1 envelope and payload models
-│   ├── auth/               # Pairing codes, device tokens, Bearer middleware, proxy-aware IP rate limiter
-│   ├── admin/              # Single-org SA/A/M RBAC, User/Role/Profile/Credential REST APIs
-│   ├── vault/              # AES-256-GCM credential encryption with per-binding AAD authentication
-│   ├── hub/                # FrameTransport, WebSocket router, C2C pub/sub, sync ring, approval arbitration
-│   ├── backend/            # Cross-platform AF_UNIX UDS / WS bridge & managed polyglot-acpd supervisor
-│   ├── store/              # Pluggable Store (file C2C · pure-Go SQLite + embedded migrations · presets.json · CanonicalSnapshot)
-│   └── push/               # Mobile & WebPush notification dispatcher (Milestone 4)
-├── web/                    # Embedded Web/PWA frontend assets (Milestone 3, //go:embed)
+├── cmd/polyglot-server/    # Composition root, CLI flags, CORS middleware, explicit Go DI adapters
+├── internal/               # Minimal Frozen Core (runs complete pure C2C relay alone)
+│   ├── protocol/           # Node & Hub Protocol v1 wire envelopes and payloads
+│   ├── db/                 # Pluggable Store (file C2C · pure-Go SQLite + migrations · presets.json · CanonicalSnapshot)
+│   ├── auth/               # Pairing, tokens, WS tickets, IP rate limiter, frozen SA/A/M RBAC Admin API
+│   └── hub/                # FrameTransport, WebSocket router, 25s keepalive, deltaRing sync, approval arbitration
+├── ext/                    # Independent Vertical Capabilities (zero cross-imports; wired via DI in main.go)
+│   ├── credentials/        # BYOK Profiles & AES-256-GCM Vault (/v1/profiles*)
+│   ├── chat/               # Cloud sessions, track router & pure-Go direct/ LLM adapters (/v1/cloud-sessions*)
+│   ├── workers/            # Cloud-agnostic isolated worker lifecycle (/v1/workers*)
+│   ├── docs/               # Embedded OpenAPI 3.1 spec (openapi-v1.yaml) & interactive /docs shell
+│   └── acpdsidecar/        # Optional single-user local polyglot-acpd AF_UNIX UDS / WS bridge (C2S flavor)
 └── docs/
-    └── architecture.md
+    ├── architecture.md
+    └── adr/
 ```
 
 ## License

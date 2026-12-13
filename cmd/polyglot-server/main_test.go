@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,23 +14,26 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/polyglot-acp/polyglot-server/internal/admin"
+	"github.com/polyglot-acp/polyglot-server/ext/chat"
+	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
+	"github.com/polyglot-acp/polyglot-server/ext/credentials"
+	"github.com/polyglot-acp/polyglot-server/ext/workers"
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/db"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
-	"github.com/polyglot-acp/polyglot-server/internal/store"
 )
 
 func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
 	t.Parallel()
 
-	store, err := auth.Open(t.TempDir())
+	authStore, err := auth.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("auth.Open() error = %v", err)
 	}
 	h := hub.New()
 	defer h.Close()
 
-	ts := httptest.NewServer(newHTTPHandler(store, h, "0.1.0-test", nil, nil))
+	ts := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, nil))
 	defer ts.Close()
 
 	// 1. Health endpoint responds cleanly.
@@ -53,7 +57,7 @@ func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
 	}
 
 	// 3. Mint a pairing code and redeem via POST /v1/pair.
-	pairing, err := store.GeneratePairingCode(5*time.Minute, "test")
+	pairing, err := authStore.GeneratePairingCode(5*time.Minute, "test")
 	if err != nil {
 		t.Fatalf("GeneratePairingCode() error = %v", err)
 	}
@@ -146,38 +150,38 @@ func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
 func TestShouldMintStartupPairingCode(t *testing.T) {
 	t.Parallel()
 
-	store, err := auth.Open(t.TempDir())
+	authStore, err := auth.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("auth.Open() error = %v", err)
 	}
 
-	if shouldMintStartupPairingCode(store, false, false) {
+	if shouldMintStartupPairingCode(authStore, false, false) {
 		t.Fatalf("expected false when neither flag is set")
 	}
-	if !shouldMintStartupPairingCode(store, false, true) {
+	if !shouldMintStartupPairingCode(authStore, false, true) {
 		t.Fatalf("expected true when --pair-if-empty is set on empty store")
 	}
 
-	code, err := store.GeneratePairingCode(time.Minute, "test")
+	code, err := authStore.GeneratePairingCode(time.Minute, "test")
 	if err != nil {
 		t.Fatalf("GeneratePairingCode() error = %v", err)
 	}
-	dev, _, err := store.RedeemPairingCode(code.Code, "Primary", auth.RoleDual)
+	dev, _, err := authStore.RedeemPairingCode(code.Code, "Primary", auth.RoleDual)
 	if err != nil {
 		t.Fatalf("RedeemPairingCode() error = %v", err)
 	}
 
-	if shouldMintStartupPairingCode(store, false, true) {
+	if shouldMintStartupPairingCode(authStore, false, true) {
 		t.Fatalf("expected false when active device exists and only --pair-if-empty is set")
 	}
-	if !shouldMintStartupPairingCode(store, true, false) {
+	if !shouldMintStartupPairingCode(authStore, true, false) {
 		t.Fatalf("expected true when --pair is explicitly set")
 	}
 
-	if err := store.RevokeDevice(dev.ID); err != nil {
+	if err := authStore.RevokeDevice(dev.ID); err != nil {
 		t.Fatalf("RevokeDevice() error = %v", err)
 	}
-	if !shouldMintStartupPairingCode(store, false, true) {
+	if !shouldMintStartupPairingCode(authStore, false, true) {
 		t.Fatalf("expected true when all existing devices are revoked")
 	}
 }
@@ -229,7 +233,7 @@ func TestSnapshotCLIExportAndImportFileToSQLite(t *testing.T) {
 	ctx := context.Background()
 
 	fileDir := t.TempDir()
-	fileBackend, err := openStorageBackend(ctx, store.DriverFile, fileDir, "")
+	fileBackend, err := openStorageBackend(ctx, db.DriverFile, fileDir, "")
 	if err != nil {
 		t.Fatalf("openStorageBackend(file) error = %v", err)
 	}
@@ -254,7 +258,7 @@ func TestSnapshotCLIExportAndImportFileToSQLite(t *testing.T) {
 	}
 
 	sqliteDir := t.TempDir()
-	sqliteBackend, err := openStorageBackend(ctx, store.DriverSQLite, sqliteDir, "")
+	sqliteBackend, err := openStorageBackend(ctx, db.DriverSQLite, sqliteDir, "")
 	if err != nil {
 		t.Fatalf("openStorageBackend(sqlite) error = %v", err)
 	}
@@ -281,9 +285,9 @@ func TestDocsAndCORSAllowlistMiddleware(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auth.Open() error = %v", err)
 	}
-	adminHandler, err := admin.NewHandler(authStore, nil)
+	adminHandler, err := auth.NewAdminHandler(authStore, nil)
 	if err != nil {
-		t.Fatalf("admin.NewHandler() error = %v", err)
+		t.Fatalf("auth.NewAdminHandler() error = %v", err)
 	}
 	h := hub.New()
 	defer h.Close()
@@ -417,5 +421,159 @@ func TestWSTicketEndpointAndUpgradeFlow(t *testing.T) {
 	}
 	if replayResp == nil || replayResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("replayed ticket WS status = %v, want 401", replayResp)
+	}
+}
+
+func TestFederationDIWiringCredentialsAndChat(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	sqlStore, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = sqlStore.Close() }()
+
+	authStore, err := auth.OpenWithBackend(sqlStore)
+	if err != nil {
+		t.Fatalf("OpenWithBackend: %v", err)
+	}
+
+	masterKey, err := credentials.ParseMasterKey(strings.Repeat("ef", 32))
+	if err != nil {
+		t.Fatalf("ParseMasterKey: %v", err)
+	}
+	credVault, err := credentials.NewVault(masterKey, 1)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	credsSvc, err := credentials.New(credentials.Deps{
+		AuthStore: authStore,
+		Vault:     credVault,
+	})
+	if err != nil {
+		t.Fatalf("credentials.New: %v", err)
+	}
+	adminHandler, err := auth.NewAdminHandler(authStore, credsSvc.VaultConfigured)
+	if err != nil {
+		t.Fatalf("NewAdminHandler: %v", err)
+	}
+
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") != "AIza-wired-di-key" {
+			http.Error(w, "bad key", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"Wired OK"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer geminiSrv.Close()
+
+	h := hub.New()
+	defer h.Close()
+	workerMgr := workers.NewManager(workers.ManagerConfig{}, authStore, h)
+	defer workerMgr.Close()
+	directReg := direct.NewDefaultRegistry(geminiSrv.Client())
+
+	chatMgr := chat.NewManager(chat.Deps{
+		Creds:   chatCredentialsAdapter{svc: credsSvc},
+		Direct:  directReg,
+		Workers: chatWorkersAdapter{mgr: workerMgr},
+		Hub:     h,
+	})
+	ts := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, nil, httpHandlerOptions{
+		adminHandler:    adminHandler,
+		credentialsSvc:  credsSvc,
+		workerManager:   workerMgr,
+		workerHandler:   workers.NewHandler(workerMgr, authStore),
+		directRegistry:  directReg,
+		chatHandler:     chat.NewHandler(chatMgr, authStore),
+		vaultConfigured: credsSvc.VaultConfigured(),
+	}))
+	defer ts.Close()
+
+	code, err := authStore.GeneratePairingCodeForUser(time.Minute, "sa", db.DefaultAdminUserID)
+	if err != nil {
+		t.Fatalf("GeneratePairingCodeForUser: %v", err)
+	}
+	_, saToken, err := authStore.RedeemPairingCode(code.Code, "SA Web", auth.RoleClient)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode: %v", err)
+	}
+
+	// 1. Core /v1/me reports vaultConfigured=true via DI callback.
+	meReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+saToken)
+	meResp, err := http.DefaultClient.Do(meReq)
+	if err != nil || meResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/me failed: %v %v", meResp, err)
+	}
+	var meOut struct {
+		VaultConfigured bool `json:"vaultConfigured"`
+	}
+	_ = json.NewDecoder(meResp.Body).Decode(&meOut)
+	_ = meResp.Body.Close()
+	if !meOut.VaultConfigured {
+		t.Fatalf("expected /v1/me vaultConfigured=true via DI callback")
+	}
+
+	// 2. Create Profile + bind official Gemini API key via ext/credentials REST API.
+	profReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/profiles", strings.NewReader(`{"name":"Home","isDefault":true}`))
+	profReq.Header.Set("Authorization", "Bearer "+saToken)
+	profResp, err := http.DefaultClient.Do(profReq)
+	if err != nil || profResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/profiles failed: %v %v", profResp, err)
+	}
+	var profOut struct {
+		Profile struct {
+			ID string `json:"id"`
+		} `json:"profile"`
+	}
+	_ = json.NewDecoder(profResp.Body).Decode(&profOut)
+	_ = profResp.Body.Close()
+
+	bindBody := fmt.Sprintf(`{"mode":"api_key","secret":"AIza-wired-di-key","meta":{"baseUrl":%q}}`, geminiSrv.URL)
+	bindReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/profiles/"+profOut.Profile.ID+"/credentials/gemini", strings.NewReader(bindBody))
+	bindReq.Header.Set("Authorization", "Bearer "+saToken)
+	bindResp, err := http.DefaultClient.Do(bindReq)
+	if err != nil || bindResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT credential failed: %v %v", bindResp, err)
+	}
+	_ = bindResp.Body.Close()
+
+	// 3. Create direct cloud session & run a turn via ext/chat -> chatCredentialsAdapter -> ext/credentials!
+	sessReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/cloud-sessions", strings.NewReader(`{"mode":"auto","providerId":"gemini"}`))
+	sessReq.Header.Set("Authorization", "Bearer "+saToken)
+	sessResp, err := http.DefaultClient.Do(sessReq)
+	if err != nil || sessResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/cloud-sessions failed: %v %v", sessResp, err)
+	}
+	var sessOut struct {
+		Session struct {
+			ID    string `json:"id"`
+			Track string `json:"track"`
+		} `json:"session"`
+	}
+	_ = json.NewDecoder(sessResp.Body).Decode(&sessOut)
+	_ = sessResp.Body.Close()
+	if sessOut.Session.Track != chat.TrackDirect {
+		t.Fatalf("expected direct track, got %q", sessOut.Session.Track)
+	}
+
+	turnReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/cloud-sessions/"+sessOut.Session.ID+"/turns", strings.NewReader(`{"prompt":"ping"}`))
+	turnReq.Header.Set("Authorization", "Bearer "+saToken)
+	turnResp, err := http.DefaultClient.Do(turnReq)
+	if err != nil || turnResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST turn failed: %v %v", turnResp, err)
+	}
+	var turnOut struct {
+		Result struct {
+			Text string `json:"text"`
+		} `json:"result"`
+	}
+	_ = json.NewDecoder(turnResp.Body).Decode(&turnOut)
+	_ = turnResp.Body.Close()
+	if turnOut.Result.Text != "Wired OK" {
+		t.Fatalf("turn result = %q, want %q", turnOut.Result.Text, "Wired OK")
 	}
 }
