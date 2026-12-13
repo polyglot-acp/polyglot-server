@@ -111,6 +111,17 @@ type SessionConfigSetPayload struct {
 	Value     string `json:"value"`
 }
 
+// SessionSwitchProviderPayload requests an in-thread ACP provider handoff on a remote Node.
+type SessionSwitchProviderPayload struct {
+	NodeID             string  `json:"nodeId,omitempty"`
+	SessionID          string  `json:"sessionId"`
+	TargetAgentID      string  `json:"targetAgentId"`
+	TargetModelID      *string `json:"targetModelId,omitempty"`
+	TargetThoughtLevel *string `json:"targetThoughtLevel,omitempty"`
+	TargetModeID       *string `json:"targetModeId,omitempty"`
+	SummaryNote        *string `json:"summaryNote,omitempty"`
+}
+
 // TranscriptDeltaOp mirrors TranscriptDeltaOp variants in hub-protocol-v1.schema.json.
 // Additional fields are preserved cleanly via json.RawMessage / typed properties without raw ACP coupling.
 type TranscriptDeltaOp struct {

@@ -905,3 +905,81 @@ func TestHubKeepaliveEvictsUnresponsivePeer(t *testing.T) {
 		t.Fatal("expected zombie node to be unregistered after keepalive timeout")
 	}
 }
+
+func TestHubSessionSwitchProviderForwarding(t *testing.T) {
+	t.Parallel()
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("DesktopSwitch", "dual")
+	_, clientWS := th.pairAndDial("WebSwitch", "client")
+
+	registerNode(t, nodeWS, "node-switch", "DesktopSwitch", []protocol.SessionSummary{
+		{ID: "sess-1", Title: "Handoff Thread", AgentID: "codex", Status: "idle"},
+	})
+	_ = readUntilType(t, clientWS, protocol.TypeNodePresence)
+
+	modelID := "claude-sonnet-4-6"
+	reqEnv, err := protocol.NewEnvelope(protocol.TypeSessionSwitchProvider, protocol.SessionSwitchProviderPayload{
+		NodeID:        "node-switch",
+		SessionID:     "sess-1",
+		TargetAgentID: "claude-code",
+		TargetModelID: &modelID,
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope: %v", err)
+	}
+	writeEnvelope(t, clientWS, reqEnv)
+
+	fwd := readUntilType(t, nodeWS, protocol.TypeSessionSwitchProvider)
+	if fwd.CorrelationID != reqEnv.ID {
+		t.Fatalf("forwarded correlationId = %q, want %q", fwd.CorrelationID, reqEnv.ID)
+	}
+	fwdPayload, err := protocol.DecodePayload[protocol.SessionSwitchProviderPayload](fwd)
+	if err != nil {
+		t.Fatalf("decode forwarded payload: %v", err)
+	}
+	if fwdPayload.SessionID != "sess-1" || fwdPayload.TargetAgentID != "claude-code" {
+		t.Fatalf("unexpected forwarded payload: %+v", fwdPayload)
+	}
+	if fwdPayload.TargetModelID == nil || *fwdPayload.TargetModelID != modelID {
+		t.Fatalf("expected targetModelId %q, got %v", modelID, fwdPayload.TargetModelID)
+	}
+
+	ack, err := protocol.NewEnvelope(protocol.TypeAck, protocol.AckPayload{
+		OK:     true,
+		Detail: "provider_switched",
+		Session: &protocol.SessionSummary{
+			ID:      "sess-1",
+			Title:   "Handoff Thread",
+			AgentID: "claude-code",
+			Status:  "idle",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope ack: %v", err)
+	}
+	ack.CorrelationID = fwd.CorrelationID
+	writeEnvelope(t, nodeWS, ack)
+
+	got := readUntilType(t, clientWS, protocol.TypeAck)
+	if got.CorrelationID != reqEnv.ID {
+		t.Fatalf("ack correlationId = %q, want %q", got.CorrelationID, reqEnv.ID)
+	}
+	ackPayload, err := protocol.DecodePayload[protocol.AckPayload](got)
+	if err != nil {
+		t.Fatalf("decode ack payload: %v", err)
+	}
+	if !ackPayload.OK || ackPayload.Session == nil || ackPayload.Session.AgentID != "claude-code" {
+		t.Fatalf("unexpected ack payload: %+v", ackPayload)
+	}
+
+	// Missing targetAgentId must return invalid_payload error directly to caller.
+	badEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSwitchProvider, protocol.SessionSwitchProviderPayload{
+		NodeID:    "node-switch",
+		SessionID: "sess-1",
+	})
+	writeEnvelope(t, clientWS, badEnv)
+	errReply := readUntilType(t, clientWS, protocol.TypeError)
+	if errReply.CorrelationID != badEnv.ID {
+		t.Fatalf("error correlationId = %q, want %q", errReply.CorrelationID, badEnv.ID)
+	}
+}

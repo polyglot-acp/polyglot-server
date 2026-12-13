@@ -311,6 +311,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionCreate(peer, env)
 	case protocol.TypeSessionConfigSet:
 		h.handleSessionConfigSet(peer, env)
+	case protocol.TypeSessionSwitchProvider:
+		h.handleSessionSwitchProvider(peer, env)
 	case protocol.TypeSessionShell:
 		h.handleSessionShell(peer, env)
 	case protocol.TypeShellHighlight:
@@ -601,6 +603,21 @@ func (h *Hub) handleSessionConfigSet(peer *Peer, env protocol.Envelope) {
 	fwd.NodeID = targetNodeID
 	fwd.CorrelationID = env.ID
 	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionSwitchProvider(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionSwitchProviderPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.TargetAgentID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.switch_provider requires nodeId, sessionId, and targetAgentId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionSwitchProvider, payload)
 }
 
 func (h *Hub) forwardCorrelatedNodeRequest(peer *Peer, env protocol.Envelope, targetNodeID string, msgType string, payload any) {
