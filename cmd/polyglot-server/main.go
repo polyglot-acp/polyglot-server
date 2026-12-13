@@ -22,6 +22,7 @@ import (
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/backend"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
+	"github.com/polyglot-acp/polyglot-server/internal/launcher"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 	"github.com/polyglot-acp/polyglot-server/internal/store"
 	"github.com/polyglot-acp/polyglot-server/internal/vault"
@@ -64,6 +65,10 @@ func main() {
 	acpdProvidersDir := flag.String("acpd-providers-dir", "", "Optional providers directory forwarded to managed polyglot-acpd (--providers-dir)")
 	acpdNodeID := flag.String("acpd-node-id", "acpd-server", "Node ID for local polyglot-acpd backend")
 	acpdNodeName := flag.String("acpd-node-name", "Server ACP Daemon", "Display name for local polyglot-acpd backend")
+	workerBridgeURL := flag.String("worker-bridge-url", firstEnv("WORKER_BRIDGE_URL", "POLYGLOT_WORKER_BRIDGE_URL"), "Optional cloud-agnostic worker bridge base URL (POST /v1/workers/ensure, /v1/workers/stop)")
+	workerBridgeToken := flag.String("worker-bridge-token", firstEnv("WORKER_BRIDGE_TOKEN", "POLYGLOT_WORKER_BRIDGE_TOKEN"), "Optional Bearer token sent when calling --worker-bridge-url")
+	hubWSURL := flag.String("hub-ws-url", os.Getenv("POLYGLOT_HUB_WS_URL"), "Public WebSocket URL passed to outbound workers (defaults to deriving wss://<api-base-url>/v1/ws)")
+	workerIdleTTL := flag.Duration("worker-idle-ttl", launcher.DefaultIdleTTL, "Idle timeout before reaping inactive worker leases")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -148,12 +153,29 @@ func main() {
 		Logger:       logger,
 	}, h)
 
+	resolvedHubWSURL := strings.TrimSpace(*hubWSURL)
+	if resolvedHubWSURL == "" {
+		resolvedHubWSURL = launcher.DeriveHubWSURL(*apiBaseURL)
+	}
+	workerMgr := launcher.NewManager(launcher.ManagerConfig{
+		BridgeURL:   *workerBridgeURL,
+		BridgeToken: *workerBridgeToken,
+		HubWSURL:    resolvedHubWSURL,
+		IdleTTL:     *workerIdleTTL,
+		Logger:      logger,
+	}, authStore, h)
+	workerMgr.Start(ctx)
+	defer workerMgr.Close()
+	workerHandler := launcher.NewHandler(workerMgr, authStore)
+
 	limiterCfg := auth.DefaultPairRateLimiterConfig()
 	limiterCfg.TrustPrivateProxy = *trustProxy
 	pairLimiter := auth.NewIPRateLimiter(limiterCfg)
 
 	handler := newHTTPHandler(authStore, h, version, acpdBridge, pairLimiter, httpHandlerOptions{
 		adminHandler:    adminHandler,
+		workerManager:   workerMgr,
+		workerHandler:   workerHandler,
 		enableDocs:      *enableDocs,
 		apiBaseURL:      *apiBaseURL,
 		vaultConfigured: credVault != nil,
@@ -275,6 +297,8 @@ func runImportSnapshot(ctx context.Context, dst store.Store, inputPath string) e
 
 type httpHandlerOptions struct {
 	adminHandler    *admin.Handler
+	workerManager   *launcher.Manager
+	workerHandler   *launcher.Handler
 	enableDocs      bool
 	apiBaseURL      string
 	vaultConfigured bool
@@ -305,6 +329,9 @@ func newHTTPHandler(
 	if cfg.adminHandler != nil {
 		cfg.adminHandler.RegisterRoutes(mux, requireAuth)
 	}
+	if cfg.workerHandler != nil {
+		cfg.workerHandler.RegisterRoutes(mux, requireAuth)
+	}
 
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -325,6 +352,9 @@ func newHTTPHandler(
 			resp["storageDriver"] = authStore.Backend().Driver()
 		}
 		resp["vaultConfigured"] = cfg.vaultConfigured
+		if cfg.workerManager != nil {
+			resp["workerLauncher"] = cfg.workerManager.Status()
+		}
 		if acpdBridge != nil {
 			resp["acpdBackend"] = acpdBridge.Status()
 		}
@@ -460,7 +490,7 @@ func newHTTPHandler(
 		})
 	})))
 
-	mux.Handle("/v1/ws", requireAuth(http.HandlerFunc(h.ServeWS)))
+	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeWS)))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{
@@ -492,6 +522,15 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func firstEnv(keys ...string) string {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func defaultDataDir() string {
