@@ -731,7 +731,8 @@ func extractMetaString(raw json.RawMessage, key string) string {
 
 func cloneSession(s *SessionRecord) SessionRecord {
 	cp := *s
-	cp.Transcript = append([]directllm.Message(nil), s.Transcript...)
+	cp.Transcript = make([]directllm.Message, len(s.Transcript))
+	copy(cp.Transcript, s.Transcript)
 	return cp
 }
 
