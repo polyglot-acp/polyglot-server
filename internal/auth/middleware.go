@@ -9,9 +9,13 @@ import (
 
 type contextKey int
 
-const deviceContextKey contextKey = iota
+const (
+	deviceContextKey contextKey = iota
+	workerContextKey
+)
 
-// DeviceFromContext returns the authenticated DeviceRecord attached by RequireBearer.
+// DeviceFromContext returns the authenticated DeviceRecord attached by RequireBearer
+// or RequireBearerOrWorker.
 func DeviceFromContext(ctx context.Context) (DeviceRecord, bool) {
 	rec, ok := ctx.Value(deviceContextKey).(DeviceRecord)
 	return rec, ok
@@ -20,6 +24,18 @@ func DeviceFromContext(ctx context.Context) (DeviceRecord, bool) {
 // WithDevice returns a derived context carrying the authenticated DeviceRecord.
 func WithDevice(ctx context.Context, rec DeviceRecord) context.Context {
 	return context.WithValue(ctx, deviceContextKey, rec)
+}
+
+// WorkerFromContext returns the authenticated WorkerTokenRecord when a request
+// authenticated via an ephemeral worker token on /v1/ws.
+func WorkerFromContext(ctx context.Context) (WorkerTokenRecord, bool) {
+	rec, ok := ctx.Value(workerContextKey).(WorkerTokenRecord)
+	return rec, ok
+}
+
+// WithWorker returns a derived context carrying the authenticated WorkerTokenRecord.
+func WithWorker(ctx context.Context, rec WorkerTokenRecord) context.Context {
+	return context.WithValue(ctx, workerContextKey, rec)
 }
 
 // ExtractBearerToken parses an HTTP Authorization header of the form "Bearer <token>".
@@ -39,7 +55,8 @@ func ExtractBearerToken(headerValue string) (string, bool) {
 	return token, true
 }
 
-// RequireBearer enforces constant-time Bearer token authentication against store.
+// RequireBearer enforces constant-time Bearer token authentication against persisted devices only.
+// Ephemeral worker tokens are unconditionally rejected here so workers can never call REST control APIs.
 // Unauthorized requests receive HTTP 401 with `{"ok":false,"error":"Unauthorized"}`.
 func RequireBearer(store *Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -55,6 +72,32 @@ func RequireBearer(store *Store) func(http.Handler) http.Handler {
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(WithDevice(r.Context(), device)))
+		})
+	}
+}
+
+// RequireBearerOrWorker accepts either a persisted device token or an active ephemeral
+// worker token (`pgw_*`). Use ONLY on /v1/ws so isolated compute workers can register as
+// Hub Nodes without gaining access to REST/Admin/Profile endpoints.
+func RequireBearerOrWorker(store *Store) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token, ok := ExtractBearerToken(r.Header.Get("Authorization"))
+			if !ok {
+				writeUnauthorized(w)
+				return
+			}
+			if device, valid := store.Authenticate(token); valid {
+				next.ServeHTTP(w, r.WithContext(WithDevice(r.Context(), device)))
+				return
+			}
+			if worker, valid := store.AuthenticateWorker(token); valid {
+				ctx := WithWorker(r.Context(), worker)
+				ctx = WithDevice(ctx, worker.SyntheticDevice())
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+			writeUnauthorized(w)
 		})
 	}
 }

@@ -26,6 +26,9 @@ const (
 	RoleNode = "node"
 	// RoleClient indicates a remote viewer/controller (e.g. Web/PWA or Phone).
 	RoleClient = "client"
+	// RoleWorker indicates an ephemeral, single-user/single-session isolated compute worker token
+	// permitted exclusively on /v1/ws and unconditionally rejected on REST control endpoints.
+	RoleWorker = "worker"
 
 	pairingAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // 32 unambiguous symbols (5 bits/char)
 	pairingCodeLen  = 12                                 // 60 bits of entropy, formatted XXXX-XXXX-XXXX
@@ -63,11 +66,12 @@ type storedPairingCode struct {
 // Store manages short-lived pairing codes and revocable per-device Bearer tokens
 // backed by a pluggable store.Store implementation.
 type Store struct {
-	mu      sync.RWMutex
-	backend store.Store
-	now     func() time.Time
-	devices map[string]DeviceRecord
-	codes   []storedPairingCode
+	mu           sync.RWMutex
+	backend      store.Store
+	now          func() time.Time
+	devices      map[string]DeviceRecord
+	codes        []storedPairingCode
+	workerTokens map[string]WorkerTokenRecord
 }
 
 // Option customizes a Store instance.
@@ -98,9 +102,10 @@ func OpenWithBackend(backend store.Store, opts ...Option) (*Store, error) {
 		return nil, fmt.Errorf("auth store backend must not be nil")
 	}
 	s := &Store{
-		backend: backend,
-		now:     func() time.Time { return time.Now().UTC() },
-		devices: make(map[string]DeviceRecord),
+		backend:      backend,
+		now:          func() time.Time { return time.Now().UTC() },
+		devices:      make(map[string]DeviceRecord),
+		workerTokens: make(map[string]WorkerTokenRecord),
 	}
 	for _, opt := range opts {
 		opt(s)

@@ -141,3 +141,95 @@ func ValidateCustomRoleMutation(creatorRole, target RoleRecord) error {
 	}
 	return nil
 }
+
+// AllowsProvider reports whether providerID is permitted under c.AllowedProviders.
+// An empty allowlist permits any provider.
+func (c CapabilityPolicy) AllowsProvider(providerID string) bool {
+	if len(c.AllowedProviders) == 0 {
+		return true
+	}
+	target := strings.ToLower(strings.TrimSpace(providerID))
+	if target == "" {
+		return false
+	}
+	for _, entry := range c.AllowedProviders {
+		if strings.ToLower(strings.TrimSpace(entry)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsModel reports whether modelID is permitted under c.AllowedModels.
+// An empty allowlist permits any model.
+func (c CapabilityPolicy) AllowsModel(modelID string) bool {
+	if len(c.AllowedModels) == 0 {
+		return true
+	}
+	target := strings.ToLower(strings.TrimSpace(modelID))
+	if target == "" {
+		return false
+	}
+	for _, entry := range c.AllowedModels {
+		if strings.ToLower(strings.TrimSpace(entry)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// RequiresSandboxOS reports whether c permits any OS/host execution capability.
+func (c CapabilityPolicy) RequiresSandboxOS() bool {
+	return c.AllowShell || c.AllowFileWrite || c.AllowComputerUse
+}
+
+// Intersect computes the strict intersection of rolePolicy and profilePolicy so a
+// profile can never retain capabilities that were subsequently revoked on its role.
+func (c CapabilityPolicy) Intersect(other CapabilityPolicy) CapabilityPolicy {
+	budget := c.MonthlyBudgetCents
+	if other.MonthlyBudgetCents > 0 && (budget == 0 || other.MonthlyBudgetCents < budget) {
+		budget = other.MonthlyBudgetCents
+	}
+	return CapabilityPolicy{
+		AllowedProviders:   intersectAllowlists(c.AllowedProviders, other.AllowedProviders),
+		AllowedModels:      intersectAllowlists(c.AllowedModels, other.AllowedModels),
+		AllowShell:         c.AllowShell && other.AllowShell,
+		AllowFileWrite:     c.AllowFileWrite && other.AllowFileWrite,
+		AllowNetwork:       c.AllowNetwork && other.AllowNetwork,
+		AllowComputerUse:   c.AllowComputerUse && other.AllowComputerUse,
+		MonthlyBudgetCents: budget,
+	}
+}
+
+func intersectAllowlists(a, b []string) []string {
+	if len(a) == 0 {
+		return append([]string(nil), b...)
+	}
+	if len(b) == 0 {
+		return append([]string(nil), a...)
+	}
+	setB := make(map[string]struct{}, len(b))
+	for _, entry := range b {
+		norm := strings.ToLower(strings.TrimSpace(entry))
+		if norm != "" {
+			setB[norm] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(a))
+	seen := make(map[string]struct{}, len(a))
+	for _, entry := range a {
+		norm := strings.ToLower(strings.TrimSpace(entry))
+		if norm == "" {
+			continue
+		}
+		if _, ok := setB[norm]; !ok {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, strings.TrimSpace(entry))
+	}
+	return out
+}

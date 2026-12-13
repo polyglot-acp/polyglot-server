@@ -39,5 +39,6 @@ Phase 1 delivered the lightweight C2C relay using a single `devices.json` file. 
 
 ## Delivery Split
 
-- **Slice 2A (This Change):** `presets.json`, `internal/store` (`file` + `sqlite` + `embed` migrations + `CanonicalSnapshot` export/import + subset validation helpers), `internal/auth` decoupled onto `store.Store`, proxy-aware `/v1/pair` IP rate limiter, and server CLI flags (`--storage-driver`, `--sqlite-path`, `export-snapshot`, `import-snapshot`).
-- **Slice 2B (Next):** AES-256-GCM credential vault (`POLYGLOT_VAULT_KEY`), User/Role/Profile/CredentialBinding Admin REST APIs with subset & quota enforcement, and user-scoped pairing invitations.
+- **Slice 2A (Done):** `presets.json`, `internal/store` (`file` + `sqlite` + `embed` migrations + `CanonicalSnapshot` export/import + subset validation helpers), `internal/auth` decoupled onto `store.Store`, proxy-aware `/v1/pair` IP rate limiter, and server CLI flags (`--storage-driver`, `--sqlite-path`, `export-snapshot`, `import-snapshot`).
+- **Slice 2B (Done):** AES-256-GCM credential vault (`POLYGLOT_VAULT_KEY`), User/Role/Profile/CredentialBinding Admin REST APIs with subset & quota enforcement, user-scoped pairing invitations, embedded OpenAPI 3.1 + Swagger UI, and CORS allowlist.
+- **Slice 2C–2E (See [ADR 0003](./0003-dual-track-execution-and-sandbox-free-routing.md)):** `internal/launcher` (`$WORKER_BRIDGE_URL` + ephemeral worker tokens), `polyglot-acpd` outbound `--connect-ws` + `envOverrides`, and sandbox-free direct stateless HTTP/SSE routing, switching, and session upgrade.

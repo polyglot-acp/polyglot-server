@@ -1,6 +1,6 @@
 # ADR 0001: Control Plane Architecture, BYOS/BYOK Multi-User Isolation, and Cloud-Agnostic Execution Decoupling
 
-- **Status:** Accepted
+- **Status:** Accepted (Amended 2026-12-13 — see [ADR 0002](./0002-pluggable-storage-and-hierarchical-rbac.md) and [ADR 0003](./0003-dual-track-execution-and-sandbox-free-routing.md))
 - **Date:** 2026-12-12
 - **Repositories:** `polyglot-server` (Control Plane), `polyglot-acpd` (Stateless Compute Worker), private IaC repository (Infrastructure Provisioning & Cloud Bridges)
 
@@ -81,15 +81,16 @@ To respect provider Terms of Service and prevent horizontal privilege escalation
   - GitHub `package` webhook → OpenTofu-managed AWS Lambda Function URL (HMAC-SHA256 verified) → `repository_dispatch` into private IaC.
   - Zero permanently exposed public SSH port `22`; CI uses AWS OIDC to open `22` strictly for the runner's `/32` IP, mint an ephemeral Lightsail SSH certificate, harden host & roll out with healthcheck/rollback, and always close the `/32` rule on exit.
 
-### Phase 2 — Server Core: Pluggable Storage, Profiles, BYOK/BYOS & RBAC/ABAC
-- Implement `internal/store` interface with `none` (C2C), pure-Go SQLite (`modernc.org/sqlite`), and PostgreSQL (`pgx/v5`) backends plus S3-compatible object store adapter for encrypted credential/workspace bundles.
-- Implement `User`, `Profile`, `CredentialBinding` (AES-256-GCM), `Role` (`admin` / `member` / `family`), and capability policy engine (`allowShell`, `allowFileWrite`, quotas, model allowlists) + Admin REST APIs.
-- Extend `polyglot-acpd` with `envOverrides` on `provider.auth` / `provider.logout` / `provider.query` and outbound `--connect-ws` worker mode.
-- Implement generic `internal/launcher` HTTP client targeting `$WORKER_BRIDGE_URL`.
+### Phase 2 — Server Core: Pluggable Storage, RBAC, Vault, Worker Launcher & Sandbox-Free Direct Path
+- **Slice 2A (Done):** Pluggable `internal/store` (`file` + pure-Go `sqlite`), static `presets.json` (`SA`/`A`/`M`), star-topology `CanonicalSnapshot`, proxy-aware `/v1/pair` IP rate limiter ([ADR 0002](./0002-pluggable-storage-and-hierarchical-rbac.md)).
+- **Slice 2B (Done):** AES-256-GCM credential vault (`POLYGLOT_VAULT_KEY`), User/Role/Profile/CredentialBinding Admin REST APIs with strict subset & quota enforcement, embedded OpenAPI 3.1 + Swagger UI, and CORS origin allowlist.
+- **Slice 2C:** Cloud-agnostic `internal/launcher` HTTP client targeting `$WORKER_BRIDGE_URL` (`outbound_ws` + `inbound_ws`, idle reaping) and single-user/single-session ephemeral worker tokens ([ADR 0003](./0003-dual-track-execution-and-sandbox-free-routing.md)).
+- **Slice 2D (`polyglot-acpd`):** `envOverrides` on `provider.auth` / `provider.logout` / `provider.query` and outbound `--connect-ws` worker mode.
+- **Slice 2E:** Sandbox-free direct stateless HTTP/SSE adapters (`internal/directllm`) inside `polyglot-server`, automatic execution track routing, seamless switching (`direct` ↔ `worker` / `c2c`), and transcript-preserving session upgrade via `session.hydrate` ([ADR 0003](./0003-dual-track-execution-and-sandbox-free-routing.md)).
 
-### Phase 3 — Web Frontend (React) & Cloud C2S Bridge
-- Build responsive React + TypeScript Web client & Admin Console aligned with `hub-protocol-v1.schema.json` and `fromSeq` sync replay (including simplified high-readability mode for `family` users).
-- Implement `aws/worker-bridge` in the private IaC repo targeting AWS Bedrock AgentCore Runtime V2 (Firecracker MicroVM + snapshot restore) and/or Lambda Tenant Isolation.
+### Phase 3 — Web Frontend (React) & Cloud-Specific Execution Bridges/Optimizations
+- **Phase 3A:** Build responsive React + TypeScript Web client & Admin Console aligned with `hub-protocol-v1.schema.json` and `fromSeq` sync replay (including simplified high-readability mode for `family` users).
+- **Phase 3B:** Implement provider-specific `worker-bridge` and low-level cloud runtime optimizations (e.g., AWS Bedrock AgentCore Runtime V2 Firecracker snapshot warm pools / SigV4, ECS Fargate `RunTask`, S3/EFS workspace mounts, or single-host Podman/bubblewrap) inside the private IaC repository.
 
 ### Phase 4 — Flutter Mobile Companion & Push Gateway
 - Evolve Flutter mobile client inside `polyglot-client` alongside server Push Gateway (WebPush / APNs / FCM) for remote approvals and finished turns.

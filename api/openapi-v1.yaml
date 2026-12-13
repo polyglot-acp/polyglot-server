@@ -27,6 +27,8 @@ tags:
     description: Single-organization user governance, user-scoped invitations, and device revocation
   - name: Profiles & Credentials
     description: User workspace profiles and AES-256-GCM encrypted provider credential bindings
+  - name: Workers
+    description: Cloud-agnostic isolated compute worker lifecycle orchestration ($WORKER_BRIDGE_URL)
 
 components:
   securitySchemes:
@@ -663,3 +665,76 @@ paths:
       responses:
         "200":
           description: Credential binding deleted
+
+  /v1/workers:
+    get:
+      tags: [Workers]
+      summary: List active isolated compute worker leases (SA may filter by userId; others see only own workers)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Active worker leases list
+
+  /v1/workers/ensure:
+    post:
+      tags: [Workers]
+      summary: Provision or reuse an isolated compute worker via $WORKER_BRIDGE_URL
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId]
+              properties:
+                profileId:
+                  type: string
+                sessionId:
+                  type: string
+                providerId:
+                  type: string
+      responses:
+        "200":
+          description: Active sanitized worker lease
+        "403":
+          description: Profile ownership violation or disallowed provider
+        "503":
+          description: WORKER_BRIDGE_URL is not configured
+
+  /v1/workers/{workerId}/stop:
+    post:
+      tags: [Workers]
+      summary: Stop an active worker, revoke its ephemeral node token, and notify $WORKER_BRIDGE_URL
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: workerId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: Worker stopped and ephemeral token revoked
+        "403":
+          description: Caller does not own this worker
+        "404":
+          description: Worker not found
