@@ -270,10 +270,33 @@ paths:
         "200":
           description: Connected nodes list
 
+  /v1/ws-ticket:
+    post:
+      tags: [Pairing & Hub]
+      summary: Issue a single-use 30-second WebSocket upgrade ticket for browser clients
+      description: >
+        Browsers cannot send Authorization headers on WebSocket handshakes. Call this endpoint
+        with a Bearer token to mint a single-use `pgtkt_*` ticket (30s TTL) consumed atomically
+        by `GET /v1/ws?ticket=...`.
+      security:
+        - BearerAuth: []
+      responses:
+        "201":
+          description: Single-use WebSocket upgrade ticket issued
+        "401":
+          description: Unauthorized
+
   /v1/ws:
     get:
       tags: [Pairing & Hub]
       summary: Upgrade to Polyglot Node/Hub Protocol v1 WebSocket stream
+      parameters:
+        - name: ticket
+          in: query
+          required: false
+          description: Optional single-use `pgtkt_*` upgrade ticket minted via `POST /v1/ws-ticket` (used when `Authorization` header is omitted by browsers).
+          schema:
+            type: string
       security:
         - BearerAuth: []
       responses:

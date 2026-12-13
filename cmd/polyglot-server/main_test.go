@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/polyglot-acp/polyglot-server/internal/admin"
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
@@ -330,5 +333,89 @@ func TestDocsAndCORSAllowlistMiddleware(t *testing.T) {
 	_ = badResp.Body.Close()
 	if got := badResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("unexpected CORS header for disallowed origin: %q", got)
+	}
+}
+
+func TestWSTicketEndpointAndUpgradeFlow(t *testing.T) {
+	t.Parallel()
+
+	authStore, err := auth.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("auth.Open() error = %v", err)
+	}
+	h := hub.New()
+	defer h.Close()
+
+	ts := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, nil))
+	defer ts.Close()
+
+	code, err := authStore.GeneratePairingCode(5*time.Minute, "browser")
+	if err != nil {
+		t.Fatalf("GeneratePairingCode() error = %v", err)
+	}
+	_, bearerToken, err := authStore.RedeemPairingCode(code.Code, "Web Browser", auth.RoleClient)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode() error = %v", err)
+	}
+
+	// 1. Ephemeral worker token is rejected on POST /v1/ws-ticket.
+	_, workerToken, err := authStore.MintWorkerToken(auth.WorkerTokenOptions{
+		UserID: "usr_admin",
+		NodeID: "worker-1",
+	})
+	if err != nil {
+		t.Fatalf("MintWorkerToken() error = %v", err)
+	}
+	wrkReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/ws-ticket", nil)
+	wrkReq.Header.Set("Authorization", "Bearer "+workerToken)
+	wrkResp, err := http.DefaultClient.Do(wrkReq)
+	if err != nil {
+		t.Fatalf("POST /v1/ws-ticket (worker) error = %v", err)
+	}
+	_ = wrkResp.Body.Close()
+	if wrkResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("worker token on /v1/ws-ticket status = %d, want 401", wrkResp.StatusCode)
+	}
+
+	// 2. Valid device token mints a single-use pgtkt_* ticket.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/ws-ticket", nil)
+	req.Header.Set("Authorization", "Bearer "+bearerToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/ws-ticket error = %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/ws-ticket status = %d, want 201", resp.StatusCode)
+	}
+	var ticketResp struct {
+		OK         bool   `json:"ok"`
+		Ticket     string `json:"ticket"`
+		TTLSeconds int    `json:"ttlSeconds"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ticketResp); err != nil {
+		t.Fatalf("decode ws-ticket response: %v", err)
+	}
+	if !ticketResp.OK || !strings.HasPrefix(ticketResp.Ticket, "pgtkt_") || ticketResp.TTLSeconds != 30 {
+		t.Fatalf("unexpected ws-ticket response: %+v", ticketResp)
+	}
+
+	// 3. Upgrade /v1/ws?ticket=... succeeds without Authorization header.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/ws?ticket=" + ticketResp.Ticket
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial(?ticket=) error = %v", err)
+	}
+	_ = ws.Close(websocket.StatusNormalClosure, "done")
+
+	// 4. Replaying the same single-use ticket fails with HTTP 401.
+	_, replayResp, replayErr := websocket.Dial(ctx, wsURL, nil)
+	if replayErr == nil {
+		t.Fatal("expected replayed ticket WS dial to fail")
+	}
+	if replayResp == nil || replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed ticket WS status = %v, want 401", replayResp)
 	}
 }

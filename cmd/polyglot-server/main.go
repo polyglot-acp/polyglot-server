@@ -509,6 +509,38 @@ func newHTTPHandler(
 		})
 	})))
 
+	mux.Handle("/v1/ws-ticket", requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+				"ok":    false,
+				"error": "Method not allowed",
+			})
+			return
+		}
+		device, ok := auth.DeviceFromContext(r.Context())
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"ok":    false,
+				"error": "Unauthorized",
+			})
+			return
+		}
+		ticket, expiresAt, err := authStore.IssueWSTicket(device.ID, auth.DefaultWSTicketTTL)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"ok":    false,
+				"error": "Unable to issue WebSocket ticket",
+			})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"ok":         true,
+			"ticket":     ticket,
+			"expiresAt":  expiresAt.UTC().Format(time.RFC3339),
+			"ttlSeconds": int(auth.DefaultWSTicketTTL / time.Second),
+		})
+	})))
+
 	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeWS)))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

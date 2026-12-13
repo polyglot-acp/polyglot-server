@@ -72,6 +72,7 @@ type Store struct {
 	devices      map[string]DeviceRecord
 	codes        []storedPairingCode
 	workerTokens map[string]WorkerTokenRecord
+	wsTickets    map[string]wsTicketRecord
 }
 
 // Option customizes a Store instance.

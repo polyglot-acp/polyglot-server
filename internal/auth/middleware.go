@@ -76,26 +76,32 @@ func RequireBearer(store *Store) func(http.Handler) http.Handler {
 	}
 }
 
-// RequireBearerOrWorker accepts either a persisted device token or an active ephemeral
-// worker token (`pgw_*`). Use ONLY on /v1/ws so isolated compute workers can register as
-// Hub Nodes without gaining access to REST/Admin/Profile endpoints.
+// RequireBearerOrWorker accepts a persisted device token, an active ephemeral worker token
+// (`pgw_*`), or a single-use short-lived browser WebSocket ticket (`?ticket=pgtkt_*`).
+// Use ONLY on /v1/ws so isolated workers and single-use browser upgrade tickets never gain
+// access to REST/Admin/Profile endpoints.
 func RequireBearerOrWorker(store *Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			token, ok := ExtractBearerToken(r.Header.Get("Authorization"))
-			if !ok {
+			if token, ok := ExtractBearerToken(r.Header.Get("Authorization")); ok {
+				if device, valid := store.Authenticate(token); valid {
+					next.ServeHTTP(w, r.WithContext(WithDevice(r.Context(), device)))
+					return
+				}
+				if worker, valid := store.AuthenticateWorker(token); valid {
+					ctx := WithWorker(r.Context(), worker)
+					ctx = WithDevice(ctx, worker.SyntheticDevice())
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
 				writeUnauthorized(w)
 				return
 			}
-			if device, valid := store.Authenticate(token); valid {
-				next.ServeHTTP(w, r.WithContext(WithDevice(r.Context(), device)))
-				return
-			}
-			if worker, valid := store.AuthenticateWorker(token); valid {
-				ctx := WithWorker(r.Context(), worker)
-				ctx = WithDevice(ctx, worker.SyntheticDevice())
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
+			if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+				if device, valid := store.ConsumeWSTicket(ticket); valid {
+					next.ServeHTTP(w, r.WithContext(WithDevice(r.Context(), device)))
+					return
+				}
 			}
 			writeUnauthorized(w)
 		})
