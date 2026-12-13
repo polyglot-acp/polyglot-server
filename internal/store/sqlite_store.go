@@ -59,6 +59,7 @@ func OpenSQLite(ctx context.Context, dbPath string, opts SQLiteOptions) (*SQLite
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA synchronous = NORMAL;",
+		"PRAGMA temp_store = MEMORY;",
 	}
 	if cleanPath != ":memory:" {
 		pragmas = append([]string{"PRAGMA journal_mode = WAL;"}, pragmas...)

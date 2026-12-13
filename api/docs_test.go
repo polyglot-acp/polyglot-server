@@ -42,7 +42,7 @@ func TestOpenAPISpecAndDocsRoutes(t *testing.T) {
 	}
 
 	mux := http.NewServeMux()
-	RegisterDocsRoutes(mux)
+	RegisterDocsRoutes(mux, "https://hub.example.com")
 
 	for _, yamlPath := range []string{"/openapi.yaml", "/v1/openapi.yaml"} {
 		rec := httptest.NewRecorder()
@@ -52,6 +52,9 @@ func TestOpenAPISpecAndDocsRoutes(t *testing.T) {
 		}
 		if !strings.Contains(rec.Header().Get("Content-Type"), "application/yaml") {
 			t.Fatalf("GET %s unexpected content-type: %q", yamlPath, rec.Header().Get("Content-Type"))
+		}
+		if !strings.Contains(rec.Body.String(), "  - url: https://hub.example.com") {
+			t.Fatalf("GET %s expected overridden server url", yamlPath)
 		}
 	}
 

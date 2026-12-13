@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bytes"
 	_ "embed"
 	"net/http"
+	"strings"
 )
 
 //go:embed openapi-v1.yaml
@@ -38,13 +40,41 @@ const swaggerDocsHTML = `<!doctype html>
 </html>
 `
 
+// RenderOpenAPIV1YAML returns the embedded OpenAPI 3.1 YAML, optionally overriding the
+// default server URL ("/") with apiBaseURL (e.g. "https://hub.example.com") so docs
+// hosted on a separate subdomain (docs.example.com) target the Hub origin automatically.
+func RenderOpenAPIV1YAML(apiBaseURL string) []byte {
+	trimmed := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n \t'\"") {
+		return OpenAPIV1YAML
+	}
+	if !strings.HasPrefix(trimmed, "https://") && !strings.HasPrefix(trimmed, "http://") {
+		return OpenAPIV1YAML
+	}
+	if bytes.Contains(OpenAPIV1YAML, []byte("  - url: /\r\n")) {
+		return bytes.Replace(
+			OpenAPIV1YAML,
+			[]byte("  - url: /\r\n"),
+			[]byte("  - url: "+trimmed+"\r\n"),
+			1,
+		)
+	}
+	return bytes.Replace(
+		OpenAPIV1YAML,
+		[]byte("  - url: /\n"),
+		[]byte("  - url: "+trimmed+"\n"),
+		1,
+	)
+}
+
 // RegisterDocsRoutes mounts the embedded OpenAPI 3.1 YAML spec and interactive Swagger UI shell.
-func RegisterDocsRoutes(mux *http.ServeMux) {
+func RegisterDocsRoutes(mux *http.ServeMux, apiBaseURL string) {
+	yamlPayload := RenderOpenAPIV1YAML(apiBaseURL)
 	serveYAML := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(OpenAPIV1YAML)
+		_, _ = w.Write(yamlPayload)
 	}
 	serveHTML := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
