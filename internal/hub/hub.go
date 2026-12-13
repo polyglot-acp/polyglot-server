@@ -357,6 +357,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleShellComplete(peer, env)
 	case protocol.TypeNodeSkillsList:
 		h.handleNodeSkillsList(peer, env)
+	case protocol.TypeNodeSessionsList:
+		h.handleNodeSessionsList(peer, env)
 	case protocol.TypeNodeFileRead:
 		h.handleNodeFileRead(peer, env)
 	case protocol.TypeNodeFileWrite:
@@ -367,6 +369,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionSubscribe(peer, env)
 	case protocol.TypeSessionUnsubscribe:
 		h.handleSessionUnsubscribe(peer, env)
+	case protocol.TypeSessionEntriesPage:
+		h.handleSessionEntriesPage(peer, env)
 	case protocol.TypeSessionDelta:
 		h.handleSessionDelta(peer, env)
 	case protocol.TypeSessionSnapshot:
@@ -546,7 +550,13 @@ func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
 	}
 	entry.info.ActiveWorkspacePath = payload.ActiveWorkspacePath
 	entry.info.ActiveSessionID = payload.ActiveSessionID
-	entry.info.ActiveSessionCount = len(sessions)
+	totalCount := len(sessions)
+	if payload.TotalSessionCount != nil && *payload.TotalSessionCount > totalCount {
+		totalCount = *payload.TotalSessionCount
+	}
+	entry.info.ActiveSessionCount = totalCount
+	entry.info.TotalSessionCount = totalCount
+	entry.info.HasMoreSessions = payload.HasMoreSessions || totalCount > len(sessions)
 	entry.info.RunningSessionCount = countRunningSessions(sessions)
 	entry.info.LastSeenAt = now
 
@@ -740,6 +750,38 @@ func (h *Hub) handleNodeSkillsList(peer *Peer, env protocol.Envelope) {
 	}
 	payload.NodeID = targetNodeID
 	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeSkillsList, payload)
+}
+
+func (h *Hub) handleNodeSessionsList(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeSessionsListPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.sessions.list requires nodeId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeSessionsList, payload)
+}
+
+func (h *Hub) handleSessionEntriesPage(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionEntriesPagePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if targetNodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.entries.page requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	payload.SessionID = sessionID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionEntriesPage, payload)
 }
 
 func (h *Hub) handleNodeFileRead(peer *Peer, env protocol.Envelope) {

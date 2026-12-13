@@ -57,6 +57,8 @@ type NodeInventoryPayload struct {
 	ActiveSessionID     *string           `json:"activeSessionId,omitempty"`
 	Projects            []ProjectSummary  `json:"projects"`
 	Sessions            []SessionSummary  `json:"sessions"`
+	TotalSessionCount   *int              `json:"totalSessionCount,omitempty"`
+	HasMoreSessions     bool              `json:"hasMoreSessions,omitempty"`
 	Agents              []AgentDescriptor `json:"agents,omitempty"`
 }
 
@@ -83,7 +85,25 @@ type SessionSubscribePayload struct {
 	NodeID          string `json:"nodeId,omitempty"`
 	SessionID       string `json:"sessionId"`
 	FromSeq         *int64 `json:"fromSeq,omitempty"`
+	TailLimit       *int   `json:"tailLimit,omitempty"`
 	IncludeThoughts *bool  `json:"includeThoughts,omitempty"`
+}
+
+// SessionEntriesPagePayload requests an older page of transcript entries before a cursor seq.
+type SessionEntriesPagePayload struct {
+	NodeID    string `json:"nodeId,omitempty"`
+	SessionID string `json:"sessionId"`
+	BeforeSeq *int   `json:"beforeSeq,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+
+// NodeSessionsListPayload requests a paginated slice of historical sessions from a Node's SQLite store.
+type NodeSessionsListPayload struct {
+	NodeID    string  `json:"nodeId,omitempty"`
+	Limit     int     `json:"limit,omitempty"`
+	Offset    int     `json:"offset,omitempty"`
+	ProjectID *string `json:"projectId,omitempty"`
+	Query     *string `json:"query,omitempty"`
 }
 
 // SessionUnsubscribePayload detaches a Client connection from a Node's session stream.

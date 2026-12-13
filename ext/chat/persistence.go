@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
 
@@ -68,32 +69,40 @@ func openSessionStore(ctx context.Context, sqlDB *sql.DB) (*sessionStore, error)
 	return &sessionStore{db: sqlDB}, nil
 }
 
-func (s *sessionStore) loadAll(ctx context.Context) (map[string]*SessionRecord, error) {
+// loadSessionHeaders restores lightweight session metadata and entry counts at startup
+// WITHOUT reading or decoding historical cloud_entries JSON rows into memory.
+func (s *sessionStore) loadSessionHeaders(ctx context.Context) (map[string]*SessionRecord, error) {
 	out := make(map[string]*SessionRecord)
 	if s == nil {
 		return out, nil
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, user_id, profile_id, title, track, mode_preference, routing_reason,
-       provider_id, model, system_prompt, enable_google_search,
-       worker_id, node_id, upgraded_from, hydrated, created_at_ms, updated_at_ms
-FROM cloud_sessions
-ORDER BY updated_at_ms DESC`)
+SELECT s.id, s.user_id, s.profile_id, s.title, s.track, s.mode_preference, s.routing_reason,
+       s.provider_id, s.model, s.system_prompt, s.enable_google_search,
+       s.worker_id, s.node_id, s.upgraded_from, s.hydrated, s.created_at_ms, s.updated_at_ms,
+       COALESCE(c.cnt, 0) AS entry_count
+FROM cloud_sessions s
+LEFT JOIN (
+  SELECT session_id, COUNT(*) AS cnt
+  FROM cloud_entries
+  GROUP BY session_id
+) c ON c.session_id = s.id
+ORDER BY s.updated_at_ms DESC`)
 	if err != nil {
-		return nil, fmt.Errorf("load cloud_sessions: %w", err)
+		return nil, fmt.Errorf("load cloud_sessions headers: %w", err)
 	}
 	defer rows.Close()
 
 	for rows.Next() {
 		var rec SessionRecord
-		var enableSearch, hydrated int
+		var enableSearch, hydrated, entryCount int
 		var createdMs, updatedMs int64
 		if err := rows.Scan(
 			&rec.ID, &rec.UserID, &rec.ProfileID, &rec.Title, &rec.Track,
 			&rec.ModePreference, &rec.RoutingReason, &rec.ProviderID, &rec.Model,
 			&rec.SystemPrompt, &enableSearch, &rec.WorkerID, &rec.NodeID,
-			&rec.UpgradedFrom, &hydrated, &createdMs, &updatedMs,
+			&rec.UpgradedFrom, &hydrated, &createdMs, &updatedMs, &entryCount,
 		); err != nil {
 			return nil, fmt.Errorf("scan cloud_sessions: %w", err)
 		}
@@ -101,43 +110,123 @@ ORDER BY updated_at_ms DESC`)
 		rec.Hydrated = hydrated != 0
 		rec.CreatedAt = time.UnixMilli(createdMs).UTC()
 		rec.UpdatedAt = time.UnixMilli(updatedMs).UTC()
+		rec.EntryCount = entryCount
 		rec.Entries = []protocol.TranscriptEntry{}
+		rec.Transcript = []direct.Message{}
+		rec.entriesLoaded = entryCount == 0
 		out[rec.ID] = &rec
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate cloud_sessions: %w", err)
 	}
+	return out, nil
+}
 
-	entryRows, err := s.db.QueryContext(ctx, `
-SELECT session_id, payload_json
-FROM cloud_entries
-ORDER BY session_id ASC, seq ASC`)
-	if err != nil {
-		return nil, fmt.Errorf("load cloud_entries: %w", err)
+// loadEntriesPage reads a single reverse-chronological page of canonical TranscriptEntry rows
+// using the PRIMARY KEY (session_id, seq) index, then reverses it back to ascending seq order.
+func (s *sessionStore) loadEntriesPage(
+	ctx context.Context,
+	sessionID string,
+	limit int,
+	beforeSeq *int,
+) (entries []protocol.TranscriptEntry, hasMoreBefore bool, oldestSeq *int, err error) {
+	if s == nil {
+		return []protocol.TranscriptEntry{}, false, nil, nil
 	}
-	defer entryRows.Close()
+	if limit <= 0 {
+		limit = DefaultEntryPageLimit
+	}
+	fetchLimit := limit + 1
 
-	for entryRows.Next() {
-		var sessID, payload string
-		if err := entryRows.Scan(&sessID, &payload); err != nil {
-			return nil, fmt.Errorf("scan cloud_entries: %w", err)
-		}
-		rec, ok := out[sessID]
-		if !ok {
-			continue
+	var rows *sql.Rows
+	if beforeSeq != nil {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT seq, payload_json
+FROM cloud_entries
+WHERE session_id = ? AND seq < ?
+ORDER BY seq DESC
+LIMIT ?`, sessionID, *beforeSeq, fetchLimit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT seq, payload_json
+FROM cloud_entries
+WHERE session_id = ?
+ORDER BY seq DESC
+LIMIT ?`, sessionID, fetchLimit)
+	}
+	if err != nil {
+		return nil, false, nil, fmt.Errorf("load cloud_entries page for %q: %w", sessionID, err)
+	}
+	defer rows.Close()
+
+	type seqEntry struct {
+		seq   int
+		entry protocol.TranscriptEntry
+	}
+	desc := make([]seqEntry, 0, fetchLimit)
+	for rows.Next() {
+		var seq int
+		var payload string
+		if err := rows.Scan(&seq, &payload); err != nil {
+			return nil, false, nil, fmt.Errorf("scan cloud_entries page for %q: %w", sessionID, err)
 		}
 		var entry protocol.TranscriptEntry
 		if err := json.Unmarshal([]byte(payload), &entry); err != nil {
-			return nil, fmt.Errorf("decode cloud_entries payload for session %q: %w", sessID, err)
+			return nil, false, nil, fmt.Errorf("decode cloud_entries payload for %q seq=%d: %w", sessionID, seq, err)
 		}
-		rec.Entries = append(rec.Entries, entry)
+		entry.Index = seq
+		desc = append(desc, seqEntry{seq: seq, entry: entry})
 	}
-	if err := entryRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate cloud_entries: %w", err)
+	if err := rows.Err(); err != nil {
+		return nil, false, nil, fmt.Errorf("iterate cloud_entries page for %q: %w", sessionID, err)
 	}
 
-	for _, rec := range out {
-		rec.Transcript = deriveMessagesFromEntries(rec.Entries)
+	if len(desc) > limit {
+		hasMoreBefore = true
+		desc = desc[:limit]
+	}
+
+	entries = make([]protocol.TranscriptEntry, len(desc))
+	for i := range desc {
+		entries[i] = desc[len(desc)-1-i].entry
+	}
+	if len(desc) > 0 {
+		firstSeq := desc[len(desc)-1].seq
+		oldestSeq = &firstSeq
+	}
+	return entries, hasMoreBefore, oldestSeq, nil
+}
+
+func (s *sessionStore) loadAllEntries(ctx context.Context, sessionID string) ([]protocol.TranscriptEntry, error) {
+	if s == nil {
+		return []protocol.TranscriptEntry{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT seq, payload_json
+FROM cloud_entries
+WHERE session_id = ?
+ORDER BY seq ASC`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("load all cloud_entries for %q: %w", sessionID, err)
+	}
+	defer rows.Close()
+
+	out := make([]protocol.TranscriptEntry, 0)
+	for rows.Next() {
+		var seq int
+		var payload string
+		if err := rows.Scan(&seq, &payload); err != nil {
+			return nil, fmt.Errorf("scan cloud_entries for %q: %w", sessionID, err)
+		}
+		var entry protocol.TranscriptEntry
+		if err := json.Unmarshal([]byte(payload), &entry); err != nil {
+			return nil, fmt.Errorf("decode cloud_entries payload for %q seq=%d: %w", sessionID, seq, err)
+		}
+		entry.Index = seq
+		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate cloud_entries for %q: %w", sessionID, err)
 	}
 	return out, nil
 }

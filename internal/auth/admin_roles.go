@@ -45,9 +45,16 @@ func (h *AdminHandler) handleListRoles(w http.ResponseWriter, r *http.Request, c
 		writeStoreError(w, err, "Failed to count custom roles")
 		return
 	}
+	limit, offset := parseAdminPageParams(r)
+	page, total, hasMore, nextOffset := paginateSlice(roles, limit, offset)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
-		"roles":             roles,
+		"roles":             page,
+		"totalCount":        total,
+		"limit":             limit,
+		"offset":            offset,
+		"hasMore":           hasMore,
+		"nextOffset":        nextOffset,
 		"quotas":            h.presets.Quotas,
 		"customMRoleCounts": counts,
 	})

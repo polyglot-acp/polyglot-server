@@ -295,6 +295,228 @@ func TestInMemoryFallbackWhenSQLDBIsNil(t *testing.T) {
 	}
 }
 
+func TestCloudChatLazyStartupSummaryListAndSQLiteEntryPagination(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "polyglot-chat-page.db")
+	now := time.Date(2026, 12, 14, 2, 0, 0, 0, time.UTC)
+
+	sqlStore1, err := db.OpenSQLite(ctx, dbPath, db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite #1: %v", err)
+	}
+	prof := db.ProfileRecord{
+		ID:        "prof_page",
+		UserID:    db.DefaultAdminUserID,
+		Name:      "Page Profile",
+		IsDefault: true,
+		CapabilityPolicy: db.CapabilityPolicy{
+			AllowedProviders: []string{"gemini"},
+			AllowedModels:    []string{"gemini-4-hydrogen"},
+			AllowNetwork:     true,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := sqlStore1.UpsertProfile(ctx, prof); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+
+	turnNum := 0
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		turnNum++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Paged Reply #%d\"}]},\"finishReason\":\"STOP\"}]}\n", turnNum)
+	}))
+	defer geminiSrv.Close()
+
+	credsFake := &fakeCredentialResolver{
+		entries: []fakeCredEntry{{
+			binding: CredentialBinding{
+				ID:         "cred_page",
+				ProfileID:  prof.ID,
+				ProviderID: "gemini",
+				Mode:       db.CredentialModeAPIKey,
+				BaseURL:    geminiSrv.URL,
+				Ref:        "profiles/prof_page/credentials/gemini",
+			},
+			apiKey: "AIza-page-test",
+		}},
+	}
+
+	tick := 0
+	clock := func() time.Time {
+		tick++
+		return now.Add(time.Duration(tick) * time.Second)
+	}
+
+	mgr1, err := NewManager(Deps{
+		SQLDB:  sqlStore1.SQLDB(),
+		Creds:  credsFake,
+		Direct: direct.NewDefaultRegistry(geminiSrv.Client()),
+		Now:    clock,
+	})
+	if err != nil {
+		t.Fatalf("NewManager #1: %v", err)
+	}
+
+	// Create 3 sessions; populate the first with 3 turns (6 canonical entries: seq 0..5).
+	var sessIDs []string
+	for i := 0; i < 3; i++ {
+		s, err := mgr1.CreateSession(ctx, CreateSessionInput{
+			UserID:          db.DefaultAdminUserID,
+			ProfileID:       prof.ID,
+			Title:           fmt.Sprintf("Session %d", i+1),
+			ModePreference:  ModeDirect,
+			ProviderID:      "gemini",
+			EffectivePolicy: prof.CapabilityPolicy,
+		})
+		if err != nil {
+			t.Fatalf("CreateSession #%d: %v", i, err)
+		}
+		sessIDs = append(sessIDs, s.ID)
+	}
+	for i := 1; i <= 3; i++ {
+		if _, _, err := mgr1.ExecuteDirectTurn(ctx, DirectTurnInput{
+			SessionID:       sessIDs[0],
+			UserID:          db.DefaultAdminUserID,
+			Prompt:          fmt.Sprintf("Prompt #%d", i),
+			EffectivePolicy: prof.CapabilityPolicy,
+		}, nil); err != nil {
+			t.Fatalf("ExecuteDirectTurn #%d: %v", i, err)
+		}
+	}
+	if err := sqlStore1.Close(); err != nil {
+		t.Fatalf("Close SQLite #1: %v", err)
+	}
+
+	// Restart: verify headers load lazily (entries NOT hydrated into memory on boot).
+	sqlStore2, err := db.OpenSQLite(ctx, dbPath, db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite #2: %v", err)
+	}
+	defer func() { _ = sqlStore2.Close() }()
+
+	authStore2, err := auth.OpenWithBackend(sqlStore2)
+	if err != nil {
+		t.Fatalf("OpenWithBackend: %v", err)
+	}
+	mgr2, err := NewManager(Deps{
+		SQLDB:  sqlStore2.SQLDB(),
+		Creds:  credsFake,
+		Direct: direct.NewDefaultRegistry(geminiSrv.Client()),
+		Now:    clock,
+	})
+	if err != nil {
+		t.Fatalf("NewManager #2: %v", err)
+	}
+
+	// Confirm cold lazy state in RAM before HTTP reads.
+	mgr2.mu.RLock()
+	coldRec := mgr2.sessions[sessIDs[0]]
+	if coldRec.entriesLoaded || len(coldRec.Entries) != 0 || coldRec.EntryCount != 6 {
+		mgr2.mu.RUnlock()
+		t.Fatalf("expected lazy startup header (entriesLoaded=false, len=0, count=6), got loaded=%v len=%d count=%d",
+			coldRec.entriesLoaded, len(coldRec.Entries), coldRec.EntryCount)
+	}
+	mgr2.mu.RUnlock()
+
+	mux := http.NewServeMux()
+	NewHandler(mgr2, authStore2).RegisterRoutes(mux, auth.RequireBearer(authStore2))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	saCode, _ := authStore2.GeneratePairingCodeForUser(time.Minute, "sa", db.DefaultAdminUserID)
+	_, saToken, _ := authStore2.RedeemPairingCode(saCode.Code, "SA Web", auth.RoleClient)
+
+	// 1. GET /v1/cloud-sessions?limit=2&offset=0 returns lightweight summaries with empty entries!
+	listReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/cloud-sessions?limit=2&offset=0", nil)
+	listReq.Header.Set("Authorization", "Bearer "+saToken)
+	listResp, err := http.DefaultClient.Do(listReq)
+	if err != nil {
+		t.Fatalf("GET /v1/cloud-sessions: %v", err)
+	}
+	defer listResp.Body.Close()
+	var listOut struct {
+		OK         bool            `json:"ok"`
+		Sessions   []SessionRecord `json:"sessions"`
+		TotalCount int             `json:"totalCount"`
+		HasMore    bool            `json:"hasMore"`
+		NextOffset int             `json:"nextOffset"`
+	}
+	if err := json.NewDecoder(listResp.Body).Decode(&listOut); err != nil {
+		t.Fatalf("decode list response: %v", err)
+	}
+	if !listOut.OK || len(listOut.Sessions) != 2 || listOut.TotalCount != 3 || !listOut.HasMore || listOut.NextOffset != 2 {
+		t.Fatalf("unexpected list page: %+v", listOut)
+	}
+	if listOut.Sessions[0].ID != sessIDs[0] || listOut.Sessions[0].EntryCount != 6 || len(listOut.Sessions[0].Entries) != 0 || len(listOut.Sessions[0].Transcript) != 0 {
+		t.Fatalf("expected lightweight summary for session[0], got id=%s count=%d entries=%d transcript=%d",
+			listOut.Sessions[0].ID, listOut.Sessions[0].EntryCount, len(listOut.Sessions[0].Entries), len(listOut.Sessions[0].Transcript))
+	}
+
+	// 2. GET /v1/cloud-sessions/{id}?limit=2 returns tail entries (seq 4, 5) + oldestSeq=4, hasMoreBefore=true.
+	page1Req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/cloud-sessions/"+sessIDs[0]+"?limit=2", nil)
+	page1Req.Header.Set("Authorization", "Bearer "+saToken)
+	page1Resp, err := http.DefaultClient.Do(page1Req)
+	if err != nil {
+		t.Fatalf("GET session page1: %v", err)
+	}
+	defer page1Resp.Body.Close()
+	var page1Out struct {
+		OK         bool          `json:"ok"`
+		Session    SessionRecord `json:"session"`
+		Pagination struct {
+			TotalEntryCount int  `json:"totalEntryCount"`
+			HasMoreBefore   bool `json:"hasMoreBefore"`
+			OldestSeq       *int `json:"oldestSeq"`
+		} `json:"pagination"`
+	}
+	if err := json.NewDecoder(page1Resp.Body).Decode(&page1Out); err != nil {
+		t.Fatalf("decode page1: %v", err)
+	}
+	if !page1Out.OK || len(page1Out.Session.Entries) != 2 || page1Out.Pagination.TotalEntryCount != 6 ||
+		!page1Out.Pagination.HasMoreBefore || page1Out.Pagination.OldestSeq == nil || *page1Out.Pagination.OldestSeq != 4 ||
+		page1Out.Session.Entries[0].Text != "Prompt #3" || page1Out.Session.Entries[1].Text != "Paged Reply #3" {
+		t.Fatalf("unexpected page1: %+v", page1Out)
+	}
+
+	// 3. Fetch older page using beforeSeq=4&limit=2 -> returns seq 2, 3 (Prompt #2, Paged Reply #2).
+	page2Req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/v1/cloud-sessions/%s?limit=2&beforeSeq=%d", srv.URL, sessIDs[0], *page1Out.Pagination.OldestSeq), nil)
+	page2Req.Header.Set("Authorization", "Bearer "+saToken)
+	page2Resp, err := http.DefaultClient.Do(page2Req)
+	if err != nil {
+		t.Fatalf("GET session page2: %v", err)
+	}
+	defer page2Resp.Body.Close()
+	var page2Out struct {
+		OK         bool          `json:"ok"`
+		Session    SessionRecord `json:"session"`
+		Pagination struct {
+			HasMoreBefore bool `json:"hasMoreBefore"`
+			OldestSeq     *int `json:"oldestSeq"`
+		} `json:"pagination"`
+	}
+	if err := json.NewDecoder(page2Resp.Body).Decode(&page2Out); err != nil {
+		t.Fatalf("decode page2: %v", err)
+	}
+	if !page2Out.OK || len(page2Out.Session.Entries) != 2 || !page2Out.Pagination.HasMoreBefore ||
+		page2Out.Pagination.OldestSeq == nil || *page2Out.Pagination.OldestSeq != 2 ||
+		page2Out.Session.Entries[0].Text != "Prompt #2" {
+		t.Fatalf("unexpected page2: %+v", page2Out)
+	}
+
+	// 4. Executing a turn on the STILL-cold session appends at seq 6, 7 cleanly without overwriting seq 0..5.
+	if _, _, err := mgr2.ExecuteDirectTurn(ctx, DirectTurnInput{
+		SessionID:       sessIDs[0],
+		UserID:          db.DefaultAdminUserID,
+		Prompt:          "Prompt #4 after restart",
+		EffectivePolicy: prof.CapabilityPolicy,
+	}, nil); err != nil {
+		t.Fatalf("ExecuteDirectTurn #4: %v", err)
+	}
+	validatePersistedCloudEntriesAgainstSoTSchema(t, sqlStore2, sessIDs[0], 8)
+}
+
 // validatePersistedCloudEntriesAgainstSoTSchema reads the neutral hub-protocol-v1.schema.json
 // pinned in internal/protocol/testdata and verifies every cloud_entries.payload_json row conforms
 // to required properties and additionalProperties:false.

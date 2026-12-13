@@ -9,12 +9,31 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/db"
 )
+
+func parseCredPageParams(r *http.Request) (limit, offset int) {
+	limit = 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			offset = v
+		}
+	}
+	return limit, offset
+}
 
 var (
 	// ErrMissingAPIKey is returned when no provider credential binding exists for the profile.
@@ -247,9 +266,27 @@ func (s *Service) handleListProfiles(w http.ResponseWriter, r *http.Request, cal
 		writeStoreError(w, err, "Failed to list profiles")
 		return
 	}
+	limit, offset := parseCredPageParams(r)
+	total := len(profiles)
+	var page []db.ProfileRecord
+	end := total
+	if offset >= total {
+		page = []db.ProfileRecord{}
+	} else {
+		end = offset + limit
+		if end > total {
+			end = total
+		}
+		page = profiles[offset:end]
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"profiles": profiles,
+		"ok":         true,
+		"profiles":   page,
+		"totalCount": total,
+		"limit":      limit,
+		"offset":     offset,
+		"hasMore":    end < total,
+		"nextOffset": end,
 	})
 }
 
@@ -372,9 +409,27 @@ func (s *Service) handleListCredentials(w http.ResponseWriter, r *http.Request, 
 	for _, b := range bindings {
 		views = append(views, toCredentialView(b))
 	}
+	limit, offset := parseCredPageParams(r)
+	total := len(views)
+	var page []CredentialBindingView
+	end := total
+	if offset >= total {
+		page = []CredentialBindingView{}
+	} else {
+		end = offset + limit
+		if end > total {
+			end = total
+		}
+		page = views[offset:end]
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
-		"credentials": views,
+		"credentials": page,
+		"totalCount":  total,
+		"limit":       limit,
+		"offset":      offset,
+		"hasMore":     end < total,
+		"nextOffset":  end,
 	})
 }
 

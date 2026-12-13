@@ -89,3 +89,110 @@ func TestHubSyncFromSeqDeltaReplayAndPromptIdempotency(t *testing.T) {
 		t.Fatalf("expected duplicate_ignored ack for retry, got corr=%q payload=%+v", dupAck.CorrelationID, dupPayload)
 	}
 }
+
+func TestHubPaginationRPCRelayAndInventoryCounts(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Node Pager", auth.RoleNode)
+	_, clientWS := th.pairAndDial("Client Pager", auth.RoleClient)
+
+	registerNode(t, nodeWS, "node-page", "Node Pager", []protocol.SessionSummary{
+		{ID: "sess-a", Title: "Recent A", WorkspacePath: "/repo", AgentID: "agy", Status: "idle"},
+	})
+
+	// 1. Node publishes capped node.inventory with totalSessionCount=120, hasMoreSessions=true.
+	total := 120
+	invEnv, _ := protocol.NewEnvelope(protocol.TypeNodeInventory, protocol.NodeInventoryPayload{
+		NodeID:            "node-page",
+		Projects:          []protocol.ProjectSummary{},
+		Sessions:          []protocol.SessionSummary{{ID: "sess-a", Title: "Recent A", WorkspacePath: "/repo", AgentID: "agy", Status: "idle"}},
+		TotalSessionCount: &total,
+		HasMoreSessions:   true,
+	})
+	invEnv.NodeID = "node-page"
+	writeEnvelope(t, nodeWS, invEnv)
+
+	invFwd := readUntilType(t, clientWS, protocol.TypeNodeInventory)
+	invPayload, err := protocol.DecodePayload[protocol.NodeInventoryPayload](invFwd)
+	if err != nil || invPayload.TotalSessionCount == nil || *invPayload.TotalSessionCount != 120 || !invPayload.HasMoreSessions {
+		t.Fatalf("expected capped inventory metadata forwarded, got %+v (err=%v)", invPayload, err)
+	}
+
+	nodes := th.hub.ListNodes()
+	if len(nodes) != 1 || nodes[0].TotalSessionCount != 120 || !nodes[0].HasMoreSessions {
+		t.Fatalf("ListNodes() did not retain pagination metadata: %+v", nodes)
+	}
+
+	// 2. Client sends session.subscribe with tailLimit=50 -> Hub forwards tailLimit intact to Node.
+	tail := 50
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-page",
+		SessionID: "sess-a",
+		TailLimit: &tail,
+	})
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+
+	subFwd := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+	subPayload, err := protocol.DecodePayload[protocol.SessionSubscribePayload](subFwd)
+	if err != nil || subPayload.TailLimit == nil || *subPayload.TailLimit != 50 {
+		t.Fatalf("expected tailLimit=50 forwarded to node, got %+v (err=%v)", subPayload, err)
+	}
+
+	// 3. Client sends session.entries.page -> Hub relays correlated RPC to Node and routes ack back to Client.
+	before := 40
+	pageReq, _ := protocol.NewEnvelope(protocol.TypeSessionEntriesPage, protocol.SessionEntriesPagePayload{
+		NodeID:    "node-page",
+		SessionID: "sess-a",
+		BeforeSeq: &before,
+		Limit:     25,
+	})
+	writeEnvelope(t, clientWS, pageReq)
+
+	pageFwd := readUntilType(t, nodeWS, protocol.TypeSessionEntriesPage)
+	if pageFwd.CorrelationID != pageReq.ID {
+		t.Fatalf("session.entries.page corr=%q, want %q", pageFwd.CorrelationID, pageReq.ID)
+	}
+	pageReply, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
+		"ok":            true,
+		"sessionId":     "sess-a",
+		"entries":       []any{},
+		"hasMoreBefore": false,
+	})
+	pageReply.CorrelationID = pageFwd.CorrelationID
+	pageReply.NodeID = "node-page"
+	writeEnvelope(t, nodeWS, pageReply)
+
+	clientPageAck := readUntilType(t, clientWS, protocol.TypeAck)
+	if clientPageAck.CorrelationID != pageReq.ID {
+		t.Fatalf("client page ack corr=%q, want %q", clientPageAck.CorrelationID, pageReq.ID)
+	}
+
+	// 4. Client sends node.sessions.list -> Hub relays correlated RPC to Node and routes ack back to Client.
+	listReq, _ := protocol.NewEnvelope(protocol.TypeNodeSessionsList, protocol.NodeSessionsListPayload{
+		NodeID: "node-page",
+		Limit:  30,
+		Offset: 50,
+	})
+	writeEnvelope(t, clientWS, listReq)
+
+	listFwd := readUntilType(t, nodeWS, protocol.TypeNodeSessionsList)
+	if listFwd.CorrelationID != listReq.ID {
+		t.Fatalf("node.sessions.list corr=%q, want %q", listFwd.CorrelationID, listReq.ID)
+	}
+	listReply, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
+		"ok":         true,
+		"sessions":   []any{},
+		"totalCount": 120,
+		"hasMore":    true,
+	})
+	listReply.CorrelationID = listFwd.CorrelationID
+	listReply.NodeID = "node-page"
+	writeEnvelope(t, nodeWS, listReply)
+
+	clientListAck := readUntilType(t, clientWS, protocol.TypeAck)
+	if clientListAck.CorrelationID != listReq.ID {
+		t.Fatalf("client list ack corr=%q, want %q", clientListAck.CorrelationID, listReq.ID)
+	}
+}

@@ -315,6 +315,8 @@ type NodeInfo struct {
 	ActiveWorkspacePath  *string           `json:"activeWorkspacePath,omitempty"`
 	ActiveSessionID      *string           `json:"activeSessionId,omitempty"`
 	ActiveSessionCount   int               `json:"activeSessionCount"`
+	TotalSessionCount    int               `json:"totalSessionCount,omitempty"`
+	HasMoreSessions      bool              `json:"hasMoreSessions,omitempty"`
 	RunningSessionCount  int               `json:"runningSessionCount"`
 	PendingApprovalCount int               `json:"pendingApprovalCount"`
 	Projects             []ProjectSummary  `json:"projects"`

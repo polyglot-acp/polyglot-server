@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
@@ -112,6 +113,33 @@ func (h *Handler) resolveProfilePolicy(
 	return prof.ID, caller.Role.CapabilityPolicy.Intersect(prof.CapabilityPolicy), nil
 }
 
+func parsePositiveIntQuery(r *http.Request, key string, fallback, maxVal int) int {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	if maxVal > 0 && v > maxVal {
+		return maxVal
+	}
+	return v
+}
+
+func parseNonNegativeIntQuery(r *http.Request, key string) (int, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	caller, ok := h.resolveCaller(w, r)
 	if !ok {
@@ -121,10 +149,18 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if caller.IsSA() {
 		filterUserID = strings.TrimSpace(r.URL.Query().Get("userId"))
 	}
+	limit := parsePositiveIntQuery(r, "limit", DefaultSessionListLimit, MaxSessionListLimit)
+	offset, _ := parseNonNegativeIntQuery(r, "offset")
+	page := h.manager.ListSessionsPage(filterUserID, limit, offset)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"sessions":  h.manager.ListSessions(filterUserID),
-		"providers": h.manager.directRegistry.SupportedProviders(),
+		"ok":         true,
+		"sessions":   page.Sessions,
+		"totalCount": page.TotalCount,
+		"limit":      page.Limit,
+		"offset":     page.Offset,
+		"hasMore":    page.HasMore,
+		"nextOffset": page.NextOffset,
+		"providers":  h.manager.directRegistry.SupportedProviders(),
 	})
 }
 
@@ -172,18 +208,38 @@ func (h *Handler) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sess, exists := h.manager.GetSession(r.PathValue("id"))
+	meta, exists := h.manager.GetSessionMeta(r.PathValue("id"))
 	if !exists {
 		writeError(w, http.StatusNotFound, "Cloud session not found")
 		return
 	}
-	if sess.UserID != caller.User.ID && !caller.IsSA() {
+	if meta.UserID != caller.User.ID && !caller.IsSA() {
 		writeError(w, http.StatusForbidden, "Cannot view another user's cloud session")
+		return
+	}
+	limit := parsePositiveIntQuery(r, "limit", DefaultEntryPageLimit, MaxEntryPageLimit)
+	var beforeSeq *int
+	if v, has := parseNonNegativeIntQuery(r, "beforeSeq"); has {
+		beforeSeq = &v
+	}
+	page, found, err := h.manager.GetSessionPage(r.Context(), meta.ID, limit, beforeSeq)
+	if err != nil {
+		writeChatError(w, err)
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "Cloud session not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
-		"session": sess,
+		"session": page.Session,
+		"pagination": map[string]any{
+			"totalEntryCount": page.TotalEntryCount,
+			"hasMoreBefore":   page.HasMoreBefore,
+			"oldestSeq":       page.OldestSeq,
+			"limit":           page.Limit,
+		},
 	})
 }
 
@@ -193,7 +249,7 @@ func (h *Handler) handleRenameSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessID := strings.TrimSpace(r.PathValue("id"))
-	sess, exists := h.manager.GetSession(sessID)
+	sess, exists := h.manager.GetSessionMeta(sessID)
 	if !exists {
 		writeError(w, http.StatusNotFound, "Cloud session not found")
 		return
@@ -224,7 +280,7 @@ func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessID := strings.TrimSpace(r.PathValue("id"))
-	sess, exists := h.manager.GetSession(sessID)
+	sess, exists := h.manager.GetSessionMeta(sessID)
 	if !exists {
 		writeError(w, http.StatusNotFound, "Cloud session not found")
 		return

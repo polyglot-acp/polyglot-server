@@ -6,11 +6,47 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/polyglot-acp/polyglot-server/internal/db"
 )
+
+const (
+	defaultAdminPageLimit = 100
+	maxAdminPageLimit     = 500
+)
+
+func parseAdminPageParams(r *http.Request) (limit, offset int) {
+	limit = defaultAdminPageLimit
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	if limit > maxAdminPageLimit {
+		limit = maxAdminPageLimit
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			offset = v
+		}
+	}
+	return limit, offset
+}
+
+func paginateSlice[T any](items []T, limit, offset int) (page []T, total int, hasMore bool, nextOffset int) {
+	total = len(items)
+	if offset >= total {
+		return []T{}, total, false, total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return items[offset:end], total, end < total, end
+}
 
 // DeviceView omits TokenHash so secret hashes are never serialized in REST APIs.
 type DeviceView struct {
@@ -74,9 +110,16 @@ func (h *AdminHandler) handleListUsers(w http.ResponseWriter, r *http.Request, c
 		writeStoreError(w, err, "Failed to list users")
 		return
 	}
+	limit, offset := parseAdminPageParams(r)
+	page, total, hasMore, nextOffset := paginateSlice(users, limit, offset)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":    true,
-		"users": users,
+		"ok":         true,
+		"users":      page,
+		"totalCount": total,
+		"limit":      limit,
+		"offset":     offset,
+		"hasMore":    hasMore,
+		"nextOffset": nextOffset,
 	})
 }
 
@@ -317,9 +360,16 @@ func (h *AdminHandler) handleListDevices(w http.ResponseWriter, r *http.Request,
 	for _, d := range devices {
 		views = append(views, toDeviceView(d))
 	}
+	limit, offset := parseAdminPageParams(r)
+	page, total, hasMore, nextOffset := paginateSlice(views, limit, offset)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"devices": views,
+		"ok":         true,
+		"devices":    page,
+		"totalCount": total,
+		"limit":      limit,
+		"offset":     offset,
+		"hasMore":    hasMore,
+		"nextOffset": nextOffset,
 	})
 }
 

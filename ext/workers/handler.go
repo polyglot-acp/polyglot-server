@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
@@ -63,10 +64,42 @@ func (h *Handler) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		filterUserID = strings.TrimSpace(r.URL.Query().Get("userId"))
 	}
 	workers := h.manager.ListWorkers(filterUserID)
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			offset = v
+		}
+	}
+	total := len(workers)
+	var page []WorkerLease
+	end := total
+	if offset >= total {
+		page = []WorkerLease{}
+	} else {
+		end = offset + limit
+		if end > total {
+			end = total
+		}
+		page = workers[offset:end]
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"enabled": h.manager.Enabled(),
-		"workers": workers,
+		"ok":         true,
+		"enabled":    h.manager.Enabled(),
+		"workers":    page,
+		"totalCount": total,
+		"limit":      limit,
+		"offset":     offset,
+		"hasMore":    end < total,
+		"nextOffset": end,
 	})
 }
 

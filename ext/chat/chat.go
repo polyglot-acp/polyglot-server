@@ -168,6 +168,38 @@ func DecideTrack(in DecisionInput) (Decision, error) {
 	}
 }
 
+const (
+	// DefaultSessionListLimit caps GET /v1/cloud-sessions page size.
+	DefaultSessionListLimit = 50
+	// MaxSessionListLimit is the hard ceiling for GET /v1/cloud-sessions.
+	MaxSessionListLimit = 200
+	// DefaultEntryPageLimit caps GET /v1/cloud-sessions/{id} entry page size.
+	DefaultEntryPageLimit = 100
+	// MaxEntryPageLimit is the hard ceiling for GET /v1/cloud-sessions/{id}.
+	MaxEntryPageLimit = 500
+)
+
+// SessionListPage represents a paginated list of lightweight session summaries
+// (without full transcript entry payloads).
+type SessionListPage struct {
+	Sessions   []SessionRecord `json:"sessions"`
+	TotalCount int             `json:"totalCount"`
+	Limit      int             `json:"limit"`
+	Offset     int             `json:"offset"`
+	HasMore    bool            `json:"hasMore"`
+	NextOffset int             `json:"nextOffset"`
+}
+
+// SessionDetailPage represents a single cloud session along with a bounded page
+// of its canonical TranscriptEntries.
+type SessionDetailPage struct {
+	Session         SessionRecord
+	TotalEntryCount int
+	HasMoreBefore   bool
+	OldestSeq       *int
+	Limit           int
+}
+
 // SessionRecord stores the live routing state and canonical transcript of a cloud session.
 // Entries holds canonical hub-protocol-v1.schema.json TranscriptEntry objects;
 // Transcript is derived from Entries for backwards-compatible direct-chat views.
@@ -187,10 +219,12 @@ type SessionRecord struct {
 	NodeID             string                     `json:"nodeId,omitempty"`
 	UpgradedFrom       string                     `json:"upgradedFrom,omitempty"`
 	Hydrated           bool                       `json:"hydrated,omitempty"`
+	EntryCount         int                        `json:"entryCount"`
 	Entries            []protocol.TranscriptEntry `json:"entries"`
 	Transcript         []direct.Message           `json:"transcript"`
 	CreatedAt          time.Time                  `json:"createdAt"`
 	UpdatedAt          time.Time                  `json:"updatedAt"`
+	entriesLoaded      bool
 }
 
 // Manager owns cloud session state, durable vertical SQLite persistence, execution track routing,
@@ -224,7 +258,7 @@ func NewManager(deps Deps) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	hydrated, err := st.loadAll(context.Background())
+	hydrated, err := st.loadSessionHeaders(context.Background())
 	if err != nil {
 		return nil, err
 	}
@@ -345,8 +379,10 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (Ses
 		EnableGoogleSearch: in.EnableGoogleSearch,
 		Entries:            []protocol.TranscriptEntry{},
 		Transcript:         []direct.Message{},
+		EntryCount:         0,
 		CreatedAt:          now,
 		UpdatedAt:          now,
+		entriesLoaded:      true,
 	}
 
 	switch decision.Track {
@@ -382,34 +418,203 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (Ses
 	return cp, nil
 }
 
-// GetSession returns a copy of sessionID if present.
+// ensureEntriesLoaded lazily hydrates a session's full entry history from SQLite
+// only when required by callers that need the full record (such as SwitchTrack or GetSession).
+func (m *Manager) ensureEntriesLoaded(ctx context.Context, sessionID string) error {
+	id := strings.TrimSpace(sessionID)
+	m.mu.RLock()
+	rec, ok := m.sessions[id]
+	alreadyLoaded := ok && (rec.entriesLoaded || m.store == nil)
+	m.mu.RUnlock()
+	if !ok || alreadyLoaded {
+		return nil
+	}
+
+	entries, err := m.store.loadAllEntries(ctx, id)
+	if err != nil {
+		return err
+	}
+	transcript := deriveMessagesFromEntries(entries)
+
+	m.mu.Lock()
+	if live, exists := m.sessions[id]; exists && !live.entriesLoaded {
+		live.Entries = entries
+		live.Transcript = transcript
+		live.EntryCount = len(entries)
+		live.entriesLoaded = true
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// GetSession returns a copy of sessionID if present, lazily loading its persisted entries if needed.
 func (m *Manager) GetSession(sessionID string) (SessionRecord, bool) {
+	id := strings.TrimSpace(sessionID)
+	_ = m.ensureEntriesLoaded(context.Background(), id)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	rec, ok := m.sessions[strings.TrimSpace(sessionID)]
+	rec, ok := m.sessions[id]
 	if !ok {
 		return SessionRecord{}, false
 	}
 	return cloneSession(rec), true
 }
 
-// ListSessions lists cloud sessions, optionally filtered to a single userID, sorted by updatedAt DESC.
+// GetSessionMeta returns lightweight session metadata without loading historical entries.
+func (m *Manager) GetSessionMeta(sessionID string) (SessionRecord, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.sessions[strings.TrimSpace(sessionID)]
+	if !ok {
+		return SessionRecord{}, false
+	}
+	return cloneSessionSummary(rec), true
+}
+
+// GetSessionPage returns a single session with a bounded page of canonical entries
+// queried directly from SQLite via the (session_id, seq) index when persistent.
+func (m *Manager) GetSessionPage(
+	ctx context.Context,
+	sessionID string,
+	limit int,
+	beforeSeq *int,
+) (SessionDetailPage, bool, error) {
+	id := strings.TrimSpace(sessionID)
+	if limit <= 0 {
+		limit = DefaultEntryPageLimit
+	}
+	if limit > MaxEntryPageLimit {
+		limit = MaxEntryPageLimit
+	}
+
+	m.mu.RLock()
+	rec, ok := m.sessions[id]
+	if !ok {
+		m.mu.RUnlock()
+		return SessionDetailPage{}, false, nil
+	}
+	summary := cloneSessionSummary(rec)
+	totalCount := rec.EntryCount
+	useMemory := m.store == nil || rec.entriesLoaded
+	var memEntries []protocol.TranscriptEntry
+	if useMemory {
+		memEntries = make([]protocol.TranscriptEntry, len(rec.Entries))
+		copy(memEntries, rec.Entries)
+		totalCount = len(memEntries)
+	}
+	m.mu.RUnlock()
+
+	if !useMemory {
+		entries, hasMoreBefore, oldestSeq, err := m.store.loadEntriesPage(ctx, id, limit, beforeSeq)
+		if err != nil {
+			return SessionDetailPage{}, true, err
+		}
+		summary.EntryCount = totalCount
+		summary.Entries = entries
+		summary.Transcript = deriveMessagesFromEntries(entries)
+		return SessionDetailPage{
+			Session:         summary,
+			TotalEntryCount: totalCount,
+			HasMoreBefore:   hasMoreBefore,
+			OldestSeq:       oldestSeq,
+			Limit:           limit,
+		}, true, nil
+	}
+
+	// In-memory slice pagination (used when SQLite is disabled or already hydrated).
+	end := len(memEntries)
+	if beforeSeq != nil {
+		if *beforeSeq < 0 {
+			end = 0
+		} else if *beforeSeq < end {
+			end = *beforeSeq
+		}
+	}
+	start := end - limit
+	if start < 0 {
+		start = 0
+	}
+	pageEntries := make([]protocol.TranscriptEntry, end-start)
+	for i := start; i < end; i++ {
+		e := memEntries[i]
+		e.Index = i
+		pageEntries[i-start] = e
+	}
+	var oldestSeq *int
+	if len(pageEntries) > 0 {
+		first := start
+		oldestSeq = &first
+	}
+	summary.EntryCount = totalCount
+	summary.Entries = pageEntries
+	summary.Transcript = deriveMessagesFromEntries(pageEntries)
+	return SessionDetailPage{
+		Session:         summary,
+		TotalEntryCount: totalCount,
+		HasMoreBefore:   start > 0,
+		OldestSeq:       oldestSeq,
+		Limit:           limit,
+	}, true, nil
+}
+
+// ListSessions lists lightweight cloud session summaries (omitting full message payloads),
+// optionally filtered to a single userID, sorted by updatedAt DESC.
 func (m *Manager) ListSessions(filterUserID string) []SessionRecord {
+	page := m.ListSessionsPage(filterUserID, MaxSessionListLimit, 0)
+	return page.Sessions
+}
+
+// ListSessionsPage returns a bounded page of lightweight cloud session summaries
+// without serializing historical entries or transcript bodies.
+func (m *Manager) ListSessionsPage(filterUserID string, limit, offset int) SessionListPage {
+	if limit <= 0 {
+		limit = DefaultSessionListLimit
+	}
+	if limit > MaxSessionListLimit {
+		limit = MaxSessionListLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
 	filter := strings.TrimSpace(filterUserID)
 	m.mu.RLock()
-	out := make([]SessionRecord, 0, len(m.sessions))
+	all := make([]SessionRecord, 0, len(m.sessions))
 	for _, rec := range m.sessions {
 		if filter != "" && rec.UserID != filter {
 			continue
 		}
-		out = append(out, cloneSession(rec))
+		all = append(all, cloneSessionSummary(rec))
 	}
 	m.mu.RUnlock()
 
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].UpdatedAt.After(all[j].UpdatedAt)
 	})
-	return out
+
+	total := len(all)
+	if offset >= total {
+		return SessionListPage{
+			Sessions:   []SessionRecord{},
+			TotalCount: total,
+			Limit:      limit,
+			Offset:     offset,
+			HasMore:    false,
+			NextOffset: total,
+		}
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return SessionListPage{
+		Sessions:   all[offset:end],
+		TotalCount: total,
+		Limit:      limit,
+		Offset:     offset,
+		HasMore:    end < total,
+		NextOffset: end,
+	}
 }
 
 // RenameSession updates a cloud session's title durably in SQLite and memory.
@@ -506,7 +711,22 @@ func (m *Manager) ExecuteDirectTurn(
 		return direct.TurnResult{}, SessionRecord{}, ErrSessionNotFound
 	}
 	snap := cloneSession(rec)
+	needsTailLoad := !rec.entriesLoaded && m.store != nil && rec.EntryCount > 0
 	m.mu.RUnlock()
+
+	if needsTailLoad {
+		tailLimit := m.maxTranscript
+		if tailLimit <= 0 {
+			tailLimit = DefaultMaxTranscriptMessages
+		}
+		// Fetch only the recent tail window needed for LLM context instead of full history.
+		tailEntries, _, _, err := m.store.loadEntriesPage(ctx, snap.ID, tailLimit*2, nil)
+		if err != nil {
+			return direct.TurnResult{}, SessionRecord{}, err
+		}
+		snap.Entries = tailEntries
+		snap.Transcript = deriveMessagesFromEntries(tailEntries)
+	}
 
 	if snap.Track != TrackDirect {
 		return direct.TurnResult{}, SessionRecord{}, fmt.Errorf("%w: session is currently on track %q", ErrTrackMismatch, snap.Track)
@@ -589,16 +809,29 @@ func (m *Manager) ExecuteDirectTurn(
 		m.mu.Unlock()
 		return direct.TurnResult{}, SessionRecord{}, ErrSessionNotFound
 	}
-	startSeq := len(live.Entries)
+	startSeq := live.EntryCount
+	if live.entriesLoaded && len(live.Entries) > startSeq {
+		startSeq = len(live.Entries)
+	}
 	if err := m.store.appendEntries(ctx, live.ID, startSeq, newEntries, res.Model, turnEnd); err != nil {
 		m.mu.Unlock()
 		return direct.TurnResult{}, SessionRecord{}, err
 	}
 	live.Model = res.Model
-	live.Entries = append(live.Entries, newEntries...)
-	live.Transcript = deriveMessagesFromEntries(live.Entries)
+	live.EntryCount = startSeq + len(newEntries)
+	if live.entriesLoaded {
+		live.Entries = append(live.Entries, newEntries...)
+		live.Transcript = deriveMessagesFromEntries(live.Entries)
+	}
 	live.UpdatedAt = turnEnd
-	updated := cloneSession(live)
+	var updated SessionRecord
+	if live.entriesLoaded {
+		updated = cloneSession(live)
+	} else {
+		updated = cloneSessionSummary(live)
+		updated.Entries = append(append([]protocol.TranscriptEntry(nil), snap.Entries...), newEntries...)
+		updated.Transcript = deriveMessagesFromEntries(updated.Entries)
+	}
 	m.mu.Unlock()
 
 	return res, updated, nil
@@ -626,6 +859,9 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (Session
 		return SessionRecord{}, fmt.Errorf("invalid targetTrack %q (expected direct, worker, or c2c)", targetTrack)
 	}
 
+	if err := m.ensureEntriesLoaded(ctx, in.SessionID); err != nil {
+		return SessionRecord{}, err
+	}
 	m.mu.RLock()
 	rec, ok := m.sessions[strings.TrimSpace(in.SessionID)]
 	if !ok {
@@ -861,6 +1097,19 @@ func cloneSession(s *SessionRecord) SessionRecord {
 	copy(cp.Entries, s.Entries)
 	cp.Transcript = make([]direct.Message, len(s.Transcript))
 	copy(cp.Transcript, s.Transcript)
+	if cp.EntryCount < len(cp.Entries) {
+		cp.EntryCount = len(cp.Entries)
+	}
+	return cp
+}
+
+func cloneSessionSummary(s *SessionRecord) SessionRecord {
+	cp := *s
+	if cp.EntryCount < len(s.Entries) {
+		cp.EntryCount = len(s.Entries)
+	}
+	cp.Entries = []protocol.TranscriptEntry{}
+	cp.Transcript = []direct.Message{}
 	return cp
 }
 
