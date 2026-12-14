@@ -43,9 +43,10 @@ const (
 	TypeSessionDelta          = "session.delta"
 
 	// Prompt delivery: canonical `prompt.send` and M1 alias `session.prompt`.
-	TypePromptSend    = "prompt.send"
-	TypePromptCancel  = "prompt.cancel"
-	TypeSessionPrompt = "session.prompt"
+	TypePromptSend         = "prompt.send"
+	TypePromptCancel       = "prompt.cancel"
+	TypePromptQueueControl = "prompt.queue.control"
+	TypeSessionPrompt      = "session.prompt"
 
 	// Approval arbitration: canonical `approval.requested`/`approval.decide`/`approval.resolved`
 	// and M1 aliases `approval.request`/`approval.decision`.

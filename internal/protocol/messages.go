@@ -184,6 +184,20 @@ type SessionPromptPayload struct {
 	SenderDeviceName string               `json:"senderDeviceName,omitempty"`
 }
 
+// PromptQueueControlPayload mirrors PromptQueueControlRequest in acpd-core (`prompt.queue.control`).
+type PromptQueueControlPayload struct {
+	NodeID           string            `json:"nodeId,omitempty"`
+	SessionID        string            `json:"sessionId"`
+	Action           string            `json:"action"` // "update" | "remove" | "reorder" | "clear" | "pause" | "resume" | "promote"
+	ItemID           *string           `json:"itemId,omitempty"`
+	Text             *string           `json:"text,omitempty"`
+	Blocks           []json.RawMessage `json:"blocks,omitempty"`
+	WorkflowModeName *string           `json:"workflowModeName,omitempty"`
+	OldIndex         *int              `json:"oldIndex,omitempty"`
+	NewIndex         *int              `json:"newIndex,omitempty"`
+	PauseReason      *string           `json:"pauseReason,omitempty"`
+}
+
 // ApprovalRequestPayload mirrors ApprovalRequestedEvent in hub-protocol-v1.schema.json
 // (accepted on both `approval.requested` and `approval.request`).
 type ApprovalRequestPayload struct {

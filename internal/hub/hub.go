@@ -126,6 +126,7 @@ type Hub struct {
 	subs              map[sessionKey]map[string]*Peer
 	peerSubs          map[string]map[sessionKey]struct{}
 	approvals         map[string]*pendingApproval
+	resolvedApprovals *idempotencyWindow
 	pendingRequests   map[string]*Peer
 	deltaCache        map[sessionKey]*deltaRing
 	promptIdempotency *idempotencyWindow
@@ -147,6 +148,7 @@ func New(opts ...Option) *Hub {
 		subs:               make(map[sessionKey]map[string]*Peer),
 		peerSubs:           make(map[string]map[sessionKey]struct{}),
 		approvals:          make(map[string]*pendingApproval),
+		resolvedApprovals:  newIdempotencyWindow(defaultIdempotencyCap),
 		pendingRequests:    make(map[string]*Peer),
 		deltaCache:         make(map[sessionKey]*deltaRing),
 		promptIdempotency:  newIdempotencyWindow(defaultIdempotencyCap),
@@ -379,10 +381,14 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionPrompt(peer, env)
 	case protocol.TypePromptCancel:
 		h.handlePromptCancel(peer, env)
+	case protocol.TypePromptQueueControl:
+		h.handlePromptQueueControl(peer, env)
 	case protocol.TypeApprovalRequest, protocol.TypeApprovalRequested:
 		h.handleApprovalRequest(peer, env)
 	case protocol.TypeApprovalDecision, protocol.TypeApprovalDecide:
 		h.handleApprovalDecision(peer, env)
+	case protocol.TypeApprovalResolved:
+		h.handleApprovalResolved(peer, env)
 	case protocol.TypeSessionDispatch, protocol.TypeSendToSession:
 		h.handleSessionDispatch(peer, env)
 	case protocol.TypeSendToSessionResult:
@@ -1052,32 +1058,58 @@ func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
 }
 
 func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
-	var header struct {
+	var snap struct {
 		Header struct {
 			ID     string `json:"id"`
 			NodeID string `json:"nodeId"`
 		} `json:"header"`
-		SessionID string `json:"sessionId"`
+		SessionID        string                            `json:"sessionId"`
+		PendingApproval  *protocol.ApprovalRequestPayload  `json:"pendingApproval,omitempty"`
+		PendingApprovals []protocol.ApprovalRequestPayload `json:"pendingApprovals"`
 	}
-	if err := json.Unmarshal(env.Payload, &header); err != nil {
+	if err := json.Unmarshal(env.Payload, &snap); err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
 		return
 	}
 
-	nodeID := firstNonEmpty(env.NodeID, header.Header.NodeID, peer.NodeID())
-	sessionID := firstNonEmpty(header.Header.ID, header.SessionID)
+	nodeID := firstNonEmpty(env.NodeID, snap.Header.NodeID, peer.NodeID())
+	sessionID := firstNonEmpty(snap.Header.ID, snap.SessionID)
 	if nodeID == "" || sessionID == "" {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.snapshot requires nodeId and session header id"))
 		return
 	}
 
-	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
-	var targets []*Peer
+	// Collect any pending approvals embedded in the authoritative session snapshot
+	// so approvals created before a client subscribed (or across Hub restarts / Node
+	// reconnects) are immediately hydrated into Hub arbitration state.
+	incomingApprovals := make(map[string]protocol.ApprovalRequestPayload)
+	if snap.PendingApproval != nil {
+		if id := strings.TrimSpace(snap.PendingApproval.ApprovalID); id != "" {
+			appr := *snap.PendingApproval
+			appr.ApprovalID = id
+			appr.NodeID = nodeID
+			appr.SessionID = firstNonEmpty(appr.SessionID, sessionID)
+			incomingApprovals[id] = appr
+		}
+	}
+	for _, appr := range snap.PendingApprovals {
+		if id := strings.TrimSpace(appr.ApprovalID); id != "" {
+			appr.ApprovalID = id
+			appr.NodeID = nodeID
+			appr.SessionID = firstNonEmpty(appr.SessionID, sessionID)
+			incomingApprovals[id] = appr
+		}
+	}
 
-	h.mu.RLock()
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	now := h.now().UTC()
+	var targets []*Peer
+	approvalsChanged := false
+
+	h.mu.Lock()
 	entry, ok := h.nodes[nodeID]
 	if !ok || entry.peer != peer {
-		h.mu.RUnlock()
+		h.mu.Unlock()
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
 		return
 	}
@@ -1086,7 +1118,56 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 			targets = append(targets, sub)
 		}
 	}
-	h.mu.RUnlock()
+
+	for id, appr := range incomingApprovals {
+		if h.resolvedApprovals.Contains(id) {
+			continue
+		}
+		if existing, exists := h.approvals[id]; exists {
+			for _, sub := range targets {
+				existing.recipients[sub.id] = sub
+			}
+			continue
+		}
+		if appr.ReceivedAt.IsZero() {
+			appr.ReceivedAt = now
+		}
+		recipients := make(map[string]*Peer, len(targets))
+		for _, sub := range targets {
+			recipients[sub.id] = sub
+		}
+		h.approvals[id] = &pendingApproval{
+			msgType:    protocol.TypeApprovalRequested,
+			request:    appr,
+			nodeID:     nodeID,
+			sessionID:  appr.SessionID,
+			createdAt:  now,
+			recipients: recipients,
+		}
+		approvalsChanged = true
+	}
+
+	// When the snapshot explicitly includes the authoritative `pendingApprovals`
+	// list (even when empty), prune any stale Hub approvals for this session that
+	// the owning Node no longer reports as pending.
+	if snap.PendingApprovals != nil {
+		for id, pending := range h.approvals {
+			if pending.nodeID == nodeID && pending.sessionID == sessionID {
+				if _, stillPending := incomingApprovals[id]; !stillPending {
+					delete(h.approvals, id)
+					approvalsChanged = true
+				}
+			}
+		}
+	}
+	if approvalsChanged {
+		entry.info.PendingApprovalCount = h.countNodeApprovalsLocked(nodeID)
+	}
+	h.mu.Unlock()
+
+	if approvalsChanged {
+		h.notifyStats()
+	}
 
 	out := env
 	out.Version = protocol.ProtocolVersion
@@ -1177,6 +1258,21 @@ func (h *Hub) handlePromptCancel(peer *Peer, env protocol.Envelope) {
 	entry.peer.SendPriority(fwd)
 }
 
+func (h *Hub) handlePromptQueueControl(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.PromptQueueControlPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.Action) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "prompt.queue.control requires nodeId, sessionId, and action"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypePromptQueueControl, payload)
+}
+
 func (h *Hub) handleApprovalRequest(peer *Peer, env protocol.Envelope) {
 	payload, err := protocol.DecodePayload[protocol.ApprovalRequestPayload](env)
 	if err != nil {
@@ -1208,9 +1304,35 @@ func (h *Hub) handleApprovalRequest(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
 		return
 	}
-	if _, exists := h.approvals[approvalID]; exists {
+	if h.resolvedApprovals.Contains(approvalID) {
 		h.mu.Unlock()
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "duplicate_approval", fmt.Sprintf("approval %q is already pending", approvalID)))
+		return
+	}
+	if existing, exists := h.approvals[approvalID]; exists {
+		if existing.nodeID != nodeID || existing.sessionID != sessionID {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "duplicate_approval", fmt.Sprintf("approval %q is already pending", approvalID)))
+			return
+		}
+		existing.request = payload
+		for _, sub := range h.subs[key] {
+			if sub != peer {
+				if _, alreadySent := existing.recipients[sub.id]; !alreadySent {
+					existing.recipients[sub.id] = sub
+					targets = append(targets, sub)
+				}
+			}
+		}
+		h.mu.Unlock()
+		if len(targets) > 0 {
+			fwd, err := protocol.NewEnvelope(env.Type, payload)
+			if err == nil {
+				fwd.NodeID = nodeID
+				for _, sub := range targets {
+					sub.SendPriority(fwd)
+				}
+			}
+		}
 		return
 	}
 
@@ -1268,6 +1390,41 @@ func (h *Hub) handleApprovalDecision(peer *Peer, env protocol.Envelope) {
 	h.mu.Lock()
 	pending, ok := h.approvals[approvalID]
 	if !ok {
+		if h.resolvedApprovals.Contains(approvalID) {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "approval_already_resolved", fmt.Sprintf("approval %q is already resolved or unknown", approvalID)))
+			return
+		}
+		// Fallback pass-through: when Hub has no cached record (e.g. Hub restarted
+		// or approval predated any client subscription) and the caller identifies an
+		// online owning Node + session, delegate authoritative arbitration to that
+		// Node's embedded engine so pending approvals remain resolvable.
+		targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+		targetSessionID := strings.TrimSpace(payload.SessionID)
+		if targetNodeID != "" && targetSessionID != "" {
+			entry, nodeOnline := h.nodes[targetNodeID]
+			if !nodeOnline {
+				h.mu.Unlock()
+				peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("owning node %q is offline", targetNodeID)))
+				return
+			}
+			if env.ID != "" {
+				h.pendingRequests[env.ID] = peer
+			}
+			nodePeer = entry.peer
+			h.mu.Unlock()
+
+			payload.NodeID = targetNodeID
+			payload.SessionID = targetSessionID
+			payload.DecidedByDeviceID = peer.device.ID
+			decisionEnv, err := protocol.NewEnvelope(env.Type, payload)
+			if err == nil {
+				decisionEnv.NodeID = targetNodeID
+				decisionEnv.CorrelationID = env.ID
+				nodePeer.SendPriority(decisionEnv)
+			}
+			return
+		}
 		h.mu.Unlock()
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "approval_already_resolved", fmt.Sprintf("approval %q is already resolved or unknown", approvalID)))
 		return
@@ -1310,6 +1467,7 @@ func (h *Hub) handleApprovalDecision(peer *Peer, env protocol.Envelope) {
 
 	// Atomic single-winner claim: delete from pending map while holding write lock.
 	delete(h.approvals, approvalID)
+	h.resolvedApprovals.CheckAndRecord(approvalID)
 	entry.info.PendingApprovalCount = h.countNodeApprovalsLocked(nodeID)
 
 	winnerID := peer.device.ID
@@ -1353,6 +1511,108 @@ func (h *Hub) handleApprovalDecision(peer *Peer, env protocol.Envelope) {
 
 	// Broadcast approval.resolved immediately to all attached Clients to clear prompts.
 	resolvedEnv, err := protocol.NewEnvelope(protocol.TypeApprovalResolved, resolvedPayload)
+	if err == nil {
+		resolvedEnv.NodeID = nodeID
+		for _, target := range broadcastPeers {
+			target.SendPriority(resolvedEnv)
+		}
+	}
+}
+
+func (h *Hub) handleApprovalResolved(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.ApprovalResolvedPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.NodeID())
+	approvalID := strings.TrimSpace(payload.ApprovalID)
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if nodeID == "" || approvalID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "approval.resolved requires nodeId and approvalId"))
+		return
+	}
+
+	now := h.now().UTC()
+	var (
+		broadcastPeers []*Peer
+		statsChanged   bool
+	)
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry.peer != peer {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
+		return
+	}
+
+	var requester *Peer
+	if corr := strings.TrimSpace(env.CorrelationID); corr != "" {
+		if w, found := h.pendingRequests[corr]; found {
+			delete(h.pendingRequests, corr)
+			if w != nil && w != peer {
+				requester = w
+			}
+		}
+	}
+
+	alreadyResolved := h.resolvedApprovals.Contains(approvalID)
+	pending, wasPending := h.approvals[approvalID]
+	if wasPending {
+		if sessionID == "" {
+			sessionID = pending.sessionID
+		}
+		delete(h.approvals, approvalID)
+		entry.info.PendingApprovalCount = h.countNodeApprovalsLocked(nodeID)
+		statsChanged = true
+	}
+	h.resolvedApprovals.CheckAndRecord(approvalID)
+
+	// Broadcast to clients when the approval was resolved locally on the Node or
+	// through a pass-through decision (avoid duplicate broadcast when Hub already
+	// arbitrated and broadcast in handleApprovalDecision).
+	if wasPending || !alreadyResolved || requester != nil {
+		seen := make(map[string]*Peer)
+		if wasPending {
+			for id, p := range pending.recipients {
+				if p != peer {
+					seen[id] = p
+				}
+			}
+		}
+		if sessionID != "" {
+			key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+			for id, p := range h.subs[key] {
+				if p != peer {
+					seen[id] = p
+				}
+			}
+		}
+		if requester != nil {
+			seen[requester.id] = requester
+		}
+		for _, p := range seen {
+			broadcastPeers = append(broadcastPeers, p)
+		}
+	}
+	h.mu.Unlock()
+
+	if statsChanged {
+		h.notifyStats()
+	}
+
+	if len(broadcastPeers) == 0 {
+		return
+	}
+
+	payload.ApprovalID = approvalID
+	payload.NodeID = nodeID
+	payload.SessionID = sessionID
+	if payload.ResolvedAt.IsZero() {
+		payload.ResolvedAt = now
+	}
+	resolvedEnv, err := protocol.NewEnvelope(protocol.TypeApprovalResolved, payload)
 	if err == nil {
 		resolvedEnv.NodeID = nodeID
 		for _, target := range broadcastPeers {

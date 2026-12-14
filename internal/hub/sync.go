@@ -104,6 +104,19 @@ func newIdempotencyWindow(capacity int) *idempotencyWindow {
 	}
 }
 
+// Contains reports whether key is currently recorded in the deduplication window.
+func (w *idempotencyWindow) Contains(key string) bool {
+	if w == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return false
+	}
+	_, exists := w.seen[trimmed]
+	return exists
+}
+
 // CheckAndRecord returns true when key is fresh and records it; returns false for duplicates.
 func (w *idempotencyWindow) CheckAndRecord(key string) bool {
 	trimmed := strings.TrimSpace(key)

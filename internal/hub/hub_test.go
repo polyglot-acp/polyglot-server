@@ -983,3 +983,336 @@ func TestHubSessionSwitchProviderForwarding(t *testing.T) {
 		t.Fatalf("error correlationId = %q, want %q", errReply.CorrelationID, badEnv.ID)
 	}
 }
+
+func TestSnapshotHydratesPendingApprovalsForRemoteDecision(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("MacBook", auth.RoleDual)
+	devB, clientB := th.pairAndDial("Web Client", auth.RoleClient)
+
+	registerNode(t, nodeA, "node-mac", "MacBook", nil)
+
+	// Client B subscribes to a session whose approval already existed before subscribe
+	// (Hub never saw an earlier approval.requested).
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-mac",
+		SessionID: "sess-push",
+	})
+	subEnv.NodeID = "node-mac"
+	writeEnvelope(t, clientB, subEnv)
+	_ = readUntilType(t, clientB, protocol.TypeAck)
+	_ = readUntilType(t, nodeA, protocol.TypeSessionSubscribe)
+
+	// Node sends session.snapshot carrying pendingApprovals.
+	cmdPreview := "git push origin main"
+	snapEnv, err := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
+		"header": map[string]any{
+			"id":     "sess-push",
+			"nodeId": "node-mac",
+			"status": "needs_permission",
+		},
+		"seq":     7,
+		"entries": []any{},
+		"pendingApprovals": []protocol.ApprovalRequestPayload{
+			{
+				ApprovalID: "appr-snap-1",
+				NodeID:     "node-mac",
+				SessionID:  "sess-push",
+				Kind:       "permission",
+				ReceivedAt: time.Now().UTC(),
+				Permission: &protocol.PendingPermissionPayload{
+					CommandPreview: &cmdPreview,
+					Options: []protocol.PermissionOption{
+						{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"},
+						{OptionID: "reject_once", Name: "Deny", Kind: "reject_once"},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(session.snapshot): %v", err)
+	}
+	snapEnv.NodeID = "node-mac"
+	writeEnvelope(t, nodeA, snapEnv)
+
+	_ = readUntilType(t, clientB, protocol.TypeSessionSnapshot)
+	if th.hub.PendingApprovalCount() != 1 {
+		t.Fatalf("PendingApprovalCount() after snapshot = %d, want 1", th.hub.PendingApprovalCount())
+	}
+
+	// Client B decides the snapshot-hydrated approval.
+	decEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalDecide, protocol.ApprovalDecisionPayload{
+		ApprovalID: "appr-snap-1",
+		NodeID:     "node-mac",
+		SessionID:  "sess-push",
+		Outcome: protocol.ApprovalOutcome{
+			Kind:     "permission_selected",
+			OptionID: "allow_once",
+		},
+	})
+	decEnv.NodeID = "node-mac"
+	writeEnvelope(t, clientB, decEnv)
+
+	// Node receives approval.decide and Client B receives approval.resolved.
+	nodeDecEnv := readUntilType(t, nodeA, protocol.TypeApprovalDecide)
+	nodeDec, err := protocol.DecodePayload[protocol.ApprovalDecisionPayload](nodeDecEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload(approval.decide): %v", err)
+	}
+	if nodeDec.ApprovalID != "appr-snap-1" || nodeDec.DecidedByDeviceID != devB.ID || nodeDec.Outcome.OptionID != "allow_once" {
+		t.Fatalf("unexpected node decision: %+v", nodeDec)
+	}
+
+	resolvedEnv := readUntilType(t, clientB, protocol.TypeApprovalResolved)
+	resolved, err := protocol.DecodePayload[protocol.ApprovalResolvedPayload](resolvedEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload(approval.resolved): %v", err)
+	}
+	if resolved.ApprovalID != "appr-snap-1" || resolved.Outcome.OptionID != "allow_once" {
+		t.Fatalf("unexpected resolved payload: %+v", resolved)
+	}
+	if th.hub.PendingApprovalCount() != 0 {
+		t.Fatalf("PendingApprovalCount() after decide = %d, want 0", th.hub.PendingApprovalCount())
+	}
+
+	// Duplicate decision for the already-resolved approval must fail cleanly at Hub.
+	dupEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalDecide, protocol.ApprovalDecisionPayload{
+		ApprovalID: "appr-snap-1",
+		NodeID:     "node-mac",
+		SessionID:  "sess-push",
+		Outcome:    protocol.ApprovalOutcome{Kind: "permission_selected", OptionID: "allow_once"},
+	})
+	dupEnv.NodeID = "node-mac"
+	writeEnvelope(t, clientB, dupEnv)
+	errEnv := readUntilType(t, clientB, protocol.TypeError)
+	errPayload, _ := protocol.DecodePayload[protocol.ErrorPayload](errEnv)
+	if errPayload.Code != "approval_already_resolved" {
+		t.Fatalf("duplicate decision error code = %q, want approval_already_resolved", errPayload.Code)
+	}
+}
+
+func TestNodeLocalApprovalResolvedBroadcastsAndClearsHub(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("MacBook", auth.RoleDual)
+	_, clientB := th.pairAndDial("Windows Client", auth.RoleClient)
+
+	registerNode(t, nodeA, "node-local-res", "MacBook", nil)
+
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-local-res",
+		SessionID: "sess-local",
+	})
+	subEnv.NodeID = "node-local-res"
+	writeEnvelope(t, clientB, subEnv)
+	_ = readUntilType(t, clientB, protocol.TypeAck)
+	_ = readUntilType(t, nodeA, protocol.TypeSessionSubscribe)
+
+	reqEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalRequested, protocol.ApprovalRequestPayload{
+		ApprovalID: "appr-local-1",
+		NodeID:     "node-local-res",
+		SessionID:  "sess-local",
+		Kind:       "permission",
+		ReceivedAt: time.Now().UTC(),
+	})
+	reqEnv.NodeID = "node-local-res"
+	writeEnvelope(t, nodeA, reqEnv)
+	_ = readUntilType(t, clientB, protocol.TypeApprovalRequested)
+
+	// User resolves the approval directly on MacBook -> Node emits approval.resolved.
+	resEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalResolved, protocol.ApprovalResolvedPayload{
+		ApprovalID: "appr-local-1",
+		NodeID:     "node-local-res",
+		SessionID:  "sess-local",
+		ResolvedAt: time.Now().UTC(),
+		Outcome:    protocol.ApprovalOutcome{Kind: "permission_selected", OptionID: "allow_once"},
+	})
+	resEnv.NodeID = "node-local-res"
+	writeEnvelope(t, nodeA, resEnv)
+
+	clientRes := readUntilType(t, clientB, protocol.TypeApprovalResolved)
+	p, err := protocol.DecodePayload[protocol.ApprovalResolvedPayload](clientRes)
+	if err != nil {
+		t.Fatalf("DecodePayload(approval.resolved): %v", err)
+	}
+	if p.ApprovalID != "appr-local-1" || p.Outcome.OptionID != "allow_once" {
+		t.Fatalf("unexpected broadcast approval.resolved: %+v", p)
+	}
+	if th.hub.PendingApprovalCount() != 0 {
+		t.Fatalf("PendingApprovalCount() = %d, want 0", th.hub.PendingApprovalCount())
+	}
+
+	// Node must NOT receive an unsupported_type error.
+	noErrCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	var unexpected protocol.Envelope
+	if err := wsjson.Read(noErrCtx, nodeA, &unexpected); err == nil {
+		t.Fatalf("expected no error frame to nodeA, got: %+v", unexpected)
+	}
+}
+
+func TestApprovalDecisionPassthroughFallbackAfterHubColdStart(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeA := th.pairAndDial("MacBook", auth.RoleDual)
+	_, clientB := th.pairAndDial("Web Client", auth.RoleClient)
+
+	registerNode(t, nodeA, "node-cold", "MacBook", nil)
+
+	// Client sends approval.decide for an approval Hub hasn't cached (e.g. Hub restarted).
+	decEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalDecide, protocol.ApprovalDecisionPayload{
+		ApprovalID: "appr-cold-1",
+		NodeID:     "node-cold",
+		SessionID:  "sess-cold",
+		Outcome:    protocol.ApprovalOutcome{Kind: "permission_selected", OptionID: "allow_once"},
+	})
+	decEnv.NodeID = "node-cold"
+	writeEnvelope(t, clientB, decEnv)
+
+	// Hub delegates to online owning Node.
+	fwd := readUntilType(t, nodeA, protocol.TypeApprovalDecide)
+	if fwd.CorrelationID != decEnv.ID {
+		t.Fatalf("forwarded correlationId = %q, want %q", fwd.CorrelationID, decEnv.ID)
+	}
+
+	// Node resolves and emits approval.resolved with matching correlationId.
+	resEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalResolved, protocol.ApprovalResolvedPayload{
+		ApprovalID: "appr-cold-1",
+		NodeID:     "node-cold",
+		SessionID:  "sess-cold",
+		ResolvedAt: time.Now().UTC(),
+		Outcome:    protocol.ApprovalOutcome{Kind: "permission_selected", OptionID: "allow_once"},
+	})
+	resEnv.NodeID = "node-cold"
+	resEnv.CorrelationID = fwd.CorrelationID
+	writeEnvelope(t, nodeA, resEnv)
+
+	got := readUntilType(t, clientB, protocol.TypeApprovalResolved)
+	p, err := protocol.DecodePayload[protocol.ApprovalResolvedPayload](got)
+	if err != nil {
+		t.Fatalf("DecodePayload(approval.resolved): %v", err)
+	}
+	if p.ApprovalID != "appr-cold-1" {
+		t.Fatalf("unexpected approvalId: %q", p.ApprovalID)
+	}
+}
+
+func TestPromptQueueControlAndElicitationApprovalForwarding(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("MacBook", auth.RoleDual)
+	_, clientWS := th.pairAndDial("Windows Client", auth.RoleClient)
+
+	registerNode(t, nodeWS, "node-q", "MacBook", nil)
+
+	// 1. prompt.queue.control forwards correlated RPC to target node and relays ack back.
+	itemID := "q_42"
+	qEnv, err := protocol.NewEnvelope(protocol.TypePromptQueueControl, protocol.PromptQueueControlPayload{
+		NodeID:    "node-q",
+		SessionID: "sess-q",
+		Action:    "promote",
+		ItemID:    &itemID,
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(prompt.queue.control): %v", err)
+	}
+	qEnv.NodeID = "node-q"
+	writeEnvelope(t, clientWS, qEnv)
+
+	fwd := readUntilType(t, nodeWS, protocol.TypePromptQueueControl)
+	if fwd.CorrelationID != qEnv.ID {
+		t.Fatalf("forwarded correlationId = %q, want %q", fwd.CorrelationID, qEnv.ID)
+	}
+	fwdPayload, err := protocol.DecodePayload[protocol.PromptQueueControlPayload](fwd)
+	if err != nil {
+		t.Fatalf("DecodePayload(prompt.queue.control): %v", err)
+	}
+	if fwdPayload.SessionID != "sess-q" || fwdPayload.Action != "promote" || fwdPayload.ItemID == nil || *fwdPayload.ItemID != "q_42" {
+		t.Fatalf("unexpected forwarded prompt.queue.control payload: %+v", fwdPayload)
+	}
+
+	ackEnv := protocol.NewAckEnvelope(fwd.CorrelationID, "node-q", "queue_updated")
+	writeEnvelope(t, nodeWS, ackEnv)
+	gotAck := readUntilType(t, clientWS, protocol.TypeAck)
+	if gotAck.CorrelationID != qEnv.ID {
+		t.Fatalf("ack correlationId = %q, want %q", gotAck.CorrelationID, qEnv.ID)
+	}
+
+	// Missing action must return invalid_payload directly to caller.
+	badEnv, _ := protocol.NewEnvelope(protocol.TypePromptQueueControl, protocol.PromptQueueControlPayload{
+		NodeID:    "node-q",
+		SessionID: "sess-q",
+	})
+	writeEnvelope(t, clientWS, badEnv)
+	errReply := readUntilType(t, clientWS, protocol.TypeError)
+	if errReply.CorrelationID != badEnv.ID {
+		t.Fatalf("error correlationId = %q, want %q", errReply.CorrelationID, badEnv.ID)
+	}
+
+	// 2. Question (elicitation) approval hydrated from snapshot preserves content on approval.decide.
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-q",
+		SessionID: "sess-q",
+	})
+	subEnv.NodeID = "node-q"
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+	snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
+		"header":  map[string]any{"id": "sess-q", "nodeId": "node-q", "status": "needs_permission"},
+		"seq":     2,
+		"entries": []any{},
+		"pendingApprovals": []map[string]any{
+			{
+				"approvalId": "appr-q-1",
+				"nodeId":     "node-q",
+				"sessionId":  "sess-q",
+				"kind":       "question",
+				"receivedAt": time.Now().UTC().Format(time.RFC3339),
+				"question": map[string]any{
+					"mode":    "form",
+					"message": "Choose deploy target",
+				},
+			},
+		},
+	})
+	snapEnv.NodeID = "node-q"
+	writeEnvelope(t, nodeWS, snapEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeSessionSnapshot)
+
+	decEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalDecide, protocol.ApprovalDecisionPayload{
+		ApprovalID: "appr-q-1",
+		NodeID:     "node-q",
+		SessionID:  "sess-q",
+		Outcome: protocol.ApprovalOutcome{
+			Kind:    "elicitation_accept",
+			Content: map[string]any{"env": "prod"},
+		},
+	})
+	decEnv.NodeID = "node-q"
+	writeEnvelope(t, clientWS, decEnv)
+
+	nodeDec := readUntilType(t, nodeWS, protocol.TypeApprovalDecide)
+	decPayload, err := protocol.DecodePayload[protocol.ApprovalDecisionPayload](nodeDec)
+	if err != nil {
+		t.Fatalf("DecodePayload(approval.decide): %v", err)
+	}
+	if decPayload.Outcome.Kind != "elicitation_accept" || decPayload.Outcome.Content["env"] != "prod" {
+		t.Fatalf("unexpected elicitation decision forwarded to node: %+v", decPayload.Outcome)
+	}
+
+	clientRes := readUntilType(t, clientWS, protocol.TypeApprovalResolved)
+	resPayload, err := protocol.DecodePayload[protocol.ApprovalResolvedPayload](clientRes)
+	if err != nil {
+		t.Fatalf("DecodePayload(approval.resolved): %v", err)
+	}
+	if resPayload.ApprovalID != "appr-q-1" || resPayload.Outcome.Kind != "elicitation_accept" || resPayload.Outcome.Content["env"] != "prod" {
+		t.Fatalf("unexpected elicitation resolved broadcast: %+v", resPayload)
+	}
+}
