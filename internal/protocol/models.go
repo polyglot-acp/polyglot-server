@@ -286,14 +286,19 @@ type NodeCapabilities struct {
 
 // AgentDescriptor mirrors AgentDescriptor in hub-protocol-v1.schema.json.
 type AgentDescriptor struct {
-	ID           string  `json:"id"`
-	Name         string  `json:"name"`
-	ProviderKind string  `json:"providerKind"`
-	IsBuiltIn    bool    `json:"isBuiltIn,omitempty"`
-	Installed    bool    `json:"installed"`
-	Version      *string `json:"version,omitempty"`
-	AuthStatus   string  `json:"authStatus"`
-	TierLabel    *string `json:"tierLabel,omitempty"`
+	ID                        string                       `json:"id"`
+	Name                      string                       `json:"name"`
+	ProviderKind              string                       `json:"providerKind"`
+	IsBuiltIn                 bool                         `json:"isBuiltIn,omitempty"`
+	Installed                 bool                         `json:"installed"`
+	Version                   *string                      `json:"version,omitempty"`
+	AuthStatus                string                       `json:"authStatus"`
+	TierLabel                 *string                      `json:"tierLabel,omitempty"`
+	SupportsSubscriptionQuota bool                         `json:"supportsSubscriptionQuota,omitempty"`
+	SupportsNativeSteer       bool                         `json:"supportsNativeSteer,omitempty"`
+	ConfigOptions             []json.RawMessage            `json:"configOptions,omitempty"`
+	AvailableCommands         []json.RawMessage            `json:"availableCommands,omitempty"`
+	ModelConfigOptions        map[string][]json.RawMessage `json:"modelConfigOptions,omitempty"`
 }
 
 // NodeInfo is the live presence snapshot exposed by GET /v1/nodes.

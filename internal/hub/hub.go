@@ -196,7 +196,25 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 	peerID := fmt.Sprintf("peer_%d", h.peerSeq.Add(1))
 	peer := newPeer(peerID, device, transport, cancel, h.writeTimeout)
 
+	var initPresence *protocol.Envelope
+	var initInventories []protocol.Envelope
+
 	h.mu.Lock()
+	if len(h.nodes) > 0 {
+		pEnv := h.buildPresenceEnvelopeLocked()
+		initPresence = &pEnv
+		nodeIDs := make([]string, 0, len(h.nodes))
+		for id := range h.nodes {
+			nodeIDs = append(nodeIDs, id)
+		}
+		sort.Strings(nodeIDs)
+		initInventories = make([]protocol.Envelope, 0, len(nodeIDs))
+		for _, id := range nodeIDs {
+			if inv, ok := h.buildInventoryEnvelopeLocked(h.nodes[id]); ok {
+				initInventories = append(initInventories, inv)
+			}
+		}
+	}
 	h.peers[peer.id] = peer
 	h.mu.Unlock()
 	h.notifyStats()
@@ -213,6 +231,15 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 		defer close(keepaliveDone)
 		peer.keepaliveLoop(connCtx, h.keepaliveInterval, h.keepaliveTimeout)
 	}()
+
+	// Enqueue the linearizable initial snapshot captured at peer registration time
+	// so newly connected / reconnected clients recover missed updates with zero duplicates.
+	if initPresence != nil {
+		peer.SendDelta(*initPresence)
+		for _, inv := range initInventories {
+			peer.SendDelta(inv)
+		}
+	}
 
 	defer func() {
 		nodeID := peer.NodeID()
@@ -434,6 +461,10 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 		replacedPeer = existing.peer
 	}
 
+	totalCount := len(sessions)
+	if payload.TotalSessionCount != nil && *payload.TotalSessionCount > totalCount {
+		totalCount = *payload.TotalSessionCount
+	}
 	info := protocol.NodeInfo{
 		NodeID:               nodeID,
 		DeviceID:             peer.device.ID,
@@ -451,19 +482,23 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 		LastSeenAt:           now,
 		ActiveWorkspacePath:  payload.ActiveWorkspacePath,
 		ActiveSessionID:      payload.ActiveSessionID,
-		ActiveSessionCount:   len(sessions),
+		ActiveSessionCount:   totalCount,
+		TotalSessionCount:    totalCount,
+		HasMoreSessions:      payload.HasMoreSessions || totalCount > len(sessions),
 		RunningSessionCount:  countRunningSessions(sessions),
 		PendingApprovalCount: h.countNodeApprovalsLocked(nodeID),
 		Projects:             projects,
 		Sessions:             sessions,
 	}
-	h.nodes[nodeID] = &nodeEntry{
+	registeredEntry := &nodeEntry{
 		peer: peer,
 		info: info,
 	}
+	h.nodes[nodeID] = registeredEntry
 	peer.setNodeID(nodeID)
 
 	presenceEnv = h.buildPresenceEnvelopeLocked()
+	inventoryEnv, hasInventory := h.buildInventoryEnvelopeLocked(registeredEntry)
 	for _, other := range h.peers {
 		if other != peer {
 			broadcastTargets = append(broadcastTargets, other)
@@ -478,6 +513,9 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "registered"))
 	for _, target := range broadcastTargets {
 		target.SendDelta(presenceEnv)
+		if hasInventory {
+			target.SendDelta(inventoryEnv)
+		}
 	}
 	h.notifyStats()
 	h.logger.Info("hub node registered", "nodeId", nodeID, "deviceId", peer.device.ID, "kind", kind)
@@ -1886,6 +1924,35 @@ func (h *Hub) buildPresenceEnvelopeLocked() protocol.Envelope {
 		Nodes: entries,
 	})
 	return env
+}
+
+func (h *Hub) buildInventoryEnvelopeLocked(entry *nodeEntry) (protocol.Envelope, bool) {
+	if entry == nil {
+		return protocol.Envelope{}, false
+	}
+	if len(entry.info.Projects) == 0 && len(entry.info.Sessions) == 0 && len(entry.info.Agents) == 0 {
+		return protocol.Envelope{}, false
+	}
+	totalCount := entry.info.TotalSessionCount
+	if totalCount < len(entry.info.Sessions) {
+		totalCount = len(entry.info.Sessions)
+	}
+	payload := protocol.NodeInventoryPayload{
+		NodeID:              entry.info.NodeID,
+		ActiveWorkspacePath: entry.info.ActiveWorkspacePath,
+		ActiveSessionID:     entry.info.ActiveSessionID,
+		Projects:            nonNilSlice(entry.info.Projects),
+		Sessions:            nonNilSlice(entry.info.Sessions),
+		TotalSessionCount:   &totalCount,
+		HasMoreSessions:     entry.info.HasMoreSessions,
+		Agents:              cloneSlice(entry.info.Agents),
+	}
+	env, err := protocol.NewEnvelope(protocol.TypeNodeInventory, payload)
+	if err != nil {
+		return protocol.Envelope{}, false
+	}
+	env.NodeID = entry.info.NodeID
+	return env, true
 }
 
 func stampSessionNodeID(nodeID string, in []protocol.SessionSummary) []protocol.SessionSummary {

@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
@@ -100,6 +101,8 @@ func TestHubPaginationRPCRelayAndInventoryCounts(t *testing.T) {
 	registerNode(t, nodeWS, "node-page", "Node Pager", []protocol.SessionSummary{
 		{ID: "sess-a", Title: "Recent A", WorkspacePath: "/repo", AgentID: "agy", Status: "idle"},
 	})
+	// Registration immediately fans out the node's initial inventory snapshot.
+	_ = readUntilType(t, clientWS, protocol.TypeNodeInventory)
 
 	// 1. Node publishes capped node.inventory with totalSessionCount=120, hasMoreSessions=true.
 	total := 120
@@ -194,5 +197,86 @@ func TestHubPaginationRPCRelayAndInventoryCounts(t *testing.T) {
 	clientListAck := readUntilType(t, clientWS, protocol.TypeAck)
 	if clientListAck.CorrelationID != listReq.ID {
 		t.Fatalf("client list ack corr=%q, want %q", clientListAck.CorrelationID, listReq.ID)
+	}
+}
+
+func TestHubInitialPushAndSessionCreatePreferences(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Node Caps", auth.RoleNode)
+	_, earlyClientWS := th.pairAndDial("Early Client", auth.RoleClient)
+
+	modelOpt := json.RawMessage(`{"id":"model","name":"Model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}`)
+	thoughtOpt := json.RawMessage(`{"id":"thought_level","name":"Effort","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}`)
+
+	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+		NodeID: "node-caps",
+		Name:   "MacBook Pro",
+		Kind:   "desktop",
+		Agents: []protocol.AgentDescriptor{
+			{
+				ID:           "agy",
+				Name:         "Antigravity",
+				ProviderKind: "antigravity",
+				Installed:    true,
+				AuthStatus:   "signed_in",
+				ConfigOptions: []json.RawMessage{
+					modelOpt,
+					thoughtOpt,
+				},
+				ModelConfigOptions: map[string][]json.RawMessage{
+					"gemini-4-neon": {thoughtOpt},
+				},
+			},
+		},
+		Projects: []protocol.ProjectSummary{},
+		Sessions: []protocol.SessionSummary{},
+	})
+	regEnv.NodeID = "node-caps"
+	writeEnvelope(t, nodeWS, regEnv)
+	_ = readUntilType(t, nodeWS, protocol.TypeAck)
+
+	// 1. Early connected client receives node.inventory automatically on node.register.
+	earlyInvEnv := readUntilType(t, earlyClientWS, protocol.TypeNodeInventory)
+	earlyInv, err := protocol.DecodePayload[protocol.NodeInventoryPayload](earlyInvEnv)
+	if err != nil || len(earlyInv.Agents) != 1 || len(earlyInv.Agents[0].ConfigOptions) != 2 || len(earlyInv.Agents[0].ModelConfigOptions["gemini-4-neon"]) != 1 {
+		t.Fatalf("early client did not receive agent configOptions on register: %+v err=%v", earlyInv, err)
+	}
+
+	// 2. Late/reconnecting client receives node.presence + node.inventory immediately upon connect.
+	_, lateClientWS := th.pairAndDial("Late Client", auth.RoleClient)
+	latePresence := readUntilType(t, lateClientWS, protocol.TypeNodePresence)
+	if latePresence.Type != protocol.TypeNodePresence {
+		t.Fatalf("expected initial node.presence, got %q", latePresence.Type)
+	}
+	lateInvEnv := readUntilType(t, lateClientWS, protocol.TypeNodeInventory)
+	lateInv, err := protocol.DecodePayload[protocol.NodeInventoryPayload](lateInvEnv)
+	if err != nil || lateInv.NodeID != "node-caps" || len(lateInv.Agents) != 1 || len(lateInv.Agents[0].ConfigOptions) != 2 {
+		t.Fatalf("late client did not receive cached node.inventory on connect: %+v err=%v", lateInv, err)
+	}
+
+	// 3. session.create forwards modelId / thoughtLevel / modeId intact to the node.
+	agentID := "agy"
+	modelID := "gemini-4-neon"
+	thought := "high"
+	modeID := "bypass-permissions"
+	createEnv, _ := protocol.NewEnvelope(protocol.TypeSessionCreate, protocol.SessionCreatePayload{
+		NodeID:       "node-caps",
+		AgentID:      &agentID,
+		ModelID:      &modelID,
+		ThoughtLevel: &thought,
+		ModeID:       &modeID,
+	})
+	createEnv.NodeID = "node-caps"
+	writeEnvelope(t, lateClientWS, createEnv)
+
+	nodeCreateEnv := readUntilType(t, nodeWS, protocol.TypeSessionCreate)
+	nodeCreate, err := protocol.DecodePayload[protocol.SessionCreatePayload](nodeCreateEnv)
+	if err != nil ||
+		nodeCreate.ModelID == nil || *nodeCreate.ModelID != "gemini-4-neon" ||
+		nodeCreate.ThoughtLevel == nil || *nodeCreate.ThoughtLevel != "high" ||
+		nodeCreate.ModeID == nil || *nodeCreate.ModeID != "bypass-permissions" {
+		t.Fatalf("session.create preferences not forwarded intact: %+v err=%v", nodeCreate, err)
 	}
 }

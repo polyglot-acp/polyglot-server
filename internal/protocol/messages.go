@@ -37,6 +37,8 @@ type NodeRegisterPayload struct {
 	ActiveSessionID     *string           `json:"activeSessionId,omitempty"`
 	Projects            []ProjectSummary  `json:"projects,omitempty"`
 	Sessions            []SessionSummary  `json:"sessions,omitempty"`
+	TotalSessionCount   *int              `json:"totalSessionCount,omitempty"`
+	HasMoreSessions     bool              `json:"hasMoreSessions,omitempty"`
 }
 
 // NodeHeartbeatPayload mirrors NodeHeartbeat in hub-protocol-v1.schema.json.
@@ -119,6 +121,9 @@ type SessionCreatePayload struct {
 	WorkspacePath         *string `json:"workspacePath,omitempty"`
 	AgentID               *string `json:"agentId,omitempty"`
 	Title                 *string `json:"title,omitempty"`
+	ModelID               *string `json:"modelId,omitempty"`
+	ThoughtLevel          *string `json:"thoughtLevel,omitempty"`
+	ModeID                *string `json:"modeId,omitempty"`
 	Select                bool    `json:"select,omitempty"`
 	CreateFolderIfMissing bool    `json:"createFolderIfMissing,omitempty"`
 }
