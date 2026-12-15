@@ -163,6 +163,9 @@ type TranscriptDeltaOp struct {
 	ActivityState       string           `json:"activityState,omitempty"`
 	Entries             []PlanEntry      `json:"entries,omitempty"`
 	TerminalOutputDelta string           `json:"terminalOutputDelta,omitempty"`
+	Phase               string           `json:"phase,omitempty"`
+	BufferedPrompts     json.RawMessage  `json:"bufferedPrompts,omitempty"`
+	Tasks               json.RawMessage  `json:"tasks,omitempty"`
 	Raw                 json.RawMessage  `json:"-"`
 }
 
@@ -183,23 +186,24 @@ type SessionPromptPayload struct {
 	Prompt           string               `json:"prompt"`
 	Attachments      []ComposerAttachment `json:"attachments,omitempty"`
 	WorkflowModeName *string              `json:"workflowModeName,omitempty"`
-	DispatchMode     string               `json:"dispatchMode,omitempty"` // "normal" | "steer" | "enqueue"
-	ClientMessageID  string               `json:"clientMessageId,omitempty"`
-	SenderDeviceID   string               `json:"senderDeviceId,omitempty"`
-	SenderDeviceName string               `json:"senderDeviceName,omitempty"`
+	DispatchMode           string               `json:"dispatchMode,omitempty"` // "normal" | "steer" | "enqueue"
+	ClientMessageID        string               `json:"clientMessageId,omitempty"`
+	SenderDeviceID         string               `json:"senderDeviceId,omitempty"`
+	SenderDeviceName       string               `json:"senderDeviceName,omitempty"`
+	ConfigOverrides        map[string]string    `json:"configOverrides,omitempty"`
+	RestoreConfigAfterTurn map[string]string    `json:"restoreConfigAfterTurn,omitempty"`
+	ForceInterrupt         bool                 `json:"forceInterrupt,omitempty"`
 }
 
 // PromptQueueControlPayload mirrors PromptQueueControlRequest in acpd-core (`prompt.queue.control`).
 type PromptQueueControlPayload struct {
 	NodeID           string            `json:"nodeId,omitempty"`
 	SessionID        string            `json:"sessionId"`
-	Action           string            `json:"action"` // "update" | "remove" | "reorder" | "clear" | "pause" | "resume" | "promote"
+	Action           string            `json:"action"` // "update" | "remove" | "clear" | "pause" | "resume"
 	ItemID           *string           `json:"itemId,omitempty"`
 	Text             *string           `json:"text,omitempty"`
 	Blocks           []json.RawMessage `json:"blocks,omitempty"`
 	WorkflowModeName *string           `json:"workflowModeName,omitempty"`
-	OldIndex         *int              `json:"oldIndex,omitempty"`
-	NewIndex         *int              `json:"newIndex,omitempty"`
 	PauseReason      *string           `json:"pauseReason,omitempty"`
 }
 

@@ -1215,7 +1215,7 @@ func TestPromptQueueControlAndElicitationApprovalForwarding(t *testing.T) {
 	qEnv, err := protocol.NewEnvelope(protocol.TypePromptQueueControl, protocol.PromptQueueControlPayload{
 		NodeID:    "node-q",
 		SessionID: "sess-q",
-		Action:    "promote",
+		Action:    "remove",
 		ItemID:    &itemID,
 	})
 	if err != nil {
@@ -1232,7 +1232,7 @@ func TestPromptQueueControlAndElicitationApprovalForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodePayload(prompt.queue.control): %v", err)
 	}
-	if fwdPayload.SessionID != "sess-q" || fwdPayload.Action != "promote" || fwdPayload.ItemID == nil || *fwdPayload.ItemID != "q_42" {
+	if fwdPayload.SessionID != "sess-q" || fwdPayload.Action != "remove" || fwdPayload.ItemID == nil || *fwdPayload.ItemID != "q_42" {
 		t.Fatalf("unexpected forwarded prompt.queue.control payload: %+v", fwdPayload)
 	}
 
