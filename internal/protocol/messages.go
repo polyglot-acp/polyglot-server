@@ -312,6 +312,44 @@ type NodeFileWritePayload struct {
 	Text          string  `json:"text"`
 }
 
+// NodeFileTransferInitPayload mirrors NodeFileTransferInitRequest in hub-protocol-v1.schema.json.
+type NodeFileTransferInitPayload struct {
+	NodeID             string  `json:"nodeId,omitempty"`
+	TransferID         string  `json:"transferId"`
+	Direction          string  `json:"direction,omitempty"`
+	SessionID          *string `json:"sessionId,omitempty"`
+	WorkspacePath      *string `json:"workspacePath,omitempty"`
+	Filename           string  `json:"filename"`
+	MimeType           *string `json:"mimeType,omitempty"`
+	ByteSize           uint64  `json:"byteSize"`
+	SHA256             *string `json:"sha256,omitempty"`
+	TargetScope        string  `json:"targetScope,omitempty"`
+	PreferredTransport string  `json:"preferredTransport,omitempty"`
+}
+
+// NodeFileTransferChunkPayload mirrors NodeFileTransferChunkRequest in hub-protocol-v1.schema.json.
+type NodeFileTransferChunkPayload struct {
+	NodeID     string `json:"nodeId,omitempty"`
+	TransferID string `json:"transferId"`
+	Offset     uint64 `json:"offset"`
+	DataBase64 string `json:"dataBase64"`
+	IsLast     *bool  `json:"isLast,omitempty"`
+}
+
+// NodeFileTransferCommitPayload mirrors NodeFileTransferCommitRequest in hub-protocol-v1.schema.json.
+type NodeFileTransferCommitPayload struct {
+	NodeID     string  `json:"nodeId,omitempty"`
+	TransferID string  `json:"transferId"`
+	SHA256     *string `json:"sha256,omitempty"`
+}
+
+// NodeFileTransferAbortPayload mirrors NodeFileTransferAbortRequest in hub-protocol-v1.schema.json.
+type NodeFileTransferAbortPayload struct {
+	NodeID     string  `json:"nodeId,omitempty"`
+	TransferID string  `json:"transferId"`
+	Reason     *string `json:"reason,omitempty"`
+}
+
 // NodeMcpCallPayload mirrors NodeMcpCallRequest in hub-protocol-v1.schema.json.
 type NodeMcpCallPayload struct {
 	NodeID          string         `json:"nodeId,omitempty"`

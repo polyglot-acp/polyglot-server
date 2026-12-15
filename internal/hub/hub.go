@@ -128,6 +128,7 @@ type Hub struct {
 	approvals         map[string]*pendingApproval
 	resolvedApprovals *idempotencyWindow
 	pendingRequests   map[string]*Peer
+	pendingHTTPRPC    map[string]*pendingHTTPRPCWaiter
 	deltaCache        map[sessionKey]*deltaRing
 	unsubscribedNodes map[sessionKey]struct{}
 	promptIdempotency *idempotencyWindow
@@ -151,6 +152,7 @@ func New(opts ...Option) *Hub {
 		approvals:          make(map[string]*pendingApproval),
 		resolvedApprovals:  newIdempotencyWindow(defaultIdempotencyCap),
 		pendingRequests:    make(map[string]*Peer),
+		pendingHTTPRPC:     make(map[string]*pendingHTTPRPCWaiter),
 		deltaCache:         make(map[sessionKey]*deltaRing),
 		unsubscribedNodes:  make(map[sessionKey]struct{}),
 		promptIdempotency:  newIdempotencyWindow(defaultIdempotencyCap),
@@ -394,6 +396,14 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleNodeFileRead(peer, env)
 	case protocol.TypeNodeFileWrite:
 		h.handleNodeFileWrite(peer, env)
+	case protocol.TypeNodeFileTransferInit:
+		h.handleNodeFileTransferInit(peer, env)
+	case protocol.TypeNodeFileTransferChunk:
+		h.handleNodeFileTransferChunk(peer, env)
+	case protocol.TypeNodeFileTransferCommit:
+		h.handleNodeFileTransferCommit(peer, env)
+	case protocol.TypeNodeFileTransferAbort:
+		h.handleNodeFileTransferAbort(peer, env)
 	case protocol.TypeNodeMcpCall:
 		h.handleNodeMcpCall(peer, env)
 	case protocol.TypeSessionSubscribe:
@@ -922,7 +932,26 @@ func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {
 	if ok {
 		delete(h.pendingRequests, corr)
 	}
+	var httpWaiter *pendingHTTPRPCWaiter
+	if !ok {
+		httpWaiter = h.pendingHTTPRPC[corr]
+		if httpWaiter != nil {
+			delete(h.pendingHTTPRPC, corr)
+		}
+	}
 	h.mu.Unlock()
+	if httpWaiter != nil {
+		out := env
+		out.Version = protocol.ProtocolVersion
+		if out.NodeID == "" {
+			out.NodeID = peer.NodeID()
+		}
+		select {
+		case httpWaiter.ch <- out:
+		default:
+		}
+		return
+	}
 	if !ok || target == nil || target == peer {
 		return
 	}
@@ -1873,6 +1902,21 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 					}
 				}
 				delete(h.subs, key)
+			}
+
+			// Wake any HTTP-bridged RPC waiters targeting the disconnected Node so
+			// in-flight chunk uploads fail fast instead of hanging until timeout.
+			for reqID, waiter := range h.pendingHTTPRPC {
+				if waiter.nodeID != nodeID {
+					continue
+				}
+				delete(h.pendingHTTPRPC, reqID)
+				errEnv := protocol.NewErrorEnvelope(reqID, "node_offline", fmt.Sprintf("node %q disconnected", nodeID))
+				errEnv.NodeID = nodeID
+				select {
+				case waiter.ch <- errEnv:
+				default:
+				}
 			}
 
 			// Drop cached delta rings belonging to the disconnected Node.

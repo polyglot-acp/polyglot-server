@@ -524,4 +524,53 @@ func TestGoldenHubFixturesRoundTripWithoutDroppingFields(t *testing.T) {
 	if inv.NodeID != "node-desktop-1" || len(inv.Sessions) != 1 {
 		t.Fatalf("unexpected node inventory payload: %+v", inv)
 	}
+
+	// 7. node.file.transfer.{init,chunk,commit,abort} round-trip decode.
+	var xferInitEnv Envelope
+	if err := json.Unmarshal(cases["node_file_transfer_init"], &xferInitEnv); err != nil {
+		t.Fatalf("unmarshal node_file_transfer_init envelope: %v", err)
+	}
+	var xferInit NodeFileTransferInitPayload
+	if err := json.Unmarshal(xferInitEnv.Payload, &xferInit); err != nil {
+		t.Fatalf("unmarshal node_file_transfer_init payload: %v", err)
+	}
+	if xferInit.TransferID != "xfer_golden_001" || xferInit.Filename != "design-spec.pdf" || xferInit.ByteSize != 11 || xferInit.PreferredTransport != "relay_chunked" {
+		t.Fatalf("unexpected node.file.transfer.init payload: %+v", xferInit)
+	}
+
+	var xferChunkEnv Envelope
+	if err := json.Unmarshal(cases["node_file_transfer_chunk"], &xferChunkEnv); err != nil {
+		t.Fatalf("unmarshal node_file_transfer_chunk envelope: %v", err)
+	}
+	var xferChunk NodeFileTransferChunkPayload
+	if err := json.Unmarshal(xferChunkEnv.Payload, &xferChunk); err != nil {
+		t.Fatalf("unmarshal node_file_transfer_chunk payload: %v", err)
+	}
+	if xferChunk.TransferID != "xfer_golden_001" || xferChunk.DataBase64 != "aGVsbG8gd29ybGQ=" || xferChunk.IsLast == nil || !*xferChunk.IsLast {
+		t.Fatalf("unexpected node.file.transfer.chunk payload: %+v", xferChunk)
+	}
+
+	var xferCommitEnv Envelope
+	if err := json.Unmarshal(cases["node_file_transfer_commit"], &xferCommitEnv); err != nil {
+		t.Fatalf("unmarshal node_file_transfer_commit envelope: %v", err)
+	}
+	var xferCommit NodeFileTransferCommitPayload
+	if err := json.Unmarshal(xferCommitEnv.Payload, &xferCommit); err != nil {
+		t.Fatalf("unmarshal node_file_transfer_commit payload: %v", err)
+	}
+	if xferCommit.TransferID != "xfer_golden_001" || xferCommit.SHA256 == nil || *xferCommit.SHA256 == "" {
+		t.Fatalf("unexpected node.file.transfer.commit payload: %+v", xferCommit)
+	}
+
+	var xferAbortEnv Envelope
+	if err := json.Unmarshal(cases["node_file_transfer_abort"], &xferAbortEnv); err != nil {
+		t.Fatalf("unmarshal node_file_transfer_abort envelope: %v", err)
+	}
+	var xferAbort NodeFileTransferAbortPayload
+	if err := json.Unmarshal(xferAbortEnv.Payload, &xferAbort); err != nil {
+		t.Fatalf("unmarshal node_file_transfer_abort payload: %v", err)
+	}
+	if xferAbort.TransferID != "xfer_golden_001" || xferAbort.Reason == nil || *xferAbort.Reason != "user_removed_attachment" {
+		t.Fatalf("unexpected node.file.transfer.abort payload: %+v", xferAbort)
+	}
 }

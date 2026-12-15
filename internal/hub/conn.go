@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -15,11 +16,16 @@ import (
 const (
 	defaultPriorityBuffer    = 64
 	defaultDeltaBuffer       = 256
+	defaultTransferBuffer    = 16
 	defaultWriteTimeout      = 10 * time.Second
 	defaultKeepaliveInterval = 25 * time.Second
 	defaultKeepaliveTimeout  = 10 * time.Second
 	defaultMaxMessageSize    = 16 << 20 // 16 MiB (supports remote image/artifact previews)
 )
+
+// ErrPeerClosed is returned when attempting to enqueue a backpressured transfer
+// frame onto a peer connection that has already closed.
+var ErrPeerClosed = errors.New("peer connection closed")
 
 // KeepalivePinger is optionally implemented by FrameTransport implementations
 // (such as WebSocket) that support transport-level Ping/Pong keepalives.
@@ -84,6 +90,7 @@ type Peer struct {
 	transport    FrameTransport
 	priorityCh   chan protocol.Envelope
 	deltaCh      chan protocol.Envelope
+	transferCh   chan protocol.Envelope
 	done         chan struct{}
 	closeOnce    sync.Once
 	cancel       context.CancelFunc
@@ -103,6 +110,7 @@ func newPeer(id string, device auth.DeviceRecord, transport FrameTransport, canc
 		transport:    transport,
 		priorityCh:   make(chan protocol.Envelope, defaultPriorityBuffer),
 		deltaCh:      make(chan protocol.Envelope, defaultDeltaBuffer),
+		transferCh:   make(chan protocol.Envelope, defaultTransferBuffer),
 		done:         make(chan struct{}),
 		cancel:       cancel,
 		writeTimeout: writeTimeout,
@@ -170,6 +178,28 @@ func (p *Peer) SendDelta(env protocol.Envelope) bool {
 	}
 }
 
+// SendTransfer enqueues a bulk file-transfer chunk on the lowest-priority bounded
+// transfer lane, applying blocking backpressure until space opens, ctx expires,
+// or the peer closes. Control frames (priorityCh) and deltas (deltaCh) always
+// preempt transferCh in writeLoop.
+func (p *Peer) SendTransfer(ctx context.Context, env protocol.Envelope) error {
+	select {
+	case <-p.done:
+		return ErrPeerClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	select {
+	case p.transferCh <- env:
+		return nil
+	case <-p.done:
+		return ErrPeerClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Close terminates the peer's loops and underlying transport connection.
 func (p *Peer) Close() {
 	p.closeWithStatus(websocket.StatusNormalClosure, "closing")
@@ -193,7 +223,7 @@ func (p *Peer) closeWithStatus(code websocket.StatusCode, reason string) {
 
 func (p *Peer) writeLoop(ctx context.Context) {
 	for {
-		// Always drain high-priority control/approval frames before bulk deltas.
+		// Tier 1: Always drain high-priority control/approval frames first.
 		select {
 		case <-ctx.Done():
 			return
@@ -207,6 +237,26 @@ func (p *Peer) writeLoop(ctx context.Context) {
 		default:
 		}
 
+		// Tier 2: Drain streaming deltas ahead of bulk file-transfer chunks.
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.done:
+			return
+		case env := <-p.priorityCh:
+			if !p.writeFrame(ctx, env) {
+				return
+			}
+			continue
+		case env := <-p.deltaCh:
+			if !p.writeFrame(ctx, env) {
+				return
+			}
+			continue
+		default:
+		}
+
+		// Tier 3: Wait for any lane when priority and delta queues are idle.
 		select {
 		case <-ctx.Done():
 			return
@@ -217,6 +267,10 @@ func (p *Peer) writeLoop(ctx context.Context) {
 				return
 			}
 		case env := <-p.deltaCh:
+			if !p.writeFrame(ctx, env) {
+				return
+			}
+		case env := <-p.transferCh:
 			if !p.writeFrame(ctx, env) {
 				return
 			}
