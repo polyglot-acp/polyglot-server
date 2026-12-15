@@ -340,3 +340,188 @@ func jsonValueType(v any) string {
 		return fmt.Sprintf("%T", v)
 	}
 }
+
+type goldenHubFixtureBundle struct {
+	SchemaVersion int                        `json:"schemaVersion"`
+	Cases         map[string]json.RawMessage `json:"cases"`
+}
+
+func loadPinnedGoldenFixtures(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "hub_protocol_v1_golden.json"))
+	if err != nil {
+		t.Fatalf("read pinned golden fixtures: %v", err)
+	}
+	var bundle goldenHubFixtureBundle
+	if err := json.Unmarshal(raw, &bundle); err != nil {
+		t.Fatalf("parse pinned golden fixtures: %v", err)
+	}
+	if len(bundle.Cases) == 0 {
+		t.Fatalf("pinned golden fixtures contain no cases")
+	}
+	return bundle.Cases
+}
+
+// TestPinnedGoldenFixturesMatchUpstreamSoT checks byte-for-byte parity against
+// polyglot-acpd/spec/fixtures/hub_protocol_v1_golden.json whenever the sibling SoT repository
+// is checked out next to polyglot-server in local development.
+func TestPinnedGoldenFixturesMatchUpstreamSoT(t *testing.T) {
+	t.Parallel()
+
+	upstreamPath := filepath.Join("..", "..", "..", "polyglot-acpd", "spec", "fixtures", "hub_protocol_v1_golden.json")
+	upstreamBytes, err := os.ReadFile(upstreamPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			t.Skip("sibling polyglot-acpd repo not present; validating against pinned testdata/hub_protocol_v1_golden.json")
+		}
+		t.Fatalf("read upstream golden fixtures: %v", err)
+	}
+	pinnedBytes, err := os.ReadFile(filepath.Join("testdata", "hub_protocol_v1_golden.json"))
+	if err != nil {
+		t.Fatalf("read pinned golden fixtures: %v", err)
+	}
+
+	upHash := sha256.Sum256(upstreamBytes)
+	pinHash := sha256.Sum256(pinnedBytes)
+	if upHash != pinHash {
+		t.Fatalf("pinned testdata/hub_protocol_v1_golden.json (%s) drifted from upstream polyglot-acpd/spec/fixtures/hub_protocol_v1_golden.json (%s); refresh testdata copy",
+			hex.EncodeToString(pinHash[:8]), hex.EncodeToString(upHash[:8]))
+	}
+}
+
+func TestGoldenHubFixturesRoundTripWithoutDroppingFields(t *testing.T) {
+	t.Parallel()
+
+	cases := loadPinnedGoldenFixtures(t)
+
+	// 1. Web pure-image prompt.send must preserve bytesBase64 and mimeType intact.
+	var imgEnv Envelope
+	if err := json.Unmarshal(cases["prompt_send_web_image_only"], &imgEnv); err != nil {
+		t.Fatalf("unmarshal prompt_send_web_image_only envelope: %v", err)
+	}
+	var imgPayload SessionPromptPayload
+	if err := json.Unmarshal(imgEnv.Payload, &imgPayload); err != nil {
+		t.Fatalf("unmarshal prompt_send_web_image_only payload: %v", err)
+	}
+	if imgPayload.SessionID != "sess-golden-1" || imgPayload.Prompt != "" {
+		t.Fatalf("unexpected image-only prompt payload: %+v", imgPayload)
+	}
+	if len(imgPayload.Attachments) != 1 {
+		t.Fatalf("expected 1 image attachment, got %d", len(imgPayload.Attachments))
+	}
+	att := imgPayload.Attachments[0]
+	if att.Kind != "image" || att.MimeType == nil || *att.MimeType != "image/png" || att.BytesBase64 == nil || len(*att.BytesBase64) < 20 {
+		t.Fatalf("image attachment fields dropped or corrupted: %+v", att)
+	}
+	reencoded, err := json.Marshal(imgPayload)
+	if err != nil {
+		t.Fatalf("re-marshal image prompt payload: %v", err)
+	}
+	var decodedAgain SessionPromptPayload
+	if err := json.Unmarshal(reencoded, &decodedAgain); err != nil {
+		t.Fatalf("round-trip decode image prompt payload: %v", err)
+	}
+	if decodedAgain.Attachments[0].BytesBase64 == nil || *decodedAgain.Attachments[0].BytesBase64 != *att.BytesBase64 {
+		t.Fatalf("bytesBase64 did not survive round-trip")
+	}
+
+	// 2. Text + quote + file prompt.send.
+	var quoteEnv Envelope
+	if err := json.Unmarshal(cases["prompt_send_text_and_quote"], &quoteEnv); err != nil {
+		t.Fatalf("unmarshal prompt_send_text_and_quote envelope: %v", err)
+	}
+	var quotePayload SessionPromptPayload
+	if err := json.Unmarshal(quoteEnv.Payload, &quotePayload); err != nil {
+		t.Fatalf("unmarshal prompt_send_text_and_quote payload: %v", err)
+	}
+	if quotePayload.DispatchMode != "enqueue" || len(quotePayload.Attachments) != 2 {
+		t.Fatalf("unexpected quote prompt payload: %+v", quotePayload)
+	}
+	if quotePayload.Attachments[0].QuotedText == nil || *quotePayload.Attachments[0].QuotedText != "Schema validation beats codegen." {
+		t.Fatalf("quote attachment text lost: %+v", quotePayload.Attachments[0])
+	}
+
+	// 3. session.subscribe with fromSeq.
+	var subEnv Envelope
+	if err := json.Unmarshal(cases["session_subscribe_from_seq"], &subEnv); err != nil {
+		t.Fatalf("unmarshal session_subscribe_from_seq envelope: %v", err)
+	}
+	var subPayload SessionSubscribePayload
+	if err := json.Unmarshal(subEnv.Payload, &subPayload); err != nil {
+		t.Fatalf("unmarshal session_subscribe_from_seq payload: %v", err)
+	}
+	if subPayload.SessionID != "sess-golden-1" || subPayload.FromSeq == nil || *subPayload.FromSeq != 147 {
+		t.Fatalf("unexpected subscribe payload: %+v", subPayload)
+	}
+
+	// 4. approval.decide.
+	var aprEnv Envelope
+	if err := json.Unmarshal(cases["approval_decide_allow"], &aprEnv); err != nil {
+		t.Fatalf("unmarshal approval_decide_allow envelope: %v", err)
+	}
+	var aprPayload ApprovalDecisionPayload
+	if err := json.Unmarshal(aprEnv.Payload, &aprPayload); err != nil {
+		t.Fatalf("unmarshal approval_decide_allow payload: %v", err)
+	}
+	if aprPayload.ApprovalID != "apr-golden-1" || aprPayload.Outcome.Kind != "permission_selected" || aprPayload.Outcome.OptionID != "allow-once" {
+		t.Fatalf("unexpected approval decision payload: %+v", aprPayload)
+	}
+
+	// 5. session.snapshot and session.delta envelopes decode cleanly and snapshot entries satisfy schema.
+	doc := loadPinnedSoTSchema(t)
+	var snapEnv Envelope
+	if err := json.Unmarshal(cases["session_snapshot_active"], &snapEnv); err != nil {
+		t.Fatalf("unmarshal session_snapshot_active envelope: %v", err)
+	}
+	var snap struct {
+		Header           SessionSummary    `json:"header"`
+		Seq              int64             `json:"seq"`
+		Entries          []TranscriptEntry `json:"entries"`
+		IsQueuePaused    bool              `json:"isQueuePaused"`
+		QueuePauseReason string            `json:"queuePauseReason"`
+	}
+	if err := json.Unmarshal(snapEnv.Payload, &snap); err != nil {
+		t.Fatalf("unmarshal session_snapshot_active payload: %v", err)
+	}
+	if snap.Header.ID != "sess-golden-1" || snap.Seq != 12 || len(snap.Entries) != 4 || !snap.IsQueuePaused || snap.QueuePauseReason != "manual" {
+		t.Fatalf("unexpected snapshot payload: header=%s seq=%d entries=%d paused=%v reason=%s", snap.Header.ID, snap.Seq, len(snap.Entries), snap.IsQueuePaused, snap.QueuePauseReason)
+	}
+	for i, entry := range snap.Entries {
+		entryRaw, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatalf("re-marshal snapshot entry[%d]: %v", i, err)
+		}
+		var entryVal any
+		if err := json.Unmarshal(entryRaw, &entryVal); err != nil {
+			t.Fatalf("decode snapshot entry[%d] to generic json: %v", i, err)
+		}
+		if err := validateValueAgainstDef(doc, doc.Defs["TranscriptEntry"], entryVal, fmt.Sprintf("snapshot.entries[%d]", i)); err != nil {
+			t.Fatalf("golden snapshot entry[%d] failed schema check after Go round-trip: %v", i, err)
+		}
+	}
+
+	var deltaEnv Envelope
+	if err := json.Unmarshal(cases["session_delta_settlement"], &deltaEnv); err != nil {
+		t.Fatalf("unmarshal session_delta_settlement envelope: %v", err)
+	}
+	var delta SessionDeltaPayload
+	if err := json.Unmarshal(deltaEnv.Payload, &delta); err != nil {
+		t.Fatalf("unmarshal session_delta_settlement payload: %v", err)
+	}
+	if delta.Seq != 14 || len(delta.Ops) != 4 {
+		t.Fatalf("unexpected settlement delta: seq=%d ops=%d", delta.Seq, len(delta.Ops))
+	}
+
+	// 6. node.inventory sparse.
+	var invEnv Envelope
+	if err := json.Unmarshal(cases["node_inventory_sparse"], &invEnv); err != nil {
+		t.Fatalf("unmarshal node_inventory_sparse envelope: %v", err)
+	}
+	var inv NodeInventoryPayload
+	if err := json.Unmarshal(invEnv.Payload, &inv); err != nil {
+		t.Fatalf("unmarshal node_inventory_sparse payload: %v", err)
+	}
+	if inv.NodeID != "node-desktop-1" || len(inv.Sessions) != 1 {
+		t.Fatalf("unexpected node inventory payload: %+v", inv)
+	}
+}

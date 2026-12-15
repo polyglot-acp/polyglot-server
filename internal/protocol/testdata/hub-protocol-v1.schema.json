@@ -243,6 +243,10 @@
     {
       "if": { "properties": { "type": { "const": "node.mcp.call" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/NodeMcpCallRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "engine.lagged" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/EngineLaggedEvent" } } }
     }
   ],
   "$defs": {
@@ -309,7 +313,8 @@
         "provider.auth",
         "provider.logout",
         "orchestration.send_to_session",
-        "orchestration.send_to_session.result"
+        "orchestration.send_to_session.result",
+        "engine.lagged"
       ]
     },
     "AckPayload": {
@@ -703,6 +708,7 @@
       "enum": ["idle", "thinking", "talking", "working", "needs_permission", "done", "error"]
     },
     "ToolCallStatus": {
+      "description": "Canonical 4-state tool call lifecycle. Raw ACP parsers normalize provider aliases (e.g. running/active -> in_progress, done/success/finished -> completed, error/cancelled/aborted/denied/rejected -> failed) and infer terminal status from _meta.terminal_exit.exit_code when status is omitted.",
       "type": "string",
       "enum": ["pending", "in_progress", "completed", "failed"]
     },
@@ -1353,6 +1359,7 @@
           }
         },
         {
+          "description": "Authoritative session lifecycle transition. Transitioning to `idle` or `error` is a settlement barrier: engines emit `entry_finalize` and `tool_call_patch` for unresolved entries first, and consumers MUST defensively clear any lingering `isStreaming` / uncompleted thought / stale `in_progress` tool state.",
           "type": "object",
           "required": ["op", "status", "activityState"],
           "additionalProperties": false,
@@ -1371,17 +1378,20 @@
           }
         },
         {
+          "description": "Canonical full-queue replacement emitted by acpd-core whenever prompts are enqueued, drained, paused, resumed, promoted, reordered, removed, or cleared.",
           "type": "object",
-          "required": ["op", "queuedPrompts", "isQueuePaused", "queuePauseReason"],
+          "required": ["op", "queuedPrompts", "isPaused"],
           "additionalProperties": false,
           "properties": {
-            "op": { "const": "queue_update" },
+            "op": { "const": "queue_replace" },
             "queuedPrompts": {
               "type": "array",
               "items": { "$ref": "#/$defs/QueuedPromptItem" }
             },
-            "isQueuePaused": { "type": "boolean" },
-            "queuePauseReason": { "$ref": "#/$defs/PromptQueuePauseReason" }
+            "isPaused": { "type": "boolean" },
+            "pauseReason": {
+              "oneOf": [{ "$ref": "#/$defs/PromptQueuePauseReason" }, { "type": "null" }]
+            }
           }
         },
         {
@@ -1567,6 +1577,7 @@
       }
     },
     "PromptSendRequest": {
+      "description": "Sends a prompt to a session. Clients MUST keep input active while a turn is running: `enqueue` queues the prompt to auto-drain after the active turn; `steer` injects mid-turn via native `session/steer` or falls back to cancel + front-of-queue immediate execution.",
       "type": "object",
       "required": ["sessionId", "prompt"],
       "additionalProperties": false,
@@ -1600,9 +1611,16 @@
       "additionalProperties": false,
       "properties": {
         "sessionId": { "type": "string", "minLength": 1 },
-        "action": { "type": "string", "enum": ["pause", "resume", "remove", "reorder", "clear"] },
+        "action": {
+          "type": "string",
+          "enum": ["pause", "resume", "remove", "reorder", "clear", "promote", "update"]
+        },
         "itemId": { "type": "string" },
-        "targetIndex": { "type": "integer", "minimum": 0 }
+        "text": { "type": "string" },
+        "targetIndex": { "type": "integer", "minimum": 0 },
+        "oldIndex": { "type": "integer", "minimum": 0 },
+        "newIndex": { "type": "integer", "minimum": 0 },
+        "pauseReason": { "type": ["string", "null"] }
       }
     },
     "PermissionOption": {
@@ -1955,6 +1973,15 @@
           "type": "array",
           "items": { "type": "string" }
         }
+      }
+    },
+    "EngineLaggedEvent": {
+      "description": "Emitted by a local FFI/daemon bridge when an event subscriber falls behind the engine broadcast ring and should resync from fromSeq or request a fresh snapshot.",
+      "type": "object",
+      "required": ["skipped"],
+      "additionalProperties": false,
+      "properties": {
+        "skipped": { "type": "integer", "minimum": 0 }
       }
     }
   }
