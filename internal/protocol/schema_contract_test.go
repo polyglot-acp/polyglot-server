@@ -574,3 +574,104 @@ func TestGoldenHubFixturesRoundTripWithoutDroppingFields(t *testing.T) {
 		t.Fatalf("unexpected node.file.transfer.abort payload: %+v", xferAbort)
 	}
 }
+
+func TestCrossTurnBoundQuoteRoundTripMatchesSchema(t *testing.T) {
+	t.Parallel()
+
+	doc := loadPinnedSoTSchema(t)
+	startTurn := 1
+	endTurn := 2
+	srcSess := "sess-quote-1"
+	srcEntry := "ent-1"
+	agentID := "agy"
+	quoted := "Line one\n\nLine two"
+	comment := "Please explain both turns."
+
+	promptPayload := SessionPromptPayload{
+		SessionID:    "sess-quote-1",
+		Prompt:       "",
+		DispatchMode: "normal",
+		Attachments: []ComposerAttachment{
+			{
+				ID:              "att-quote-1",
+				Kind:            "quote",
+				DisplayName:     "Turn 1–2",
+				SourceSessionID: &srcSess,
+				SourceEntryID:   &srcEntry,
+				SourceEntryIDs:  []string{"ent-1", "ent-2"},
+				TurnIndex:       &startTurn,
+				EndTurnIndex:    &endTurn,
+				AgentID:         &agentID,
+				QuotedText:      &quoted,
+				Comment:         &comment,
+			},
+		},
+	}
+
+	rawPrompt, err := json.Marshal(promptPayload)
+	if err != nil {
+		t.Fatalf("marshal prompt payload: %v", err)
+	}
+	var decodedPrompt SessionPromptPayload
+	if err := json.Unmarshal(rawPrompt, &decodedPrompt); err != nil {
+		t.Fatalf("unmarshal prompt payload: %v", err)
+	}
+	if len(decodedPrompt.Attachments) != 1 {
+		t.Fatalf("expected 1 attachment, got %d", len(decodedPrompt.Attachments))
+	}
+	att := decodedPrompt.Attachments[0]
+	if len(att.SourceEntryIDs) != 2 || att.SourceEntryIDs[0] != "ent-1" || att.SourceEntryIDs[1] != "ent-2" {
+		t.Fatalf("sourceEntryIds dropped or corrupted: %+v", att.SourceEntryIDs)
+	}
+	if att.EndTurnIndex == nil || *att.EndTurnIndex != 2 {
+		t.Fatalf("endTurnIndex dropped or corrupted: %+v", att.EndTurnIndex)
+	}
+	if att.Comment == nil || *att.Comment != comment {
+		t.Fatalf("comment dropped or corrupted: %+v", att.Comment)
+	}
+
+	var attVal any
+	rawAtt, err := json.Marshal(att)
+	if err != nil {
+		t.Fatalf("marshal composer attachment: %v", err)
+	}
+	if err := json.Unmarshal(rawAtt, &attVal); err != nil {
+		t.Fatalf("decode composer attachment to generic json: %v", err)
+	}
+	if err := validateValueAgainstDef(doc, doc.Defs["ComposerAttachment"], attVal, "ComposerAttachment"); err != nil {
+		t.Fatalf("ComposerAttachment failed schema validation: %v", err)
+	}
+
+	entry := NewUserPromptEntry("ent-user-1", "Follow-up question.", time.Date(2026, 12, 15, 6, 0, 5, 0, time.UTC))
+	entry.Attachments = []PromptAttachmentSummary{
+		{
+			Kind:            "quote",
+			DisplayName:     "Turn 1–2",
+			SourceSessionID: srcSess,
+			SourceEntryID:   srcEntry,
+			SourceEntryIDs:  []string{"ent-1", "ent-2"},
+			TurnIndex:       &startTurn,
+			EndTurnIndex:    &endTurn,
+			QuotedText:      quoted,
+			Comment:         comment,
+		},
+	}
+	rawEntry, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatalf("marshal user_prompt entry: %v", err)
+	}
+	var decodedEntry TranscriptEntry
+	if err := json.Unmarshal(rawEntry, &decodedEntry); err != nil {
+		t.Fatalf("unmarshal user_prompt entry: %v", err)
+	}
+	if len(decodedEntry.Attachments) != 1 || len(decodedEntry.Attachments[0].SourceEntryIDs) != 2 || decodedEntry.Attachments[0].EndTurnIndex == nil || *decodedEntry.Attachments[0].EndTurnIndex != 2 || decodedEntry.Attachments[0].Comment != comment {
+		t.Fatalf("user_prompt summary attachment lost quote fields: %+v", decodedEntry.Attachments)
+	}
+	var entryVal any
+	if err := json.Unmarshal(rawEntry, &entryVal); err != nil {
+		t.Fatalf("decode user_prompt entry to generic json: %v", err)
+	}
+	if err := validateValueAgainstDef(doc, doc.Defs["TranscriptEntry"], entryVal, "UserPromptEntry"); err != nil {
+		t.Fatalf("UserPromptEntry with bound quote failed schema validation: %v", err)
+	}
+}

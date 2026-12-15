@@ -100,35 +100,41 @@ type SessionSummary struct {
 
 // PromptAttachmentSummary mirrors PromptAttachmentSummary in hub-protocol-v1.schema.json and polyglot-client.
 type PromptAttachmentSummary struct {
-	Kind            string `json:"kind"` // "file" | "folder" | "image" | "session" | "quote"
-	DisplayName     string `json:"displayName"`
-	Path            string `json:"path,omitempty"`
-	SizeLabel       string `json:"sizeLabel,omitempty"`
-	SourceSessionID string `json:"sourceSessionId,omitempty"`
-	SourceEntryID   string `json:"sourceEntryId,omitempty"`
-	TurnIndex       *int   `json:"turnIndex,omitempty"`
-	QuotedText      string `json:"quotedText,omitempty"`
-	ProjectName     string `json:"projectName,omitempty"`
-	WorkspacePath   string `json:"workspacePath,omitempty"`
+	Kind            string   `json:"kind"` // "file" | "folder" | "image" | "session" | "quote"
+	DisplayName     string   `json:"displayName"`
+	Path            string   `json:"path,omitempty"`
+	SizeLabel       string   `json:"sizeLabel,omitempty"`
+	SourceSessionID string   `json:"sourceSessionId,omitempty"`
+	SourceEntryID   string   `json:"sourceEntryId,omitempty"`
+	SourceEntryIDs  []string `json:"sourceEntryIds,omitempty"`
+	TurnIndex       *int     `json:"turnIndex,omitempty"`
+	EndTurnIndex    *int     `json:"endTurnIndex,omitempty"`
+	QuotedText      string   `json:"quotedText,omitempty"`
+	Comment         string   `json:"comment,omitempty"`
+	ProjectName     string   `json:"projectName,omitempty"`
+	WorkspacePath   string   `json:"workspacePath,omitempty"`
 }
 
 // ComposerAttachment mirrors ComposerAttachment in hub-protocol-v1.schema.json.
 type ComposerAttachment struct {
-	ID              string  `json:"id"`
-	Kind            string  `json:"kind"`
-	DisplayName     string  `json:"displayName"`
-	Path            *string `json:"path,omitempty"`
-	RelativePath    *string `json:"relativePath,omitempty"`
-	MimeType        *string `json:"mimeType,omitempty"`
-	ByteSize        *int64  `json:"byteSize,omitempty"`
-	BytesBase64     *string `json:"bytesBase64,omitempty"`
-	SourceSessionID *string `json:"sourceSessionId,omitempty"`
-	SourceEntryID   *string `json:"sourceEntryId,omitempty"`
-	TurnIndex       *int    `json:"turnIndex,omitempty"`
-	AgentID         *string `json:"agentId,omitempty"`
-	QuotedText      *string `json:"quotedText,omitempty"`
-	ProjectName     *string `json:"projectName,omitempty"`
-	WorkspacePath   *string `json:"workspacePath,omitempty"`
+	ID              string   `json:"id"`
+	Kind            string   `json:"kind"`
+	DisplayName     string   `json:"displayName"`
+	Path            *string  `json:"path,omitempty"`
+	RelativePath    *string  `json:"relativePath,omitempty"`
+	MimeType        *string  `json:"mimeType,omitempty"`
+	ByteSize        *int64   `json:"byteSize,omitempty"`
+	BytesBase64     *string  `json:"bytesBase64,omitempty"`
+	SourceSessionID *string  `json:"sourceSessionId,omitempty"`
+	SourceEntryID   *string  `json:"sourceEntryId,omitempty"`
+	SourceEntryIDs  []string `json:"sourceEntryIds,omitempty"`
+	TurnIndex       *int     `json:"turnIndex,omitempty"`
+	EndTurnIndex    *int     `json:"endTurnIndex,omitempty"`
+	AgentID         *string  `json:"agentId,omitempty"`
+	QuotedText      *string  `json:"quotedText,omitempty"`
+	Comment         *string  `json:"comment,omitempty"`
+	ProjectName     *string  `json:"projectName,omitempty"`
+	WorkspacePath   *string  `json:"workspacePath,omitempty"`
 }
 
 // TranscriptEntry mirrors TranscriptEntry variants in hub-protocol-v1.schema.json and polyglot-client.
