@@ -129,6 +129,7 @@ type Hub struct {
 	resolvedApprovals *idempotencyWindow
 	pendingRequests   map[string]*Peer
 	deltaCache        map[sessionKey]*deltaRing
+	unsubscribedNodes map[sessionKey]struct{}
 	promptIdempotency *idempotencyWindow
 }
 
@@ -151,6 +152,7 @@ func New(opts ...Option) *Hub {
 		resolvedApprovals:  newIdempotencyWindow(defaultIdempotencyCap),
 		pendingRequests:    make(map[string]*Peer),
 		deltaCache:         make(map[sessionKey]*deltaRing),
+		unsubscribedNodes:  make(map[sessionKey]struct{}),
 		promptIdempotency:  newIdempotencyWindow(defaultIdempotencyCap),
 	}
 	for _, opt := range opts {
@@ -450,6 +452,7 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	var replacedPeer *Peer
 	var broadcastTargets []*Peer
 	var presenceEnv protocol.Envelope
+	var resubscribeSessions []string
 
 	h.mu.Lock()
 	if existing, ok := h.nodes[nodeID]; ok && existing.peer != peer {
@@ -497,6 +500,24 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	h.nodes[nodeID] = registeredEntry
 	peer.setNodeID(nodeID)
 
+	// Invalidate any stale delta cache for this node and collect active session
+	// subscriptions so a reconnected / replaced node resumes relay streaming.
+	for key := range h.deltaCache {
+		if key.nodeID == nodeID {
+			delete(h.deltaCache, key)
+		}
+	}
+	for key := range h.unsubscribedNodes {
+		if key.nodeID == nodeID {
+			delete(h.unsubscribedNodes, key)
+		}
+	}
+	for key, subs := range h.subs {
+		if key.nodeID == nodeID && len(subs) > 0 {
+			resubscribeSessions = append(resubscribeSessions, key.sessionID)
+		}
+	}
+
 	presenceEnv = h.buildPresenceEnvelopeLocked()
 	inventoryEnv, hasInventory := h.buildInventoryEnvelopeLocked(registeredEntry)
 	for _, other := range h.peers {
@@ -511,6 +532,18 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	}
 
 	peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "registered"))
+	for _, sessionID := range resubscribeSessions {
+		includeThoughts := true
+		resubEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+			NodeID:          nodeID,
+			SessionID:       sessionID,
+			IncludeThoughts: &includeThoughts,
+		})
+		if err == nil {
+			resubEnv.NodeID = nodeID
+			peer.SendPriority(resubEnv)
+		}
+	}
 	for _, target := range broadcastTargets {
 		target.SendDelta(presenceEnv)
 		if hasInventory {
@@ -941,8 +974,13 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	}
 	h.peerSubs[peer.id][key] = struct{}{}
 
-	if payload.FromSeq != nil {
+	_, nodeUnsubscribed := h.unsubscribedNodes[key]
+	if payload.FromSeq != nil && !nodeUnsubscribed {
 		cacheStatus, cachedDeltas = h.deltaCache[key].ReplaySince(*payload.FromSeq)
+	}
+	willServeFromCache := payload.FromSeq != nil && !nodeUnsubscribed && (cacheStatus == replayUpToDate || cacheStatus == replayDeltas)
+	if !willServeFromCache {
+		delete(h.unsubscribedNodes, key)
 	}
 
 	// Replay any active pending approvals for this session so late-joining clients can decide.
@@ -958,7 +996,7 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	}
 	h.mu.Unlock()
 
-	if payload.FromSeq != nil && (cacheStatus == replayUpToDate || cacheStatus == replayDeltas) {
+	if willServeFromCache {
 		detail := "up_to_date"
 		if cacheStatus == replayDeltas {
 			detail = "replayed"
@@ -1013,7 +1051,9 @@ func (h *Hub) handleSessionUnsubscribe(peer *Peer, env protocol.Envelope) {
 		delete(subscribers, peer.id)
 		if len(subscribers) == 0 {
 			delete(h.subs, key)
+			delete(h.deltaCache, key)
 			if entry, ok := h.nodes[nodeID]; ok && entry.peer != peer {
+				h.unsubscribedNodes[key] = struct{}{}
 				notifyNode = entry.peer
 			}
 		}
@@ -1074,7 +1114,8 @@ func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
 	entry.info.LastSeenAt = h.now().UTC()
 	h.applyDeltaStatusUpdateLocked(entry, sessionID, payload.Ops)
 
-	if payload.Seq > 0 {
+	_, nodeUnsubscribed := h.unsubscribedNodes[key]
+	if payload.Seq > 0 && !nodeUnsubscribed {
 		ring := h.deltaCache[key]
 		if ring == nil {
 			ring = newDeltaRing(defaultDeltaRingCap)
@@ -1755,7 +1796,9 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 				delete(subs, peer.id)
 				if len(subs) == 0 {
 					delete(h.subs, key)
+					delete(h.deltaCache, key)
 					if entry, ok := h.nodes[key.nodeID]; ok && entry.peer != peer {
+						h.unsubscribedNodes[key] = struct{}{}
 						unsubNotifies = append(unsubNotifies, struct {
 							node *Peer
 							key  sessionKey
@@ -1836,6 +1879,11 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 			for key := range h.deltaCache {
 				if key.nodeID == nodeID {
 					delete(h.deltaCache, key)
+				}
+			}
+			for key := range h.unsubscribedNodes {
+				if key.nodeID == nodeID {
+					delete(h.unsubscribedNodes, key)
 				}
 			}
 

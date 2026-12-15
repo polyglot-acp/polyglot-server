@@ -1,8 +1,14 @@
 package hub_test
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
@@ -278,5 +284,135 @@ func TestHubInitialPushAndSessionCreatePreferences(t *testing.T) {
 		nodeCreate.ThoughtLevel == nil || *nodeCreate.ThoughtLevel != "high" ||
 		nodeCreate.ModeID == nil || *nodeCreate.ModeID != "bypass-permissions" {
 		t.Fatalf("session.create preferences not forwarded intact: %+v err=%v", nodeCreate, err)
+	}
+}
+
+func TestHubUnsubscribeInvalidatesDeltaCacheAndResumesNodeRelay(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Node Resume", auth.RoleNode)
+	_, client1WS := th.pairAndDial("Client 1", auth.RoleClient)
+
+	registerNode(t, nodeWS, "node-resume", "Node Resume", []protocol.SessionSummary{
+		{ID: "sess-1", Title: "Resume Test", WorkspacePath: "/repo", AgentID: "agy", Status: "running"},
+	})
+
+	// 1. Client subscribes and Node streams delta seq 1.
+	sub1, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-resume",
+		SessionID: "sess-1",
+	})
+	writeEnvelope(t, client1WS, sub1)
+	_ = readUntilType(t, client1WS, protocol.TypeAck)
+	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+	delta1, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:    "node-resume",
+		SessionID: "sess-1",
+		Seq:       1,
+		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "a"}},
+	})
+	delta1.NodeID = "node-resume"
+	writeEnvelope(t, nodeWS, delta1)
+	_ = readUntilType(t, client1WS, protocol.TypeSessionDelta)
+
+	// 2. Last subscriber disconnects -> Hub sends session.unsubscribe to Node and invalidates deltaCache.
+	_ = client1WS.Close(websocket.StatusNormalClosure, "brief disconnect")
+	unsubEnv := readUntilType(t, nodeWS, protocol.TypeSessionUnsubscribe)
+	unsubPayload, err := protocol.DecodePayload[protocol.SessionUnsubscribePayload](unsubEnv)
+	if err != nil || unsubPayload.SessionID != "sess-1" {
+		t.Fatalf("expected session.unsubscribe for sess-1, got %+v err=%v", unsubPayload, err)
+	}
+
+	// Simulate an in-flight delta emitted by Node right before processing session.unsubscribe.
+	inflightDelta, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:    "node-resume",
+		SessionID: "sess-1",
+		Seq:       2,
+		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "b"}},
+	})
+	inflightDelta.NodeID = "node-resume"
+	writeEnvelope(t, nodeWS, inflightDelta)
+	hbEnv, _ := protocol.NewEnvelope(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{NodeID: "node-resume"})
+	writeEnvelope(t, nodeWS, hbEnv)
+	_ = readUntilType(t, nodeWS, protocol.TypeNodeHeartbeat)
+
+	// 3. Reconnected client subscribes with fromSeq=1 -> Hub MUST forward session.subscribe to Node
+	// instead of short-circuiting from stale cache while the Node stopped relaying.
+	_, client2WS := th.pairAndDial("Client 2", auth.RoleClient)
+	fromSeq := int64(1)
+	sub2, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-resume",
+		SessionID: "sess-1",
+		FromSeq:   &fromSeq,
+	})
+	writeEnvelope(t, client2WS, sub2)
+
+	ack2 := readUntilType(t, client2WS, protocol.TypeAck)
+	ack2Payload, err := protocol.DecodePayload[protocol.AckPayload](ack2)
+	if err != nil || ack2Payload.Detail != "subscribed" {
+		t.Fatalf("expected ack detail=subscribed after node unsubscribe, got %+v err=%v", ack2Payload, err)
+	}
+
+	fwdSub := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+	fwdPayload, err := protocol.DecodePayload[protocol.SessionSubscribePayload](fwdSub)
+	if err != nil || fwdPayload.SessionID != "sess-1" || fwdPayload.FromSeq == nil || *fwdPayload.FromSeq != 1 {
+		t.Fatalf("expected forwarded session.subscribe(fromSeq=1) to node, got %+v err=%v", fwdPayload, err)
+	}
+}
+
+func TestHubReplacedNodeRegisterResubscribesActiveSessions(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	code, err := th.store.GeneratePairingCode(5*time.Minute, "Node Replace")
+	if err != nil {
+		t.Fatalf("GeneratePairingCode error = %v", err)
+	}
+	_, nodeToken, err := th.store.RedeemPairingCode(code.Code, "Node Replace", auth.RoleNode)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode error = %v", err)
+	}
+
+	dialNode := func() *websocket.Conn {
+		wsURL := "ws" + strings.TrimPrefix(th.srv.URL, "http") + "/v1/ws"
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ws, _, dialErr := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + nodeToken}},
+		})
+		if dialErr != nil {
+			t.Fatalf("websocket.Dial(node) error = %v", dialErr)
+		}
+		t.Cleanup(func() { _ = ws.CloseNow() })
+		return ws
+	}
+
+	nodeWS1 := dialNode()
+	_, clientWS := th.pairAndDial("Client Sub", auth.RoleClient)
+
+	registerNode(t, nodeWS1, "node-replace", "Node Replace", []protocol.SessionSummary{
+		{ID: "sess-active", Title: "Active", WorkspacePath: "/repo", AgentID: "agy", Status: "running"},
+	})
+
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-replace",
+		SessionID: "sess-active",
+	})
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+	_ = readUntilType(t, nodeWS1, protocol.TypeSessionSubscribe)
+
+	// Same device reconnects before old socket disconnects -> replaces old node peer.
+	nodeWS2 := dialNode()
+	registerNode(t, nodeWS2, "node-replace", "Node Replace", []protocol.SessionSummary{
+		{ID: "sess-active", Title: "Active", WorkspacePath: "/repo", AgentID: "agy", Status: "running"},
+	})
+
+	resubEnv := readUntilType(t, nodeWS2, protocol.TypeSessionSubscribe)
+	resubPayload, err := protocol.DecodePayload[protocol.SessionSubscribePayload](resubEnv)
+	if err != nil || resubPayload.SessionID != "sess-active" {
+		t.Fatalf("expected replaced node to receive session.subscribe for sess-active, got %+v err=%v", resubPayload, err)
 	}
 }
