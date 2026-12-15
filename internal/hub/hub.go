@@ -1297,7 +1297,7 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.prompt requires nodeId and sessionId"))
 		return
 	}
-	if strings.TrimSpace(payload.Prompt) == "" && len(payload.Attachments) == 0 {
+	if strings.TrimSpace(payload.Prompt) == "" && len(payload.Attachments) == 0 && !payload.ForceInterrupt {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "prompt cannot be empty"))
 		return
 	}
