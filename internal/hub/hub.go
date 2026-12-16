@@ -382,6 +382,14 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionConfigSet(peer, env)
 	case protocol.TypeSessionSwitchProvider:
 		h.handleSessionSwitchProvider(peer, env)
+	case protocol.TypeSessionMainlineReset:
+		h.handleSessionMainlineReset(peer, env)
+	case protocol.TypeSessionMainlineUndoReset:
+		h.handleSessionMainlineUndoReset(peer, env)
+	case protocol.TypeSessionBranchDispose:
+		h.handleSessionBranchDispose(peer, env)
+	case protocol.TypeSessionMainlineResetResult, protocol.TypeSessionBranchDisposed:
+		h.handleCorrelatedReply(peer, env)
 	case protocol.TypeSessionShell:
 		h.handleSessionShell(peer, env)
 	case protocol.TypeShellHighlight:
@@ -753,6 +761,51 @@ func (h *Hub) handleSessionSwitchProvider(peer *Peer, env protocol.Envelope) {
 	}
 	payload.NodeID = targetNodeID
 	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionSwitchProvider, payload)
+}
+
+func (h *Hub) handleSessionMainlineReset(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionMainlineResetPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.AnchorEntryID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.mainline.reset requires nodeId, sessionId, and anchorEntryId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionMainlineReset, payload)
+}
+
+func (h *Hub) handleSessionMainlineUndoReset(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionMainlineUndoResetPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.mainline.undo_reset requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionMainlineUndoReset, payload)
+}
+
+func (h *Hub) handleSessionBranchDispose(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchDisposePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.BranchID) == "" || strings.TrimSpace(payload.Reason) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.dispose requires nodeId, sessionId, branchId, and reason"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchDispose, payload)
 }
 
 func (h *Hub) forwardCorrelatedNodeRequest(peer *Peer, env protocol.Envelope, targetNodeID string, msgType string, payload any) {

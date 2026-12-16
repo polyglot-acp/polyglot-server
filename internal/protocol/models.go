@@ -94,6 +94,8 @@ type SessionSummary struct {
 	CurrentModelLabel        *string    `json:"currentModelLabel,omitempty"`
 	CurrentModeID            *string    `json:"currentModeId,omitempty"`
 	CurrentThoughtLevelLabel *string    `json:"currentThoughtLevelLabel,omitempty"`
+	MainlineEpoch            int64      `json:"mainlineEpoch,omitempty"`
+	ActiveBranchCount        int        `json:"activeBranchCount,omitempty"`
 	CreatedAt                *time.Time `json:"createdAt,omitempty"`
 	UpdatedAt                *time.Time `json:"updatedAt,omitempty"`
 }
@@ -187,6 +189,36 @@ type TranscriptEntry struct {
 	DiffFiles          []string                  `json:"diffFiles,omitempty"`
 	Output             string                    `json:"output,omitempty"`
 	OutputTruncated    bool                      `json:"outputTruncated,omitempty"`
+	BranchID           *string                   `json:"branchId,omitempty"`
+	Detached           bool                      `json:"detached,omitempty"`
+	DetachedAtEpoch    *int64                    `json:"detachedAtEpoch,omitempty"`
+	SummaryOfBranchID  *string                   `json:"summaryOfBranchId,omitempty"`
+}
+
+// SideBranchRecord mirrors SideBranchRecord in hub-protocol-v1.schema.json (ADR 0007).
+type SideBranchRecord struct {
+	BranchID        string     `json:"branchId"`
+	AnchorEntryID   string     `json:"anchorEntryId"`
+	AgentProfileID  string     `json:"agentProfileId"`
+	Status          string     `json:"status"` // "active" | "landed" | "detached"
+	MainlineEpoch   int64      `json:"mainlineEpoch"`
+	Title           *string    `json:"title,omitempty"`
+	WorktreePath    *string    `json:"worktreePath,omitempty"`
+	SummaryEntryID  *string    `json:"summaryEntryId,omitempty"`
+	DetachedAtEpoch *int64     `json:"detachedAtEpoch,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	UpdatedAt       *time.Time `json:"updatedAt,omitempty"`
+}
+
+// BranchHandleRecord mirrors BranchHandleRecord in hub-protocol-v1.schema.json (ADR 0007).
+type BranchHandleRecord struct {
+	BranchID          string  `json:"branchId"`
+	AgentProfileID    string  `json:"agentProfileId"`
+	MainlineEpoch     int64   `json:"mainlineEpoch"`
+	AcpSessionID      string  `json:"acpSessionId"`
+	SyncedEntryCount  int64   `json:"syncedEntryCount"`
+	SyncedUpToEntryID *string `json:"syncedUpToEntryId,omitempty"`
+	Status            string  `json:"status"` // "active" | "invalidated" | "disposed"
 }
 
 // NewUserPromptEntry constructs a canonical UserPromptEntry conforming to hub-protocol-v1.schema.json.

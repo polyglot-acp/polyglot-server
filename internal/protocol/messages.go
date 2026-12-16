@@ -163,10 +163,65 @@ type TranscriptDeltaOp struct {
 	ActivityState       string           `json:"activityState,omitempty"`
 	Entries             []PlanEntry      `json:"entries,omitempty"`
 	TerminalOutputDelta string           `json:"terminalOutputDelta,omitempty"`
-	Phase               string           `json:"phase,omitempty"`
-	BufferedPrompts     json.RawMessage  `json:"bufferedPrompts,omitempty"`
-	Tasks               json.RawMessage  `json:"tasks,omitempty"`
-	Raw                 json.RawMessage  `json:"-"`
+	Phase               string               `json:"phase,omitempty"`
+	BufferedPrompts     json.RawMessage      `json:"bufferedPrompts,omitempty"`
+	Tasks               json.RawMessage      `json:"tasks,omitempty"`
+	AnchorEntryID       string               `json:"anchorEntryId,omitempty"`
+	PreviousEpoch       *int64               `json:"previousEpoch,omitempty"`
+	MainlineEpoch       *int64               `json:"mainlineEpoch,omitempty"`
+	RestoredEpoch       *int64               `json:"restoredEpoch,omitempty"`
+	DetachedEntryIDs    []string             `json:"detachedEntryIds,omitempty"`
+	DetachedBranchIDs   []string             `json:"detachedBranchIds,omitempty"`
+	RestoredEntryIDs    []string             `json:"restoredEntryIds,omitempty"`
+	RestoredBranchIDs   []string             `json:"restoredBranchIds,omitempty"`
+	SideBranches        []SideBranchRecord   `json:"sideBranches,omitempty"`
+	BranchHandles       []BranchHandleRecord `json:"branchHandles,omitempty"`
+	Raw                 json.RawMessage      `json:"-"`
+}
+
+// SessionMainlineResetPayload mirrors SessionMainlineResetRequest in hub-protocol-v1.schema.json.
+type SessionMainlineResetPayload struct {
+	NodeID        string  `json:"nodeId,omitempty"`
+	SessionID     string  `json:"sessionId"`
+	AnchorEntryID string  `json:"anchorEntryId"`
+	Reason        *string `json:"reason,omitempty"`
+}
+
+// SessionMainlineResetResultPayload mirrors SessionMainlineResetResult in hub-protocol-v1.schema.json.
+type SessionMainlineResetResultPayload struct {
+	SessionID             string   `json:"sessionId"`
+	AnchorEntryID         string   `json:"anchorEntryId"`
+	PreviousEpoch         int64    `json:"previousEpoch"`
+	MainlineEpoch         int64    `json:"mainlineEpoch"`
+	DetachedEntryIDs      []string `json:"detachedEntryIds"`
+	DetachedBranchIDs     []string `json:"detachedBranchIds"`
+	InvalidatedHandleKeys []string `json:"invalidatedHandleKeys"`
+}
+
+// SessionMainlineUndoResetPayload mirrors SessionMainlineUndoResetRequest in hub-protocol-v1.schema.json.
+type SessionMainlineUndoResetPayload struct {
+	NodeID    string `json:"nodeId,omitempty"`
+	SessionID string `json:"sessionId"`
+}
+
+// SessionBranchDisposePayload mirrors SessionBranchDisposeRequest in hub-protocol-v1.schema.json.
+type SessionBranchDisposePayload struct {
+	NodeID         string  `json:"nodeId,omitempty"`
+	SessionID      string  `json:"sessionId"`
+	BranchID       string  `json:"branchId"`
+	AgentProfileID *string `json:"agentProfileId,omitempty"`
+	Reason         string  `json:"reason"` // "landed" | "pruned" | "detached" | "summary_complete"
+}
+
+// SessionBranchDisposedPayload mirrors SessionBranchDisposedEvent in hub-protocol-v1.schema.json.
+type SessionBranchDisposedPayload struct {
+	SessionID      string  `json:"sessionId"`
+	BranchID       string  `json:"branchId"`
+	AgentProfileID string  `json:"agentProfileId"`
+	AcpSessionID   *string `json:"acpSessionId,omitempty"`
+	Reason         string  `json:"reason"`
+	ClosedUpstream bool    `json:"closedUpstream"`
+	DeleteOutcome  string  `json:"deleteOutcome"` // "deleted" | "closed_only" | "skipped_unsupported" | "failed"
 }
 
 // SessionDeltaPayload mirrors SessionDelta in hub-protocol-v1.schema.json.
