@@ -45,6 +45,11 @@ const (
 	TypeSessionEntriesPage    = "session.entries.page"
 	TypeSessionSnapshot       = "session.snapshot"
 	TypeSessionDelta          = "session.delta"
+	TypeSessionMainlineReset       = "session.mainline.reset"
+	TypeSessionMainlineResetResult = "session.mainline.reset.result"
+	TypeSessionMainlineUndoReset   = "session.mainline.undo_reset"
+	TypeSessionBranchDispose       = "session.branch.dispose"
+	TypeSessionBranchDisposed      = "session.branch.disposed"
 
 	// Prompt delivery: canonical `prompt.send` and M1 alias `session.prompt`.
 	TypePromptSend         = "prompt.send"

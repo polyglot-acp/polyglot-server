@@ -675,3 +675,77 @@ func TestCrossTurnBoundQuoteRoundTripMatchesSchema(t *testing.T) {
 		t.Fatalf("UserPromptEntry with bound quote failed schema validation: %v", err)
 	}
 }
+
+func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
+	t.Parallel()
+
+	doc := loadPinnedSoTSchema(t)
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	epoch := int64(2)
+	branchID := "br-review-1"
+	summaryOf := "br-review-1"
+
+	branch := SideBranchRecord{
+		BranchID:       branchID,
+		AnchorEntryID:  "user_1",
+		AgentProfileID: "codex",
+		Status:         "landed",
+		MainlineEpoch:  1,
+		CreatedAt:      now,
+	}
+	handle := BranchHandleRecord{
+		BranchID:         branchID,
+		AgentProfileID:   "codex",
+		MainlineEpoch:    1,
+		AcpSessionID:     "acp-br-1",
+		SyncedEntryCount: 2,
+		Status:           "disposed",
+	}
+	summaryEntry := NewAssistantMessageEntry("msg_sum_1", "Concise conclusion.", now, "codex", "gpt-6", nil, nil)
+	summaryEntry.BranchID = nil
+	summaryEntry.Detached = true
+	summaryEntry.DetachedAtEpoch = &epoch
+	summaryEntry.SummaryOfBranchID = &summaryOf
+
+	resetResult := SessionMainlineResetResultPayload{
+		SessionID:             "sess_1",
+		AnchorEntryID:         "user_1",
+		PreviousEpoch:         1,
+		MainlineEpoch:         2,
+		DetachedEntryIDs:      []string{"msg_sum_1"},
+		DetachedBranchIDs:     []string{branchID},
+		InvalidatedHandleKeys: []string{"main:codex:1"},
+	}
+	disposed := SessionBranchDisposedPayload{
+		SessionID:      "sess_1",
+		BranchID:       branchID,
+		AgentProfileID: "codex",
+		Reason:         "landed",
+		ClosedUpstream: true,
+		DeleteOutcome:  "deleted",
+	}
+
+	checks := []struct {
+		def string
+		val any
+	}{
+		{"SideBranchRecord", branch},
+		{"BranchHandleRecord", handle},
+		{"TranscriptEntry", summaryEntry},
+		{"SessionMainlineResetResult", resetResult},
+		{"SessionBranchDisposedEvent", disposed},
+	}
+	for _, tc := range checks {
+		raw, err := json.Marshal(tc.val)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", tc.def, err)
+		}
+		var generic any
+		if err := json.Unmarshal(raw, &generic); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.def, err)
+		}
+		if err := validateValueAgainstDef(doc, doc.Defs[tc.def], generic, tc.def); err != nil {
+			t.Fatalf("%s failed schema validation: %v", tc.def, err)
+		}
+	}
+}
