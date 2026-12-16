@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS cloud_sessions (
   node_id TEXT NOT NULL DEFAULT '',
   upgraded_from TEXT NOT NULL DEFAULT '',
   hydrated INTEGER NOT NULL DEFAULT 0,
+  mainline_epoch INTEGER NOT NULL DEFAULT 0,
+  side_branches_json TEXT NOT NULL DEFAULT '[]',
+  branch_handles_json TEXT NOT NULL DEFAULT '[]',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
@@ -50,6 +53,9 @@ CREATE TABLE IF NOT EXISTS cloud_entries (
   agent_id TEXT,
   model_id TEXT,
   model_label TEXT,
+  branch_id TEXT,
+  detached INTEGER NOT NULL DEFAULT 0,
+  summary_of_branch_id TEXT,
   payload_json TEXT NOT NULL,
   timestamp_ms INTEGER NOT NULL,
   PRIMARY KEY (session_id, seq),
@@ -70,7 +76,79 @@ func openSessionStore(ctx context.Context, sqlDB *sql.DB) (*sessionStore, error)
 	if _, err := sqlDB.ExecContext(ctx, cloudChatSchemaSQL); err != nil {
 		return nil, fmt.Errorf("migrate ext/chat sqlite schema: %w", err)
 	}
+	if err := ensureADR0007ChatColumns(ctx, sqlDB); err != nil {
+		return nil, fmt.Errorf("migrate ext/chat ADR 0007 columns: %w", err)
+	}
 	return &sessionStore{db: sqlDB}, nil
+}
+
+// ensureADR0007ChatColumns applies additive, idempotent column migrations so pre-ADR-0007
+// cloud_sessions / cloud_entries tables upgrade cleanly without losing existing rows.
+func ensureADR0007ChatColumns(ctx context.Context, sqlDB *sql.DB) error {
+	type colSpec struct {
+		table string
+		name  string
+		ddl   string
+	}
+	specs := []colSpec{
+		{table: "cloud_sessions", name: "mainline_epoch", ddl: "ALTER TABLE cloud_sessions ADD COLUMN mainline_epoch INTEGER NOT NULL DEFAULT 0"},
+		{table: "cloud_sessions", name: "side_branches_json", ddl: "ALTER TABLE cloud_sessions ADD COLUMN side_branches_json TEXT NOT NULL DEFAULT '[]'"},
+		{table: "cloud_sessions", name: "branch_handles_json", ddl: "ALTER TABLE cloud_sessions ADD COLUMN branch_handles_json TEXT NOT NULL DEFAULT '[]'"},
+		{table: "cloud_entries", name: "branch_id", ddl: "ALTER TABLE cloud_entries ADD COLUMN branch_id TEXT"},
+		{table: "cloud_entries", name: "detached", ddl: "ALTER TABLE cloud_entries ADD COLUMN detached INTEGER NOT NULL DEFAULT 0"},
+		{table: "cloud_entries", name: "summary_of_branch_id", ddl: "ALTER TABLE cloud_entries ADD COLUMN summary_of_branch_id TEXT"},
+	}
+
+	existing := make(map[string]map[string]bool)
+	for _, table := range []string{"cloud_sessions", "cloud_entries"} {
+		cols, err := tableColumns(ctx, sqlDB, table)
+		if err != nil {
+			return err
+		}
+		existing[table] = cols
+	}
+	for _, spec := range specs {
+		if existing[spec.table][spec.name] {
+			continue
+		}
+		if _, err := sqlDB.ExecContext(ctx, spec.ddl); err != nil {
+			return fmt.Errorf("add column %s.%s: %w", spec.table, spec.name, err)
+		}
+	}
+	if _, err := sqlDB.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_cloud_entries_session_branch
+  ON cloud_entries(session_id, branch_id, detached, seq);`); err != nil {
+		return fmt.Errorf("create idx_cloud_entries_session_branch: %w", err)
+	}
+	return nil
+}
+
+func tableColumns(ctx context.Context, sqlDB *sql.DB, table string) (map[string]bool, error) {
+	rows, err := sqlDB.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return nil, fmt.Errorf("scan %s table_info: %w", table, err)
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate %s table_info: %w", table, err)
+	}
+	return cols, nil
 }
 
 // loadSessionHeaders restores lightweight session metadata and entry counts at startup
@@ -90,6 +168,7 @@ FROM cloud_sessions s
 LEFT JOIN (
   SELECT session_id, COUNT(*) AS cnt
   FROM cloud_entries
+  WHERE branch_id IS NULL AND detached = 0
   GROUP BY session_id
 ) c ON c.session_id = s.id
 ORDER BY s.updated_at_ms DESC`)
@@ -334,8 +413,9 @@ func (s *sessionStore) appendEntries(
 
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO cloud_entries (
-  id, session_id, seq, kind, agent_id, model_id, model_label, payload_json, timestamp_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+  id, session_id, seq, kind, agent_id, model_id, model_label,
+  branch_id, detached, summary_of_branch_id, payload_json, timestamp_ms
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return fmt.Errorf("prepare insert cloud_entries: %w", err)
 	}
@@ -355,6 +435,9 @@ INSERT INTO cloud_entries (
 			nullableString(entry.AgentID),
 			nullableString(entry.ModelID),
 			nullableString(entry.ModelLabel),
+			nullableStringPtr(entry.BranchID),
+			boolToInt(entry.Detached),
+			nullableStringPtr(entry.SummaryOfBranchID),
 			string(payload),
 			tsMs,
 		); err != nil {
@@ -474,4 +557,11 @@ func nullableString(s string) any {
 		return nil
 	}
 	return s
+}
+
+func nullableStringPtr(s *string) any {
+	if s == nil {
+		return nil
+	}
+	return nullableString(*s)
 }

@@ -176,6 +176,7 @@ type TranscriptDeltaOp struct {
 	RestoredBranchIDs   []string             `json:"restoredBranchIds,omitempty"`
 	SideBranches        []SideBranchRecord   `json:"sideBranches,omitempty"`
 	BranchHandles       []BranchHandleRecord `json:"branchHandles,omitempty"`
+	BranchID            *string              `json:"branchId,omitempty"`
 	Raw                 json.RawMessage      `json:"-"`
 }
 
@@ -226,10 +227,11 @@ type SessionBranchDisposedPayload struct {
 
 // BranchTargetSpec mirrors BranchTargetSpec in hub-protocol-v1.schema.json (ADR 0007 M2).
 type BranchTargetSpec struct {
-	AgentProfileID    string  `json:"agentProfileId"`
-	Title             *string `json:"title,omitempty"`
-	WorktreePath      *string `json:"worktreePath,omitempty"`
-	BypassPermissions bool    `json:"bypassPermissions,omitempty"`
+	AgentProfileID    string            `json:"agentProfileId"`
+	Title             *string           `json:"title,omitempty"`
+	WorktreePath      *string           `json:"worktreePath,omitempty"`
+	BypassPermissions bool              `json:"bypassPermissions,omitempty"`
+	ConfigOverrides   map[string]string `json:"configOverrides,omitempty"`
 }
 
 // SessionBranchBroadcastPayload mirrors SessionBranchBroadcastRequest in hub-protocol-v1.schema.json.
@@ -240,6 +242,10 @@ type SessionBranchBroadcastPayload struct {
 	AnchorEntryID        *string            `json:"anchorEntryId,omitempty"`
 	Targets              []BranchTargetSpec `json:"targets"`
 	AutoLand             bool               `json:"autoLand,omitempty"`
+	ReturnPolicy         string             `json:"returnPolicy,omitempty"` // "direct" | "manual" | "agent_decided"
+	MaxRounds            *int               `json:"maxRounds,omitempty"`
+	Blocks               []json.RawMessage  `json:"blocks,omitempty"`
+	Attachments          []json.RawMessage  `json:"attachments,omitempty"`
 	FanoutDepth          int                `json:"fanoutDepth,omitempty"`
 	DirectInsertMaxChars *int               `json:"directInsertMaxChars,omitempty"`
 	McpServers           []json.RawMessage  `json:"mcpServers,omitempty"`
@@ -265,6 +271,9 @@ type SessionBranchForkPayload struct {
 	Title             *string           `json:"title,omitempty"`
 	WorktreePath      *string           `json:"worktreePath,omitempty"`
 	BypassPermissions bool              `json:"bypassPermissions,omitempty"`
+	AutoLand          bool              `json:"autoLand,omitempty"`
+	ReturnPolicy      string            `json:"returnPolicy,omitempty"` // "direct" | "manual" | "agent_decided"
+	ConfigOverrides   map[string]string `json:"configOverrides,omitempty"`
 	FanoutDepth       int               `json:"fanoutDepth,omitempty"`
 	McpServers        []json.RawMessage `json:"mcpServers,omitempty"`
 	SystemPrompt      json.RawMessage   `json:"systemPrompt,omitempty"`
@@ -281,6 +290,7 @@ type SessionBranchLandPayload struct {
 	DisposeUpstream       *bool   `json:"disposeUpstream,omitempty"`
 	SwitchAdopted         bool    `json:"switchAdopted,omitempty"`
 	ReplaceSummaryEntryID *string `json:"replaceSummaryEntryId,omitempty"`
+	LandedBy              string  `json:"landedBy,omitempty"` // "user" | "agent" | "auto"
 }
 
 // SessionBranchLandResultPayload mirrors SessionBranchLandResult in hub-protocol-v1.schema.json.
@@ -290,7 +300,45 @@ type SessionBranchLandResultPayload struct {
 	SummaryEntryID   string `json:"summaryEntryId"`
 	DirectInserted   bool   `json:"directInserted"`
 	DisposedUpstream bool   `json:"disposedUpstream"`
+	DisposalDeferred bool   `json:"disposalDeferred,omitempty"`
 	ReplacedExisting bool   `json:"replacedExisting,omitempty"`
+	MainlineEpoch    *int64 `json:"mainlineEpoch,omitempty"`
+}
+
+// SessionBranchLandBatchPayload mirrors SessionBranchLandBatchRequest in hub-protocol-v1.schema.json.
+type SessionBranchLandBatchPayload struct {
+	NodeID               string            `json:"nodeId,omitempty"`
+	SessionID            string            `json:"sessionId"`
+	BranchIDs            []string          `json:"branchIds"`
+	SwitchAdopted        bool              `json:"switchAdopted,omitempty"`
+	SummaryTexts         map[string]string `json:"summaryTexts,omitempty"`
+	DirectInsertMaxChars *int              `json:"directInsertMaxChars,omitempty"`
+	DisposeUpstream      *bool             `json:"disposeUpstream,omitempty"`
+	LandedBy             string            `json:"landedBy,omitempty"` // "user" | "agent" | "auto"
+}
+
+// SessionBranchLandBatchItem mirrors SessionBranchLandBatchItem in hub-protocol-v1.schema.json.
+type SessionBranchLandBatchItem struct {
+	BranchID         string `json:"branchId"`
+	SummaryEntryID   string `json:"summaryEntryId"`
+	DirectInserted   bool   `json:"directInserted"`
+	DisposedUpstream bool   `json:"disposedUpstream"`
+	DisposalDeferred bool   `json:"disposalDeferred,omitempty"`
+	ReplacedExisting bool   `json:"replacedExisting,omitempty"`
+}
+
+// SessionBranchLandBatchResultPayload mirrors SessionBranchLandBatchResult in hub-protocol-v1.schema.json.
+type SessionBranchLandBatchResultPayload struct {
+	SessionID     string                       `json:"sessionId"`
+	MainlineEpoch int64                        `json:"mainlineEpoch"`
+	Items         []SessionBranchLandBatchItem `json:"items"`
+}
+
+// SessionBranchCancelPayload mirrors SessionBranchCancelRequest in hub-protocol-v1.schema.json.
+type SessionBranchCancelPayload struct {
+	NodeID    string `json:"nodeId,omitempty"`
+	SessionID string `json:"sessionId"`
+	BranchID  string `json:"branchId"`
 }
 
 // SessionBranchPrunePayload mirrors SessionBranchPruneRequest in hub-protocol-v1.schema.json.
@@ -309,6 +357,8 @@ type SideBranchSummaryIndex struct {
 	AnchorEntryID  string  `json:"anchorEntryId"`
 	SummaryEntryID *string `json:"summaryEntryId,omitempty"`
 	SummaryPreview *string `json:"summaryPreview,omitempty"`
+	TurnStatus     string  `json:"turnStatus,omitempty"` // "idle" | "running" | "error"
+	MessageCount   *int    `json:"messageCount,omitempty"`
 }
 
 // SessionBranchPeekPayload mirrors SessionBranchPeekRequest in hub-protocol-v1.schema.json.
@@ -343,13 +393,14 @@ type SessionBranchSendPayload struct {
 }
 
 // SessionBranchUpdatePayload mirrors SessionBranchUpdateRequest in hub-protocol-v1.schema.json (ADR 0007 M3).
+// Tags is a pointer to a slice so explicit empty `tags: []` clears tags rather than being dropped by omitempty.
 type SessionBranchUpdatePayload struct {
-	NodeID    string   `json:"nodeId,omitempty"`
-	SessionID string   `json:"sessionId"`
-	BranchID  string   `json:"branchId"`
-	Title     *string  `json:"title,omitempty"`
-	Pinned    *bool    `json:"pinned,omitempty"`
-	Tags      []string `json:"tags,omitempty"`
+	NodeID    string    `json:"nodeId,omitempty"`
+	SessionID string    `json:"sessionId"`
+	BranchID  string    `json:"branchId"`
+	Title     *string   `json:"title,omitempty"`
+	Pinned    *bool     `json:"pinned,omitempty"`
+	Tags      *[]string `json:"tags,omitempty"`
 }
 
 // SessionBranchRestorePayload mirrors SessionBranchRestoreRequest in hub-protocol-v1.schema.json (ADR 0007 M3).
@@ -357,6 +408,41 @@ type SessionBranchRestorePayload struct {
 	NodeID    string `json:"nodeId,omitempty"`
 	SessionID string `json:"sessionId"`
 	BranchID  string `json:"branchId"`
+}
+
+// SessionSearchPayload mirrors SessionSearchRequest in hub-protocol-v1.schema.json.
+type SessionSearchPayload struct {
+	NodeID          string `json:"nodeId,omitempty"`
+	Query           string `json:"query"`
+	ProjectID       string `json:"projectId,omitempty"`
+	IncludeDetached bool   `json:"includeDetached,omitempty"`
+	Scope           string `json:"scope,omitempty"` // "mainline" | "branch" | "all_active"
+	BranchID        string `json:"branchId,omitempty"`
+	Limit           int    `json:"limit,omitempty"`
+}
+
+// SessionSearchHit mirrors SessionSearchHit in hub-protocol-v1.schema.json.
+type SessionSearchHit struct {
+	SessionID     string     `json:"sessionId"`
+	NodeID        string     `json:"nodeId,omitempty"`
+	SessionTitle  string     `json:"sessionTitle"`
+	ProjectID     *string    `json:"projectId,omitempty"`
+	ProjectName   *string    `json:"projectName,omitempty"`
+	WorkspacePath string     `json:"workspacePath"`
+	ActiveAgentID string     `json:"activeAgentId"`
+	EntryID       *string    `json:"entryId,omitempty"`
+	BranchID      *string    `json:"branchId,omitempty"`
+	Snippet       string     `json:"snippet"`
+	MatchCount    int        `json:"matchCount"`
+	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
+}
+
+// SessionSearchResultPayload mirrors SessionSearchResult in hub-protocol-v1.schema.json.
+type SessionSearchResultPayload struct {
+	Query     string             `json:"query"`
+	ProjectID *string            `json:"projectId,omitempty"`
+	TotalHits int                `json:"totalHits"`
+	Hits      []SessionSearchHit `json:"hits"`
 }
 
 // SessionDeltaPayload mirrors SessionDelta in hub-protocol-v1.schema.json.
@@ -403,6 +489,7 @@ type ApprovalRequestPayload struct {
 	ApprovalID           string                       `json:"approvalId"`
 	NodeID               string                       `json:"nodeId,omitempty"`
 	SessionID            string                       `json:"sessionId"`
+	BranchID             string                       `json:"branchId,omitempty"`
 	Kind                 string                       `json:"kind"` // "permission" | "question" | "cross_session_dispatch"
 	ReceivedAt           time.Time                    `json:"receivedAt"`
 	ExpiresAt            *time.Time                   `json:"expiresAt,omitempty"`

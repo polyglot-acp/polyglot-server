@@ -7,15 +7,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 )
 
 // hubProtocolSchemaDoc captures the subset of JSON Schema Draft 2020-12 needed to
-// validate TranscriptEntry payloads directly against the neutral SoT without adding
-// third-party dependencies to go.mod.
+// validate envelopes and TranscriptEntry payloads directly against the neutral SoT
+// without adding third-party dependencies to go.mod.
 type hubProtocolSchemaDoc struct {
-	Defs map[string]jsonSchemaDef `json:"$defs"`
+	Required             []string                 `json:"required"`
+	AdditionalProperties any                      `json:"additionalProperties"`
+	Properties           map[string]jsonSchemaDef `json:"properties"`
+	AllOf                []jsonSchemaIfThen       `json:"allOf"`
+	Defs                 map[string]jsonSchemaDef `json:"$defs"`
+}
+
+type jsonSchemaIfThen struct {
+	If   jsonSchemaDef `json:"if"`
+	Then jsonSchemaDef `json:"then"`
 }
 
 type jsonSchemaDef struct {
@@ -573,6 +583,237 @@ func TestGoldenHubFixturesRoundTripWithoutDroppingFields(t *testing.T) {
 	if xferAbort.TransferID != "xfer_golden_001" || xferAbort.Reason == nil || *xferAbort.Reason != "user_removed_attachment" {
 		t.Fatalf("unexpected node.file.transfer.abort payload: %+v", xferAbort)
 	}
+
+	// 8. ADR 0007 golden cases (M1–M3 + unified extensions) decode into Go structs
+	//    and re-marshal cleanly without dropping fields or violating SoT schema.
+	roundTripCase := func(caseName string, target any, assertFn func()) {
+		t.Helper()
+		rawCase, ok := cases[caseName]
+		if !ok {
+			t.Fatalf("missing golden case %q", caseName)
+		}
+		var env Envelope
+		if err := json.Unmarshal(rawCase, &env); err != nil {
+			t.Fatalf("unmarshal %s envelope: %v", caseName, err)
+		}
+		if err := json.Unmarshal(env.Payload, target); err != nil {
+			t.Fatalf("unmarshal %s payload: %v", caseName, err)
+		}
+		if assertFn != nil {
+			assertFn()
+		}
+		reencoded, err := json.Marshal(target)
+		if err != nil {
+			t.Fatalf("re-marshal %s payload: %v", caseName, err)
+		}
+		var generic any
+		if err := json.Unmarshal(reencoded, &generic); err != nil {
+			t.Fatalf("decode re-marshaled %s: %v", caseName, err)
+		}
+		payloadDef, found := lookupEnvelopePayloadDef(doc, env.Type)
+		if !found {
+			t.Fatalf("schema missing allOf payload mapping for envelope type %q (case %s)", env.Type, caseName)
+		}
+		if err := validateValueAgainstDef(doc, payloadDef, generic, caseName+".payload"); err != nil {
+			t.Fatalf("%s failed schema check after Go round-trip (%s): %v", caseName, string(reencoded), err)
+		}
+	}
+
+	var resetReq SessionMainlineResetPayload
+	roundTripCase("session_mainline_reset", &resetReq, func() {
+		if resetReq.SessionID != "sess-golden-1" || resetReq.AnchorEntryID != "entry-2" {
+			t.Fatalf("unexpected session_mainline_reset: %+v", resetReq)
+		}
+	})
+	var resetRes SessionMainlineResetResultPayload
+	roundTripCase("session_mainline_reset_result", &resetRes, func() {
+		if resetRes.MainlineEpoch != 1 || len(resetRes.DetachedEntryIDs) != 2 || len(resetRes.DetachedBranchIDs) != 1 {
+			t.Fatalf("unexpected session_mainline_reset_result: %+v", resetRes)
+		}
+	})
+	var undoReq SessionMainlineUndoResetPayload
+	roundTripCase("session_mainline_undo_reset", &undoReq, func() {
+		if undoReq.SessionID != "sess-golden-1" {
+			t.Fatalf("unexpected session_mainline_undo_reset: %+v", undoReq)
+		}
+	})
+	var dispReq SessionBranchDisposePayload
+	roundTripCase("session_branch_dispose", &dispReq, func() {
+		if dispReq.BranchID != "br-1" || dispReq.Reason != "landed" {
+			t.Fatalf("unexpected session_branch_dispose: %+v", dispReq)
+		}
+	})
+	var dispEv SessionBranchDisposedPayload
+	roundTripCase("session_branch_disposed", &dispEv, func() {
+		if dispEv.BranchID != "br-1" || !dispEv.ClosedUpstream || dispEv.DeleteOutcome != "deleted" {
+			t.Fatalf("unexpected session_branch_disposed: %+v", dispEv)
+		}
+	})
+	var bcReq SessionBranchBroadcastPayload
+	roundTripCase("session_branch_broadcast", &bcReq, func() {
+		if len(bcReq.Targets) != 3 {
+			t.Fatalf("unexpected session_branch_broadcast: %+v", bcReq)
+		}
+	})
+	var bcRes SessionBranchBroadcastResultPayload
+	roundTripCase("session_branch_broadcast_result", &bcRes, func() {
+		if bcRes.AnchorEntryID != "entry-10" || len(bcRes.Branches) != 1 {
+			t.Fatalf("unexpected session_branch_broadcast_result: %+v", bcRes)
+		}
+	})
+	var bcRich SessionBranchBroadcastPayload
+	roundTripCase("session_branch_broadcast_rich", &bcRich, func() {
+		if bcRich.ReturnPolicy != BranchReturnPolicyAgentDecided || bcRich.MaxRounds == nil || *bcRich.MaxRounds != 2 ||
+			len(bcRich.Targets) != 2 || bcRich.Targets[0].ConfigOverrides["model"] != "gemini-4-neon" || bcRich.Targets[0].ConfigOverrides["thought_level"] != "high" {
+			t.Fatalf("unexpected session_branch_broadcast_rich: %+v", bcRich)
+		}
+	})
+	var forkReq SessionBranchForkPayload
+	roundTripCase("session_branch_fork", &forkReq, func() {
+		if forkReq.AnchorEntryID != "entry-10" || forkReq.AgentProfileID != "agy" {
+			t.Fatalf("unexpected session_branch_fork: %+v", forkReq)
+		}
+	})
+	var landReq SessionBranchLandPayload
+	roundTripCase("session_branch_land", &landReq, func() {
+		if landReq.BranchID != "br-codex-1" || landReq.DisposeUpstream == nil || !*landReq.DisposeUpstream {
+			t.Fatalf("unexpected session_branch_land: %+v", landReq)
+		}
+	})
+	var landRes SessionBranchLandResultPayload
+	roundTripCase("session_branch_land_result", &landRes, func() {
+		if landRes.SummaryEntryID != "entry-11" || !landRes.DisposedUpstream {
+			t.Fatalf("unexpected session_branch_land_result: %+v", landRes)
+		}
+	})
+	var landBatchReq SessionBranchLandBatchPayload
+	roundTripCase("session_branch_land_batch", &landBatchReq, func() {
+		if len(landBatchReq.BranchIDs) != 2 || landBatchReq.LandedBy != BranchLandedByUser ||
+			landBatchReq.SummaryTexts["br-agy-1"] != "Verified lock-free read path." ||
+			landBatchReq.DirectInsertMaxChars == nil || *landBatchReq.DirectInsertMaxChars != 2000 {
+			t.Fatalf("unexpected session_branch_land_batch: %+v", landBatchReq)
+		}
+	})
+	var landBatchRes SessionBranchLandBatchResultPayload
+	roundTripCase("session_branch_land_batch_result", &landBatchRes, func() {
+		if landBatchRes.MainlineEpoch != 1 || len(landBatchRes.Items) != 2 ||
+			!landBatchRes.Items[0].DisposedUpstream || landBatchRes.Items[0].DisposalDeferred ||
+			landBatchRes.Items[1].DisposedUpstream || !landBatchRes.Items[1].DisposalDeferred {
+			t.Fatalf("unexpected session_branch_land_batch_result: %+v", landBatchRes)
+		}
+	})
+	var cancelReq SessionBranchCancelPayload
+	roundTripCase("session_branch_cancel", &cancelReq, func() {
+		if cancelReq.SessionID != "sess-golden-1" || cancelReq.BranchID != "br-deepseek-1" {
+			t.Fatalf("unexpected session_branch_cancel: %+v", cancelReq)
+		}
+	})
+	var pruneReq SessionBranchPrunePayload
+	roundTripCase("session_branch_prune", &pruneReq, func() {
+		if pruneReq.BranchID != "br-agy-1" {
+			t.Fatalf("unexpected session_branch_prune: %+v", pruneReq)
+		}
+	})
+	var peekReq SessionBranchPeekPayload
+	roundTripCase("session_branch_peek", &peekReq, func() {
+		if peekReq.BranchID == nil || *peekReq.BranchID != "br-codex-1" {
+			t.Fatalf("unexpected session_branch_peek: %+v", peekReq)
+		}
+	})
+	var peekRes SessionBranchPeekResultPayload
+	roundTripCase("session_branch_peek_result", &peekRes, func() {
+		if len(peekRes.SiblingSummaries) != 1 || peekRes.SiblingSummaries[0].BranchID != "br-codex-1" {
+			t.Fatalf("unexpected session_branch_peek_result: %+v", peekRes)
+		}
+	})
+	var sendReq SessionBranchSendPayload
+	roundTripCase("session_branch_send", &sendReq, func() {
+		if sendReq.BranchID != "br-codex-1" || sendReq.Prompt == "" {
+			t.Fatalf("unexpected session_branch_send: %+v", sendReq)
+		}
+	})
+	var updateReq SessionBranchUpdatePayload
+	roundTripCase("session_branch_update", &updateReq, func() {
+		if updateReq.Tags == nil || len(*updateReq.Tags) != 2 || (*updateReq.Tags)[0] != "perf" || (*updateReq.Tags)[1] != "reviewed" {
+			t.Fatalf("unexpected session_branch_update: %+v", updateReq)
+		}
+	})
+	var restoreReq SessionBranchRestorePayload
+	roundTripCase("session_branch_restore", &restoreReq, func() {
+		if restoreReq.BranchID != "br-agy-1" {
+			t.Fatalf("unexpected session_branch_restore: %+v", restoreReq)
+		}
+	})
+	var searchReq SessionSearchPayload
+	roundTripCase("session_search_branch_scope", &searchReq, func() {
+		if searchReq.Query != "caching" || searchReq.Scope != SessionSearchScopeBranch || searchReq.BranchID != "br-agy-1" || searchReq.Limit != 10 {
+			t.Fatalf("unexpected session_search_branch_scope: %+v", searchReq)
+		}
+	})
+}
+
+func lookupEnvelopePayloadDef(doc hubProtocolSchemaDoc, msgType string) (jsonSchemaDef, bool) {
+	for _, rule := range doc.AllOf {
+		typeCond, ok := rule.If.Properties["type"]
+		if !ok || typeCond.Const != msgType {
+			continue
+		}
+		if payloadDef, hasPayload := rule.Then.Properties["payload"]; hasPayload {
+			return payloadDef, true
+		}
+	}
+	return jsonSchemaDef{}, false
+}
+
+// TestAllGoldenHubFixturesValidateAgainstSoTSchema validates EVERY golden fixture case
+// in hub_protocol_v1_golden.json against the top-level envelope schema and its matched
+// allOf payload $ref definition.
+func TestAllGoldenHubFixturesValidateAgainstSoTSchema(t *testing.T) {
+	t.Parallel()
+
+	doc := loadPinnedSoTSchema(t)
+	cases := loadPinnedGoldenFixtures(t)
+	rootDef := jsonSchemaDef{
+		Type:                 "object",
+		Required:             doc.Required,
+		AdditionalProperties: doc.AdditionalProperties,
+		Properties:           doc.Properties,
+	}
+
+	names := make([]string, 0, len(cases))
+	for name := range cases {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			raw := cases[name]
+			var env Envelope
+			if err := json.Unmarshal(raw, &env); err != nil {
+				t.Fatalf("unmarshal envelope: %v", err)
+			}
+			if err := env.Validate(); err != nil {
+				t.Fatalf("Envelope.Validate(): %v", err)
+			}
+
+			var obj map[string]any
+			if err := json.Unmarshal(raw, &obj); err != nil {
+				t.Fatalf("unmarshal generic envelope: %v", err)
+			}
+			if err := validateObjectAgainstDef(doc, rootDef, obj, name); err != nil {
+				t.Fatalf("root envelope schema validation failed: %v", err)
+			}
+
+			payloadDef, found := lookupEnvelopePayloadDef(doc, env.Type)
+			if !found {
+				t.Fatalf("schema missing allOf payload definition for envelope type %q", env.Type)
+			}
+			if err := validateValueAgainstDef(doc, payloadDef, obj["payload"], name+".payload"); err != nil {
+				t.Fatalf("payload schema validation failed: %v", err)
+			}
+		})
+	}
 }
 
 func TestCrossTurnBoundQuoteRoundTripMatchesSchema(t *testing.T) {
@@ -686,12 +927,17 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 	summaryOf := "br-review-1"
 
 	branch := SideBranchRecord{
-		BranchID:       branchID,
-		AnchorEntryID:  "user_1",
-		AgentProfileID: "codex",
-		Status:         "landed",
-		MainlineEpoch:  1,
-		CreatedAt:      now,
+		BranchID:                 branchID,
+		AnchorEntryID:            "user_1",
+		AgentProfileID:           "codex",
+		Status:                   "landed",
+		MainlineEpoch:            1,
+		ReturnPolicy:             BranchReturnPolicyAgentDecided,
+		LandedBy:                 BranchLandedByAgent,
+		TurnStatus:               BranchTurnStatusIdle,
+		SuppressedQuestionsCount: 1,
+		HasUnlandedUpdates:       false,
+		CreatedAt:                now,
 	}
 	handle := BranchHandleRecord{
 		BranchID:         branchID,
@@ -706,6 +952,7 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 	summaryEntry.Detached = true
 	summaryEntry.DetachedAtEpoch = &epoch
 	summaryEntry.SummaryOfBranchID = &summaryOf
+	summaryEntry.LandedBy = BranchLandedByAgent
 
 	resetResult := SessionMainlineResetResultPayload{
 		SessionID:             "sess_1",
@@ -725,6 +972,120 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 		DeleteOutcome:  "deleted",
 	}
 
+	maxRounds := 2
+	directMax := 2000
+	msgCount := 3
+	disposeTrue := true
+	branchTitle := "Security Review"
+	preview := "Checked auth paths."
+	attRaw, err := json.Marshal(ComposerAttachment{
+		ID:          "att_1",
+		Kind:        "file",
+		DisplayName: "auth.go",
+	})
+	if err != nil {
+		t.Fatalf("marshal attachment: %v", err)
+	}
+
+	broadcastReq := SessionBranchBroadcastPayload{
+		SessionID:    "sess_1",
+		Prompt:       "Audit token verification.",
+		ReturnPolicy: BranchReturnPolicyAgentDecided,
+		MaxRounds:    &maxRounds,
+		Blocks:       []json.RawMessage{json.RawMessage(`{"type":"text","text":"Audit token verification."}`)},
+		Attachments:  []json.RawMessage{attRaw},
+		Targets: []BranchTargetSpec{
+			{
+				AgentProfileID:  "codex",
+				Title:           &branchTitle,
+				ConfigOverrides: map[string]string{"model": "gpt-6", "thought_level": "high"},
+			},
+		},
+	}
+	forkReq := SessionBranchForkPayload{
+		SessionID:       "sess_1",
+		AnchorEntryID:   "user_1",
+		AgentProfileID:  "codex",
+		AutoLand:        true,
+		ReturnPolicy:    BranchReturnPolicyDirect,
+		ConfigOverrides: map[string]string{"model": "gpt-6"},
+		McpServers:      []json.RawMessage{json.RawMessage(`{"name":"polyglot_app","type":"http","url":"https://gateway.example/mcp/sessions/sess_1"}`)},
+		SystemPrompt:    json.RawMessage(`"Stay concise."`),
+	}
+	landReq := SessionBranchLandPayload{
+		SessionID:            "sess_1",
+		BranchID:             branchID,
+		DirectInsertMaxChars: &directMax,
+		DisposeUpstream:      &disposeTrue,
+		LandedBy:             BranchLandedByAgent,
+	}
+	landRes := SessionBranchLandResultPayload{
+		SessionID:        "sess_1",
+		BranchID:         branchID,
+		SummaryEntryID:   "msg_sum_1",
+		DirectInserted:   true,
+		DisposedUpstream: false,
+		DisposalDeferred: true,
+		ReplacedExisting: false,
+		MainlineEpoch:    &epoch,
+	}
+	landBatchReq := SessionBranchLandBatchPayload{
+		SessionID:            "sess_1",
+		BranchIDs:            []string{"br_1", "br_2"},
+		SwitchAdopted:        false,
+		SummaryTexts:         map[string]string{"br_1": "Branch 1 findings"},
+		DirectInsertMaxChars: &directMax,
+		DisposeUpstream:      &disposeTrue,
+		LandedBy:             BranchLandedByUser,
+	}
+	landBatchRes := SessionBranchLandBatchResultPayload{
+		SessionID:     "sess_1",
+		MainlineEpoch: epoch,
+		Items: []SessionBranchLandBatchItem{
+			{
+				BranchID:         "br_1",
+				SummaryEntryID:   "land_1",
+				DirectInserted:   true,
+				DisposedUpstream: false,
+				DisposalDeferred: true,
+				ReplacedExisting: false,
+			},
+		},
+	}
+	cancelReq := SessionBranchCancelPayload{
+		SessionID: "sess_1",
+		BranchID:  branchID,
+	}
+	summaryIdx := SideBranchSummaryIndex{
+		BranchID:       branchID,
+		AgentProfileID: "codex",
+		Status:         "active",
+		AnchorEntryID:  "user_1",
+		SummaryPreview: &preview,
+		TurnStatus:     BranchTurnStatusRunning,
+		MessageCount:   &msgCount,
+	}
+	emptyTags := []string{}
+	updateReqClear := SessionBranchUpdatePayload{
+		SessionID: "sess_1",
+		BranchID:  branchID,
+		Tags:      &emptyTags,
+	}
+	searchReq := SessionSearchPayload{
+		Query:    "auth",
+		Scope:    SessionSearchScopeBranch,
+		BranchID: branchID,
+		Limit:    10,
+	}
+	approvalReq := ApprovalRequestPayload{
+		ApprovalID: "appr_br_1",
+		NodeID:     "node_1",
+		SessionID:  "sess_1",
+		BranchID:   branchID,
+		Kind:       "permission",
+		ReceivedAt: now,
+	}
+
 	checks := []struct {
 		def string
 		val any
@@ -734,6 +1095,17 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 		{"TranscriptEntry", summaryEntry},
 		{"SessionMainlineResetResult", resetResult},
 		{"SessionBranchDisposedEvent", disposed},
+		{"SessionBranchBroadcastRequest", broadcastReq},
+		{"SessionBranchForkRequest", forkReq},
+		{"SessionBranchLandRequest", landReq},
+		{"SessionBranchLandResult", landRes},
+		{"SessionBranchLandBatchRequest", landBatchReq},
+		{"SessionBranchLandBatchResult", landBatchRes},
+		{"SessionBranchCancelRequest", cancelReq},
+		{"SideBranchSummaryIndex", summaryIdx},
+		{"SessionBranchUpdateRequest", updateReqClear},
+		{"SessionSearchRequest", searchReq},
+		{"ApprovalRequestedEvent", approvalReq},
 	}
 	for _, tc := range checks {
 		raw, err := json.Marshal(tc.val)
@@ -745,7 +1117,65 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 			t.Fatalf("unmarshal %s: %v", tc.def, err)
 		}
 		if err := validateValueAgainstDef(doc, doc.Defs[tc.def], generic, tc.def); err != nil {
-			t.Fatalf("%s failed schema validation: %v", tc.def, err)
+			t.Fatalf("%s failed schema validation (%s): %v", tc.def, string(raw), err)
 		}
+	}
+}
+
+func TestSessionBranchUpdateTagsEmptyVsOmittedSerialization(t *testing.T) {
+	t.Parallel()
+
+	// 1. Omitted tags (nil pointer) MUST omit "tags" key on marshal.
+	var omitted SessionBranchUpdatePayload
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","branchId":"br1","title":"Renamed"}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted tags: %v", err)
+	}
+	if omitted.Tags != nil {
+		t.Fatalf("expected omitted Tags == nil, got %+v", *omitted.Tags)
+	}
+	omittedWire, err := json.Marshal(omitted)
+	if err != nil {
+		t.Fatalf("marshal omitted tags: %v", err)
+	}
+	var omittedObj map[string]any
+	if err := json.Unmarshal(omittedWire, &omittedObj); err != nil {
+		t.Fatalf("unmarshal omitted wire: %v", err)
+	}
+	if _, exists := omittedObj["tags"]; exists {
+		t.Fatalf("expected no tags key when omitted, got %s", string(omittedWire))
+	}
+
+	// 2. Explicit empty tags: [] MUST decode to non-nil empty slice and re-marshal as "tags":[].
+	var cleared SessionBranchUpdatePayload
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","branchId":"br1","tags":[]}`), &cleared); err != nil {
+		t.Fatalf("unmarshal empty tags: %v", err)
+	}
+	if cleared.Tags == nil || len(*cleared.Tags) != 0 {
+		t.Fatalf("expected non-nil empty slice for explicit tags:[], got %#v", cleared.Tags)
+	}
+	clearedWire, err := json.Marshal(cleared)
+	if err != nil {
+		t.Fatalf("marshal cleared tags: %v", err)
+	}
+	var clearedObj map[string]any
+	if err := json.Unmarshal(clearedWire, &clearedObj); err != nil {
+		t.Fatalf("unmarshal cleared wire: %v", err)
+	}
+	rawTags, exists := clearedObj["tags"]
+	if !exists {
+		t.Fatalf("explicit empty tags:[] was stripped by omitempty: %s", string(clearedWire))
+	}
+	arr, ok := rawTags.([]any)
+	if !ok || len(arr) != 0 {
+		t.Fatalf("expected tags to marshal as [], got %#v (%s)", rawTags, string(clearedWire))
+	}
+
+	// 3. Non-empty tags preserve values.
+	var populated SessionBranchUpdatePayload
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","branchId":"br1","tags":["perf","audit"]}`), &populated); err != nil {
+		t.Fatalf("unmarshal populated tags: %v", err)
+	}
+	if populated.Tags == nil || len(*populated.Tags) != 2 || (*populated.Tags)[0] != "perf" || (*populated.Tags)[1] != "audit" {
+		t.Fatalf("unexpected populated tags: %#v", populated.Tags)
 	}
 }
