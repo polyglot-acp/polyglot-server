@@ -15,6 +15,25 @@ const (
 	EntryTypeProviderHandoff  = "provider_handoff"
 )
 
+// ADR 0007 branch return policy, landing provenance, turn status, and search scope enums.
+const (
+	BranchReturnPolicyDirect       = "direct"
+	BranchReturnPolicyManual       = "manual"
+	BranchReturnPolicyAgentDecided = "agent_decided"
+
+	BranchLandedByUser  = "user"
+	BranchLandedByAgent = "agent"
+	BranchLandedByAuto  = "auto"
+
+	BranchTurnStatusIdle    = "idle"
+	BranchTurnStatusRunning = "running"
+	BranchTurnStatusError   = "error"
+
+	SessionSearchScopeMainline  = "mainline"
+	SessionSearchScopeBranch    = "branch"
+	SessionSearchScopeAllActive = "all_active"
+)
+
 // BoolPtr returns a pointer to v (used for required boolean fields such as
 // AssistantMessageEntry.isStreaming under additionalProperties:false schemas).
 func BoolPtr(v bool) *bool { return &v }
@@ -193,23 +212,29 @@ type TranscriptEntry struct {
 	Detached           bool                      `json:"detached,omitempty"`
 	DetachedAtEpoch    *int64                    `json:"detachedAtEpoch,omitempty"`
 	SummaryOfBranchID  *string                   `json:"summaryOfBranchId,omitempty"`
+	LandedBy           string                    `json:"landedBy,omitempty"`
 }
 
 // SideBranchRecord mirrors SideBranchRecord in hub-protocol-v1.schema.json (ADR 0007).
 type SideBranchRecord struct {
-	BranchID        string     `json:"branchId"`
-	AnchorEntryID   string     `json:"anchorEntryId"`
-	AgentProfileID  string     `json:"agentProfileId"`
-	Status          string     `json:"status"` // "active" | "landed" | "detached"
-	MainlineEpoch   int64      `json:"mainlineEpoch"`
-	Title           *string    `json:"title,omitempty"`
-	WorktreePath    *string    `json:"worktreePath,omitempty"`
-	SummaryEntryID  *string    `json:"summaryEntryId,omitempty"`
-	DetachedAtEpoch *int64     `json:"detachedAtEpoch,omitempty"`
-	Pinned          bool       `json:"pinned,omitempty"`
-	Tags            []string   `json:"tags,omitempty"`
-	CreatedAt       time.Time  `json:"createdAt"`
-	UpdatedAt       *time.Time `json:"updatedAt,omitempty"`
+	BranchID                 string     `json:"branchId"`
+	AnchorEntryID            string     `json:"anchorEntryId"`
+	AgentProfileID           string     `json:"agentProfileId"`
+	Status                   string     `json:"status"` // "active" | "landed" | "detached"
+	MainlineEpoch            int64      `json:"mainlineEpoch"`
+	Title                    *string    `json:"title,omitempty"`
+	WorktreePath             *string    `json:"worktreePath,omitempty"`
+	SummaryEntryID           *string    `json:"summaryEntryId,omitempty"`
+	DetachedAtEpoch          *int64     `json:"detachedAtEpoch,omitempty"`
+	Pinned                   bool       `json:"pinned,omitempty"`
+	Tags                     []string   `json:"tags,omitempty"`
+	ReturnPolicy             string     `json:"returnPolicy,omitempty"` // "direct" | "manual" | "agent_decided"
+	LandedBy                 string     `json:"landedBy,omitempty"`     // "user" | "agent" | "auto"
+	TurnStatus               string     `json:"turnStatus,omitempty"`   // "idle" | "running" | "error"
+	SuppressedQuestionsCount int        `json:"suppressedQuestionsCount,omitempty"`
+	HasUnlandedUpdates       bool       `json:"hasUnlandedUpdates,omitempty"`
+	CreatedAt                time.Time  `json:"createdAt"`
+	UpdatedAt                *time.Time `json:"updatedAt,omitempty"`
 }
 
 // BranchHandleRecord mirrors BranchHandleRecord in hub-protocol-v1.schema.json (ADR 0007).

@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1314,5 +1315,483 @@ func TestPromptQueueControlAndElicitationApprovalForwarding(t *testing.T) {
 	}
 	if resPayload.ApprovalID != "appr-q-1" || resPayload.Outcome.Kind != "elicitation_accept" || resPayload.Outcome.Content["env"] != "prod" {
 		t.Fatalf("unexpected elicitation resolved broadcast: %+v", resPayload)
+	}
+}
+
+func TestSessionBranchDisposedUnsolicitedAndCorrelatedFanOut(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Desktop Host", auth.RoleDual)
+	_, clientB := th.pairAndDial("Web Client B", auth.RoleClient)
+	_, clientC := th.pairAndDial("Web Client C", auth.RoleClient)
+	_, clientOther := th.pairAndDial("Other Session Client", auth.RoleClient)
+	_, clientUnsub := th.pairAndDial("Unsubscribed Client", auth.RoleClient)
+
+	registerNode(t, nodeWS, "node-br", "Desktop Host", []protocol.SessionSummary{
+		{ID: "sess-1", Title: "Main", WorkspacePath: "/workspace/demo", HasWorkspace: true, AgentID: "agy", Status: "idle"},
+		{ID: "sess-other", Title: "Other", WorkspacePath: "/workspace/demo", HasWorkspace: true, AgentID: "agy", Status: "idle"},
+	})
+
+	subscribe := func(ws *websocket.Conn, sessionID string) {
+		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+			NodeID:    "node-br",
+			SessionID: sessionID,
+		})
+		subEnv.NodeID = "node-br"
+		writeEnvelope(t, ws, subEnv)
+		_ = readUntilType(t, ws, protocol.TypeAck)
+		_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+	}
+	subscribe(clientB, "sess-1")
+	subscribe(clientC, "sess-1")
+	subscribe(clientOther, "sess-other")
+
+	// assertNoPendingEvent sends a Hub-local invalid request so the Hub's FIFO priority
+	// reply proves no earlier event (e.g. session.branch.disposed) was queued on ws,
+	// without triggering a coder/websocket read-timeout connection close.
+	assertNoPendingEvent := func(ws *websocket.Conn, label string) {
+		t.Helper()
+		probe, _ := protocol.NewEnvelope(protocol.TypeSessionBranchCancel, protocol.SessionBranchCancelPayload{
+			NodeID:    "node-br",
+			SessionID: "sess-1",
+		})
+		writeEnvelope(t, ws, probe)
+		errEnv := readUntilType(t, ws, protocol.TypeError)
+		if errEnv.CorrelationID != probe.ID {
+			t.Fatalf("%s sentinel error correlationId = %q, want %q", label, errEnv.CorrelationID, probe.ID)
+		}
+	}
+
+	// 1. Unsolicited session.branch.disposed (CorrelationID == "") MUST fan out to all sess-1 subscribers.
+	unsolicitedEnv, err := protocol.NewEnvelope(protocol.TypeSessionBranchDisposed, protocol.SessionBranchDisposedPayload{
+		SessionID:      "sess-1",
+		BranchID:       "br-auto-1",
+		AgentProfileID: "codex",
+		Reason:         "landed",
+		ClosedUpstream: true,
+		DeleteOutcome:  "deleted",
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(unsolicited disposed): %v", err)
+	}
+	unsolicitedEnv.NodeID = "node-br"
+	writeEnvelope(t, nodeWS, unsolicitedEnv)
+
+	for name, ws := range map[string]*websocket.Conn{"clientB": clientB, "clientC": clientC} {
+		got := readUntilType(t, ws, protocol.TypeSessionBranchDisposed)
+		if got.CorrelationID != "" || got.NodeID != "node-br" {
+			t.Fatalf("%s unsolicited header = (corr=%q, node=%q), want (\"\", \"node-br\")", name, got.CorrelationID, got.NodeID)
+		}
+		p, err := protocol.DecodePayload[protocol.SessionBranchDisposedPayload](got)
+		if err != nil || p.BranchID != "br-auto-1" || p.Reason != "landed" || !p.ClosedUpstream {
+			t.Fatalf("%s unexpected unsolicited payload: %+v err=%v", name, p, err)
+		}
+	}
+	assertNoPendingEvent(clientOther, "clientOther (unsolicited)")
+	assertNoPendingEvent(clientUnsub, "clientUnsub (unsolicited)")
+
+	// 2. Correlated session.branch.dispose from subscribed Client B:
+	//    Client B receives ONE correlated reply (no duplicate), Client C receives fan-out with empty correlationId.
+	dispReqB, _ := protocol.NewEnvelope(protocol.TypeSessionBranchDispose, protocol.SessionBranchDisposePayload{
+		NodeID:    "node-br",
+		SessionID: "sess-1",
+		BranchID:  "br-explicit-2",
+		Reason:    "pruned",
+	})
+	writeEnvelope(t, clientB, dispReqB)
+
+	fwdB := readUntilType(t, nodeWS, protocol.TypeSessionBranchDispose)
+	if fwdB.CorrelationID != dispReqB.ID || fwdB.NodeID != "node-br" {
+		t.Fatalf("forwarded dispose header = (corr=%q, node=%q), want (%q, \"node-br\")", fwdB.CorrelationID, fwdB.NodeID, dispReqB.ID)
+	}
+	var fwdBMap map[string]any
+	if err := json.Unmarshal(fwdB.Payload, &fwdBMap); err != nil {
+		t.Fatalf("unmarshal forwarded dispose payload: %v", err)
+	}
+	if _, hasNodeID := fwdBMap["nodeId"]; hasNodeID {
+		t.Fatalf("expected nodeId stripped from forwarded dispose payload, got %s", string(fwdB.Payload))
+	}
+
+	replyB, _ := protocol.NewEnvelope(protocol.TypeSessionBranchDisposed, protocol.SessionBranchDisposedPayload{
+		SessionID:      "sess-1",
+		BranchID:       "br-explicit-2",
+		AgentProfileID: "codex",
+		Reason:         "pruned",
+		ClosedUpstream: true,
+		DeleteOutcome:  "closed_only",
+	})
+	replyB.NodeID = "node-br"
+	replyB.CorrelationID = fwdB.CorrelationID
+	writeEnvelope(t, nodeWS, replyB)
+
+	gotB := readUntilType(t, clientB, protocol.TypeSessionBranchDisposed)
+	if gotB.CorrelationID != dispReqB.ID {
+		t.Fatalf("clientB correlated reply correlationId = %q, want %q", gotB.CorrelationID, dispReqB.ID)
+	}
+	assertNoPendingEvent(clientB, "clientB (must not receive duplicate fan-out)")
+
+	gotC := readUntilType(t, clientC, protocol.TypeSessionBranchDisposed)
+	if gotC.CorrelationID != "" {
+		t.Fatalf("clientC fan-out correlationId = %q, want empty", gotC.CorrelationID)
+	}
+	pC, _ := protocol.DecodePayload[protocol.SessionBranchDisposedPayload](gotC)
+	if pC.BranchID != "br-explicit-2" {
+		t.Fatalf("clientC fan-out branchId = %q, want br-explicit-2", pC.BranchID)
+	}
+
+	// 3. Correlated dispose from UNSUBSCRIBED Client E:
+	//    Client E receives correlated reply, AND subscribed Clients B & C both receive fan-out!
+	dispReqE, _ := protocol.NewEnvelope(protocol.TypeSessionBranchDispose, protocol.SessionBranchDisposePayload{
+		SessionID: "sess-1",
+		BranchID:  "br-explicit-3",
+		Reason:    "detached",
+	})
+	dispReqE.NodeID = "node-br"
+	writeEnvelope(t, clientUnsub, dispReqE)
+
+	fwdE := readUntilType(t, nodeWS, protocol.TypeSessionBranchDispose)
+	replyE, _ := protocol.NewEnvelope(protocol.TypeSessionBranchDisposed, protocol.SessionBranchDisposedPayload{
+		SessionID:      "sess-1",
+		BranchID:       "br-explicit-3",
+		AgentProfileID: "gemini",
+		Reason:         "detached",
+		ClosedUpstream: false,
+		DeleteOutcome:  "skipped_unsupported",
+	})
+	replyE.NodeID = "node-br"
+	replyE.CorrelationID = fwdE.CorrelationID
+	writeEnvelope(t, nodeWS, replyE)
+
+	gotE := readUntilType(t, clientUnsub, protocol.TypeSessionBranchDisposed)
+	if gotE.CorrelationID != dispReqE.ID {
+		t.Fatalf("clientUnsub correlated reply correlationId = %q, want %q", gotE.CorrelationID, dispReqE.ID)
+	}
+	for name, ws := range map[string]*websocket.Conn{"clientB": clientB, "clientC": clientC} {
+		got := readUntilType(t, ws, protocol.TypeSessionBranchDisposed)
+		p, _ := protocol.DecodePayload[protocol.SessionBranchDisposedPayload](got)
+		if got.CorrelationID != "" || p.BranchID != "br-explicit-3" {
+			t.Fatalf("%s fan-out mismatch: corr=%q branchId=%q", name, got.CorrelationID, p.BranchID)
+		}
+	}
+
+	// 4. Client peer attempting to emit session.branch.disposed must be rejected with forbidden_node.
+	spoof, _ := protocol.NewEnvelope(protocol.TypeSessionBranchDisposed, protocol.SessionBranchDisposedPayload{
+		SessionID:      "sess-1",
+		BranchID:       "br-spoof",
+		AgentProfileID: "codex",
+		Reason:         "pruned",
+		ClosedUpstream: false,
+		DeleteOutcome:  "failed",
+	})
+	spoof.NodeID = "node-br"
+	writeEnvelope(t, clientB, spoof)
+	errEnv := readUntilType(t, clientB, protocol.TypeError)
+	errPayload, _ := protocol.DecodePayload[protocol.ErrorPayload](errEnv)
+	if errPayload.Code != "forbidden_node" {
+		t.Fatalf("spoof error code = %q, want forbidden_node", errPayload.Code)
+	}
+}
+
+func TestSessionBranchUpdateTagsEmptyVsOmittedThroughHub(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Desktop Host", auth.RoleDual)
+	_, clientWS := th.pairAndDial("Web Client", auth.RoleClient)
+	registerNode(t, nodeWS, "node-tags", "Desktop Host", nil)
+
+	// 1. Explicit empty tags: [] must survive Hub decoding/forwarding intact.
+	clearEnv := protocol.Envelope{
+		Version:   protocol.ProtocolVersion,
+		ID:        "req-clear-tags",
+		Type:      protocol.TypeSessionBranchUpdate,
+		Timestamp: time.Now().UTC(),
+		NodeID:    "node-tags",
+		Payload:   json.RawMessage(`{"nodeId":"node-tags","sessionId":"sess-1","branchId":"br-1","tags":[]}`),
+	}
+	writeEnvelope(t, clientWS, clearEnv)
+
+	fwdClear := readUntilType(t, nodeWS, protocol.TypeSessionBranchUpdate)
+	if fwdClear.NodeID != "node-tags" || fwdClear.CorrelationID != "req-clear-tags" {
+		t.Fatalf("forwarded clear header = (node=%q, corr=%q)", fwdClear.NodeID, fwdClear.CorrelationID)
+	}
+	var clearObj map[string]any
+	if err := json.Unmarshal(fwdClear.Payload, &clearObj); err != nil {
+		t.Fatalf("unmarshal forwarded clear payload: %v", err)
+	}
+	if _, hasNodeID := clearObj["nodeId"]; hasNodeID {
+		t.Fatalf("expected nodeId stripped from forwarded payload: %s", string(fwdClear.Payload))
+	}
+	rawTags, exists := clearObj["tags"]
+	if !exists {
+		t.Fatalf("explicit tags:[] was stripped by Hub: %s", string(fwdClear.Payload))
+	}
+	arr, ok := rawTags.([]any)
+	if !ok || len(arr) != 0 {
+		t.Fatalf("expected tags:[], got %#v (%s)", rawTags, string(fwdClear.Payload))
+	}
+
+	// 2. Omitted tags (title-only update) must NOT inject a tags key.
+	titleEnv := protocol.Envelope{
+		Version:   protocol.ProtocolVersion,
+		ID:        "req-title-only",
+		Type:      protocol.TypeSessionBranchUpdate,
+		Timestamp: time.Now().UTC(),
+		NodeID:    "node-tags",
+		Payload:   json.RawMessage(`{"sessionId":"sess-1","branchId":"br-1","title":"New Title"}`),
+	}
+	writeEnvelope(t, clientWS, titleEnv)
+
+	fwdTitle := readUntilType(t, nodeWS, protocol.TypeSessionBranchUpdate)
+	var titleObj map[string]any
+	if err := json.Unmarshal(fwdTitle.Payload, &titleObj); err != nil {
+		t.Fatalf("unmarshal forwarded title payload: %v", err)
+	}
+	if _, hasTags := titleObj["tags"]; hasTags {
+		t.Fatalf("omitted tags should remain absent in forwarded payload: %s", string(fwdTitle.Payload))
+	}
+	if titleObj["title"] != "New Title" {
+		t.Fatalf("title mismatch: %#v", titleObj["title"])
+	}
+}
+
+func TestSessionBranchBroadcastLandBatchCancelAndSearchRouting(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Desktop Host", auth.RoleDual)
+	_, clientWS := th.pairAndDial("Web Client", auth.RoleClient)
+	registerNode(t, nodeWS, "node-ops", "Desktop Host", []protocol.SessionSummary{
+		{ID: "sess-ops", Title: "Ops", WorkspacePath: "/workspace/demo", HasWorkspace: true, AgentID: "agy", Status: "idle"},
+	})
+
+	// 1. Broadcast rejects empty / whitespace-only prompt when no blocks/attachments are supplied.
+	for _, badPrompt := range []string{"", "   \t\n  "} {
+		badEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchBroadcast, protocol.SessionBranchBroadcastPayload{
+			NodeID:    "node-ops",
+			SessionID: "sess-ops",
+			Prompt:    badPrompt,
+			Targets:   []protocol.BranchTargetSpec{{AgentProfileID: "codex"}},
+		})
+		writeEnvelope(t, clientWS, badEnv)
+		errEnv := readUntilType(t, clientWS, protocol.TypeError)
+		errPayload, _ := protocol.DecodePayload[protocol.ErrorPayload](errEnv)
+		if errEnv.CorrelationID != badEnv.ID || errPayload.Code != "invalid_payload" {
+			t.Fatalf("empty broadcast prompt %q -> (corr=%q, code=%q), want (%q, invalid_payload)", badPrompt, errEnv.CorrelationID, errPayload.Code, badEnv.ID)
+		}
+	}
+
+	// 2. Valid broadcast with returnPolicy, maxRounds, configOverrides, and payload-only nodeId forwards cleanly.
+	maxRounds := 3
+	bcEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchBroadcast, protocol.SessionBranchBroadcastPayload{
+		NodeID:       "node-ops",
+		SessionID:    "sess-ops",
+		Prompt:       "Compare locking strategies.",
+		ReturnPolicy: protocol.BranchReturnPolicyAgentDecided,
+		MaxRounds:    &maxRounds,
+		Targets: []protocol.BranchTargetSpec{
+			{AgentProfileID: "codex", ConfigOverrides: map[string]string{"model": "gpt-6"}},
+			{AgentProfileID: "gemini", ConfigOverrides: map[string]string{"thought_level": "high"}},
+		},
+	})
+	writeEnvelope(t, clientWS, bcEnv)
+
+	fwdBC := readUntilType(t, nodeWS, protocol.TypeSessionBranchBroadcast)
+	if fwdBC.NodeID != "node-ops" || fwdBC.CorrelationID != bcEnv.ID {
+		t.Fatalf("forwarded broadcast header = (node=%q, corr=%q)", fwdBC.NodeID, fwdBC.CorrelationID)
+	}
+	var bcRaw map[string]any
+	_ = json.Unmarshal(fwdBC.Payload, &bcRaw)
+	if _, hasNodeID := bcRaw["nodeId"]; hasNodeID {
+		t.Fatalf("expected nodeId stripped from forwarded broadcast payload: %s", string(fwdBC.Payload))
+	}
+	fwdBCPayload, err := protocol.DecodePayload[protocol.SessionBranchBroadcastPayload](fwdBC)
+	if err != nil {
+		t.Fatalf("DecodePayload(broadcast): %v", err)
+	}
+	if fwdBCPayload.ReturnPolicy != protocol.BranchReturnPolicyAgentDecided || fwdBCPayload.MaxRounds == nil || *fwdBCPayload.MaxRounds != 3 ||
+		len(fwdBCPayload.Targets) != 2 || fwdBCPayload.Targets[0].ConfigOverrides["model"] != "gpt-6" {
+		t.Fatalf("broadcast fields dropped: %+v", fwdBCPayload)
+	}
+
+	// 3. session.branch.land_batch validation + forwarding + correlated .result routing.
+	badBatch, _ := protocol.NewEnvelope(protocol.TypeSessionBranchLandBatch, protocol.SessionBranchLandBatchPayload{
+		NodeID:    "node-ops",
+		SessionID: "sess-ops",
+		BranchIDs: []string{},
+	})
+	writeEnvelope(t, clientWS, badBatch)
+	badBatchErr := readUntilType(t, clientWS, protocol.TypeError)
+	if badBatchErr.CorrelationID != badBatch.ID {
+		t.Fatalf("badBatch error correlationId = %q, want %q", badBatchErr.CorrelationID, badBatch.ID)
+	}
+
+	disposeTrue := true
+	directMax := 2000
+	batchEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchLandBatch, protocol.SessionBranchLandBatchPayload{
+		NodeID:               "node-ops",
+		SessionID:            "sess-ops",
+		BranchIDs:            []string{"br_1", "br_2"},
+		SwitchAdopted:        false,
+		SummaryTexts:         map[string]string{"br_1": "Concise summary 1"},
+		DirectInsertMaxChars: &directMax,
+		DisposeUpstream:      &disposeTrue,
+		LandedBy:             protocol.BranchLandedByUser,
+	})
+	writeEnvelope(t, clientWS, batchEnv)
+
+	fwdBatch := readUntilType(t, nodeWS, protocol.TypeSessionBranchLandBatch)
+	if fwdBatch.NodeID != "node-ops" || fwdBatch.CorrelationID != batchEnv.ID {
+		t.Fatalf("forwarded land_batch header = (node=%q, corr=%q)", fwdBatch.NodeID, fwdBatch.CorrelationID)
+	}
+	fwdBatchPayload, err := protocol.DecodePayload[protocol.SessionBranchLandBatchPayload](fwdBatch)
+	if err != nil || len(fwdBatchPayload.BranchIDs) != 2 || fwdBatchPayload.LandedBy != protocol.BranchLandedByUser || fwdBatchPayload.SummaryTexts["br_1"] != "Concise summary 1" {
+		t.Fatalf("unexpected forwarded land_batch payload: %+v err=%v", fwdBatchPayload, err)
+	}
+
+	batchResEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchLandBatchResult, protocol.SessionBranchLandBatchResultPayload{
+		SessionID:     "sess-ops",
+		MainlineEpoch: 2,
+		Items: []protocol.SessionBranchLandBatchItem{
+			{BranchID: "br_1", SummaryEntryID: "land_1", DirectInserted: true, DisposedUpstream: true},
+			{BranchID: "br_2", SummaryEntryID: "land_2", DirectInserted: true, DisposedUpstream: false, DisposalDeferred: true},
+		},
+	})
+	batchResEnv.NodeID = "node-ops"
+	batchResEnv.CorrelationID = fwdBatch.CorrelationID
+	writeEnvelope(t, nodeWS, batchResEnv)
+
+	gotBatchRes := readUntilType(t, clientWS, protocol.TypeSessionBranchLandBatchResult)
+	if gotBatchRes.CorrelationID != batchEnv.ID {
+		t.Fatalf("land_batch.result correlationId = %q, want %q", gotBatchRes.CorrelationID, batchEnv.ID)
+	}
+	resPayload, err := protocol.DecodePayload[protocol.SessionBranchLandBatchResultPayload](gotBatchRes)
+	if err != nil || resPayload.MainlineEpoch != 2 || len(resPayload.Items) != 2 || !resPayload.Items[1].DisposalDeferred {
+		t.Fatalf("unexpected land_batch.result payload: %+v err=%v", resPayload, err)
+	}
+
+	// 4. session.branch.cancel validation + forwarding + correlated ack routing.
+	badCancel, _ := protocol.NewEnvelope(protocol.TypeSessionBranchCancel, protocol.SessionBranchCancelPayload{
+		NodeID:    "node-ops",
+		SessionID: "sess-ops",
+		BranchID:  "   ",
+	})
+	writeEnvelope(t, clientWS, badCancel)
+	badCancelErr := readUntilType(t, clientWS, protocol.TypeError)
+	if badCancelErr.CorrelationID != badCancel.ID {
+		t.Fatalf("badCancel error correlationId = %q, want %q", badCancelErr.CorrelationID, badCancel.ID)
+	}
+
+	cancelEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchCancel, protocol.SessionBranchCancelPayload{
+		NodeID:    "node-ops",
+		SessionID: "sess-ops",
+		BranchID:  "br_2",
+	})
+	writeEnvelope(t, clientWS, cancelEnv)
+
+	fwdCancel := readUntilType(t, nodeWS, protocol.TypeSessionBranchCancel)
+	if fwdCancel.NodeID != "node-ops" || fwdCancel.CorrelationID != cancelEnv.ID {
+		t.Fatalf("forwarded cancel header = (node=%q, corr=%q)", fwdCancel.NodeID, fwdCancel.CorrelationID)
+	}
+	fwdCancelPayload, err := protocol.DecodePayload[protocol.SessionBranchCancelPayload](fwdCancel)
+	if err != nil || fwdCancelPayload.SessionID != "sess-ops" || fwdCancelPayload.BranchID != "br_2" {
+		t.Fatalf("unexpected forwarded cancel payload: %+v err=%v", fwdCancelPayload, err)
+	}
+	writeEnvelope(t, nodeWS, protocol.NewAckEnvelope(fwdCancel.CorrelationID, "node-ops", "branch_cancelled"))
+	gotCancelAck := readUntilType(t, clientWS, protocol.TypeAck)
+	if gotCancelAck.CorrelationID != cancelEnv.ID {
+		t.Fatalf("cancel ack correlationId = %q, want %q", gotCancelAck.CorrelationID, cancelEnv.ID)
+	}
+
+	// 5. session.search with scope + branchId forwards cleanly and routes session.search.result back.
+	searchEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSearch, protocol.SessionSearchPayload{
+		NodeID:   "node-ops",
+		Query:    "locking",
+		Scope:    protocol.SessionSearchScopeBranch,
+		BranchID: "br_1",
+		Limit:    15,
+	})
+	writeEnvelope(t, clientWS, searchEnv)
+
+	fwdSearch := readUntilType(t, nodeWS, protocol.TypeSessionSearch)
+	fwdSearchPayload, err := protocol.DecodePayload[protocol.SessionSearchPayload](fwdSearch)
+	if err != nil || fwdSearchPayload.Query != "locking" || fwdSearchPayload.Scope != protocol.SessionSearchScopeBranch || fwdSearchPayload.BranchID != "br_1" {
+		t.Fatalf("unexpected forwarded search payload: %+v err=%v", fwdSearchPayload, err)
+	}
+	searchResEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSearchResult, protocol.SessionSearchResultPayload{
+		Query:     "locking",
+		TotalHits: 1,
+		Hits: []protocol.SessionSearchHit{
+			{
+				SessionID:     "sess-ops",
+				SessionTitle:  "Ops",
+				WorkspacePath: "/workspace/demo",
+				ActiveAgentID: "agy",
+				Snippet:       "Compare locking strategies.",
+				MatchCount:    1,
+			},
+		},
+	})
+	searchResEnv.NodeID = "node-ops"
+	searchResEnv.CorrelationID = fwdSearch.CorrelationID
+	writeEnvelope(t, nodeWS, searchResEnv)
+
+	gotSearchRes := readUntilType(t, clientWS, protocol.TypeSessionSearchResult)
+	if gotSearchRes.CorrelationID != searchEnv.ID {
+		t.Fatalf("search result correlationId = %q, want %q", gotSearchRes.CorrelationID, searchEnv.ID)
+	}
+
+	// 6. session.delta with mainline_reset & side_branches_replace updates cached node session metadata,
+	//    and approval.requested preserves branchId across fan-out.
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-ops",
+		SessionID: "sess-ops",
+	})
+	subEnv.NodeID = "node-ops"
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+	nextEpoch := int64(3)
+	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:    "node-ops",
+		SessionID: "sess-ops",
+		Seq:       1,
+		Ops: []protocol.TranscriptDeltaOp{
+			{Op: "mainline_reset", AnchorEntryID: "u1", MainlineEpoch: &nextEpoch},
+			{
+				Op: "side_branches_replace",
+				SideBranches: []protocol.SideBranchRecord{
+					{BranchID: "br_1", AnchorEntryID: "u1", AgentProfileID: "codex", Status: "active", MainlineEpoch: 3, CreatedAt: time.Now().UTC()},
+					{BranchID: "br_2", AnchorEntryID: "u1", AgentProfileID: "gemini", Status: "landed", MainlineEpoch: 3, CreatedAt: time.Now().UTC()},
+				},
+			},
+		},
+	})
+	deltaEnv.NodeID = "node-ops"
+	writeEnvelope(t, nodeWS, deltaEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeSessionDelta)
+
+	nodeInfo, ok := th.hub.FindNode("node-ops")
+	if !ok || len(nodeInfo.Sessions) != 1 || nodeInfo.Sessions[0].MainlineEpoch != 3 || nodeInfo.Sessions[0].ActiveBranchCount != 1 {
+		t.Fatalf("expected Hub node session cache updated to epoch=3 activeBranches=1, got %+v", nodeInfo.Sessions)
+	}
+
+	apprEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalRequested, protocol.ApprovalRequestPayload{
+		ApprovalID: "appr-branch-1",
+		NodeID:     "node-ops",
+		SessionID:  "sess-ops",
+		BranchID:   "br_1",
+		Kind:       "permission",
+		ReceivedAt: time.Now().UTC(),
+	})
+	apprEnv.NodeID = "node-ops"
+	writeEnvelope(t, nodeWS, apprEnv)
+
+	gotAppr := readUntilType(t, clientWS, protocol.TypeApprovalRequested)
+	apprPayload, err := protocol.DecodePayload[protocol.ApprovalRequestPayload](gotAppr)
+	if err != nil || apprPayload.BranchID != "br_1" {
+		t.Fatalf("expected approval branchId=\"br_1\" preserved across Hub, got %+v err=%v", apprPayload, err)
 	}
 }

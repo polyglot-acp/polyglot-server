@@ -601,3 +601,114 @@ func validatePersistedCloudEntriesAgainstSoTSchema(t *testing.T, sqlStore *db.SQ
 		t.Fatalf("persisted cloud_entries count = %d, want %d", count, wantCount)
 	}
 }
+
+func TestLegacyCloudChatSchemaUpgradesIdempotentlyWithADR0007Columns(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-cloud-chat.db")
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	sqlStore, err := db.OpenSQLite(ctx, dbPath, db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = sqlStore.Close() }()
+
+	// Seed pre-ADR-0007 cloud_sessions & cloud_entries tables lacking branch columns.
+	legacyDDL := `
+CREATE TABLE cloud_sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  profile_id TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  track TEXT NOT NULL,
+  mode_preference TEXT NOT NULL,
+  routing_reason TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  system_prompt TEXT NOT NULL DEFAULT '',
+  enable_google_search INTEGER NOT NULL DEFAULT 0,
+  worker_id TEXT NOT NULL DEFAULT '',
+  node_id TEXT NOT NULL DEFAULT '',
+  upgraded_from TEXT NOT NULL DEFAULT '',
+  hydrated INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE cloud_entries (
+  id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  agent_id TEXT,
+  model_id TEXT,
+  model_label TEXT,
+  payload_json TEXT NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  PRIMARY KEY (session_id, seq),
+  FOREIGN KEY (session_id) REFERENCES cloud_sessions(id) ON DELETE CASCADE
+);`
+	if _, err := sqlStore.SQLDB().ExecContext(ctx, legacyDDL); err != nil {
+		t.Fatalf("create legacy tables: %v", err)
+	}
+
+	if _, err := sqlStore.SQLDB().ExecContext(ctx, `
+INSERT INTO cloud_sessions (id, user_id, title, track, mode_preference, provider_id, created_at_ms, updated_at_ms)
+VALUES ('cs_legacy_1', 'usr_sa', 'Legacy Session', 'direct', 'direct', 'gemini', ?, ?)`,
+		now.UnixMilli(), now.UnixMilli(),
+	); err != nil {
+		t.Fatalf("insert legacy session: %v", err)
+	}
+	entryJSON, _ := json.Marshal(protocol.NewUserPromptEntry("ent_1", "Legacy prompt", now))
+	if _, err := sqlStore.SQLDB().ExecContext(ctx, `
+INSERT INTO cloud_entries (id, session_id, seq, kind, payload_json, timestamp_ms)
+VALUES ('ent_1', 'cs_legacy_1', 0, 'user_prompt', ?, ?)`,
+		string(entryJSON), now.UnixMilli(),
+	); err != nil {
+		t.Fatalf("insert legacy entry: %v", err)
+	}
+
+	// Opening sessionStore twice must upgrade legacy tables idempotently and preserve existing rows.
+	store1, err := openSessionStore(ctx, sqlStore.SQLDB())
+	if err != nil {
+		t.Fatalf("openSessionStore #1: %v", err)
+	}
+	if _, err := openSessionStore(ctx, sqlStore.SQLDB()); err != nil {
+		t.Fatalf("openSessionStore #2 (idempotency): %v", err)
+	}
+
+	// Verify ADR 0007 columns exist with safe defaults.
+	var mainlineEpoch int64
+	var sideBranchesJSON, branchHandlesJSON string
+	if err := sqlStore.SQLDB().QueryRowContext(ctx,
+		`SELECT mainline_epoch, side_branches_json, branch_handles_json FROM cloud_sessions WHERE id = 'cs_legacy_1'`,
+	).Scan(&mainlineEpoch, &sideBranchesJSON, &branchHandlesJSON); err != nil {
+		t.Fatalf("query upgraded cloud_sessions columns: %v", err)
+	}
+	if mainlineEpoch != 0 || sideBranchesJSON != "[]" || branchHandlesJSON != "[]" {
+		t.Fatalf("unexpected upgraded defaults: epoch=%d branches=%q handles=%q", mainlineEpoch, sideBranchesJSON, branchHandlesJSON)
+	}
+
+	// Append one branch entry and one detached entry; loadSessionHeaders must count only active mainline entries.
+	brID := "br_side_1"
+	sideEntry := protocol.NewAssistantMessageEntry("ent_side_1", "Side branch draft", now.Add(time.Second), "gemini", "gemini-4-hydrogen", nil, nil)
+	sideEntry.BranchID = &brID
+	detachedEntry := protocol.NewAssistantMessageEntry("ent_det_1", "Detached mainline reply", now.Add(2*time.Second), "gemini", "gemini-4-hydrogen", nil, nil)
+	detachedEntry.Detached = true
+	landedEntry := protocol.NewAssistantMessageEntry("ent_land_1", "Landed reply", now.Add(3*time.Second), "gemini", "gemini-4-hydrogen", nil, nil)
+	landedEntry.SummaryOfBranchID = &brID
+	landedEntry.LandedBy = protocol.BranchLandedByAgent
+
+	if err := store1.appendEntries(ctx, "cs_legacy_1", 1, []protocol.TranscriptEntry{sideEntry, detachedEntry, landedEntry}, "gemini-4-hydrogen", now.Add(3*time.Second)); err != nil {
+		t.Fatalf("appendEntries with ADR 0007 metadata: %v", err)
+	}
+
+	headers, err := store1.loadSessionHeaders(ctx)
+	if err != nil {
+		t.Fatalf("loadSessionHeaders: %v", err)
+	}
+	rec := headers["cs_legacy_1"]
+	if rec == nil || rec.EntryCount != 2 {
+		t.Fatalf("expected active mainline EntryCount == 2 (legacy user_prompt + landed reply), got %+v", rec)
+	}
+	validatePersistedCloudEntriesAgainstSoTSchema(t, sqlStore, "cs_legacy_1", 4)
+}

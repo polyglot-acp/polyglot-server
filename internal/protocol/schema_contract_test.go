@@ -686,12 +686,17 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 	summaryOf := "br-review-1"
 
 	branch := SideBranchRecord{
-		BranchID:       branchID,
-		AnchorEntryID:  "user_1",
-		AgentProfileID: "codex",
-		Status:         "landed",
-		MainlineEpoch:  1,
-		CreatedAt:      now,
+		BranchID:                 branchID,
+		AnchorEntryID:            "user_1",
+		AgentProfileID:           "codex",
+		Status:                   "landed",
+		MainlineEpoch:            1,
+		ReturnPolicy:             BranchReturnPolicyAgentDecided,
+		LandedBy:                 BranchLandedByAgent,
+		TurnStatus:               BranchTurnStatusIdle,
+		SuppressedQuestionsCount: 1,
+		HasUnlandedUpdates:       false,
+		CreatedAt:                now,
 	}
 	handle := BranchHandleRecord{
 		BranchID:         branchID,
@@ -706,6 +711,7 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 	summaryEntry.Detached = true
 	summaryEntry.DetachedAtEpoch = &epoch
 	summaryEntry.SummaryOfBranchID = &summaryOf
+	summaryEntry.LandedBy = BranchLandedByAgent
 
 	resetResult := SessionMainlineResetResultPayload{
 		SessionID:             "sess_1",
@@ -725,6 +731,120 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 		DeleteOutcome:  "deleted",
 	}
 
+	maxRounds := 2
+	directMax := 2000
+	msgCount := 3
+	disposeTrue := true
+	branchTitle := "Security Review"
+	preview := "Checked auth paths."
+	attRaw, err := json.Marshal(ComposerAttachment{
+		ID:          "att_1",
+		Kind:        "file",
+		DisplayName: "auth.go",
+	})
+	if err != nil {
+		t.Fatalf("marshal attachment: %v", err)
+	}
+
+	broadcastReq := SessionBranchBroadcastPayload{
+		SessionID:    "sess_1",
+		Prompt:       "Audit token verification.",
+		ReturnPolicy: BranchReturnPolicyAgentDecided,
+		MaxRounds:    &maxRounds,
+		Blocks:       []json.RawMessage{json.RawMessage(`{"type":"text","text":"Audit token verification."}`)},
+		Attachments:  []json.RawMessage{attRaw},
+		Targets: []BranchTargetSpec{
+			{
+				AgentProfileID:  "codex",
+				Title:           &branchTitle,
+				ConfigOverrides: map[string]string{"model": "gpt-6", "thought_level": "high"},
+			},
+		},
+	}
+	forkReq := SessionBranchForkPayload{
+		SessionID:       "sess_1",
+		AnchorEntryID:   "user_1",
+		AgentProfileID:  "codex",
+		AutoLand:        true,
+		ReturnPolicy:    BranchReturnPolicyDirect,
+		ConfigOverrides: map[string]string{"model": "gpt-6"},
+		McpServers:      []json.RawMessage{json.RawMessage(`{"name":"polyglot_app","type":"http","url":"https://gateway.example/mcp/sessions/sess_1"}`)},
+		SystemPrompt:    json.RawMessage(`"Stay concise."`),
+	}
+	landReq := SessionBranchLandPayload{
+		SessionID:            "sess_1",
+		BranchID:             branchID,
+		DirectInsertMaxChars: &directMax,
+		DisposeUpstream:      &disposeTrue,
+		LandedBy:             BranchLandedByAgent,
+	}
+	landRes := SessionBranchLandResultPayload{
+		SessionID:        "sess_1",
+		BranchID:         branchID,
+		SummaryEntryID:   "msg_sum_1",
+		DirectInserted:   true,
+		DisposedUpstream: false,
+		DisposalDeferred: true,
+		ReplacedExisting: false,
+		MainlineEpoch:    &epoch,
+	}
+	landBatchReq := SessionBranchLandBatchPayload{
+		SessionID:            "sess_1",
+		BranchIDs:            []string{"br_1", "br_2"},
+		SwitchAdopted:        false,
+		SummaryTexts:         map[string]string{"br_1": "Branch 1 findings"},
+		DirectInsertMaxChars: &directMax,
+		DisposeUpstream:      &disposeTrue,
+		LandedBy:             BranchLandedByUser,
+	}
+	landBatchRes := SessionBranchLandBatchResultPayload{
+		SessionID:     "sess_1",
+		MainlineEpoch: epoch,
+		Items: []SessionBranchLandBatchItem{
+			{
+				BranchID:         "br_1",
+				SummaryEntryID:   "land_1",
+				DirectInserted:   true,
+				DisposedUpstream: false,
+				DisposalDeferred: true,
+				ReplacedExisting: false,
+			},
+		},
+	}
+	cancelReq := SessionBranchCancelPayload{
+		SessionID: "sess_1",
+		BranchID:  branchID,
+	}
+	summaryIdx := SideBranchSummaryIndex{
+		BranchID:       branchID,
+		AgentProfileID: "codex",
+		Status:         "active",
+		AnchorEntryID:  "user_1",
+		SummaryPreview: &preview,
+		TurnStatus:     BranchTurnStatusRunning,
+		MessageCount:   &msgCount,
+	}
+	emptyTags := []string{}
+	updateReqClear := SessionBranchUpdatePayload{
+		SessionID: "sess_1",
+		BranchID:  branchID,
+		Tags:      &emptyTags,
+	}
+	searchReq := SessionSearchPayload{
+		Query:    "auth",
+		Scope:    SessionSearchScopeBranch,
+		BranchID: branchID,
+		Limit:    10,
+	}
+	approvalReq := ApprovalRequestPayload{
+		ApprovalID: "appr_br_1",
+		NodeID:     "node_1",
+		SessionID:  "sess_1",
+		BranchID:   branchID,
+		Kind:       "permission",
+		ReceivedAt: now,
+	}
+
 	checks := []struct {
 		def string
 		val any
@@ -734,6 +854,17 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 		{"TranscriptEntry", summaryEntry},
 		{"SessionMainlineResetResult", resetResult},
 		{"SessionBranchDisposedEvent", disposed},
+		{"SessionBranchBroadcastRequest", broadcastReq},
+		{"SessionBranchForkRequest", forkReq},
+		{"SessionBranchLandRequest", landReq},
+		{"SessionBranchLandResult", landRes},
+		{"SessionBranchLandBatchRequest", landBatchReq},
+		{"SessionBranchLandBatchResult", landBatchRes},
+		{"SessionBranchCancelRequest", cancelReq},
+		{"SideBranchSummaryIndex", summaryIdx},
+		{"SessionBranchUpdateRequest", updateReqClear},
+		{"SessionSearchRequest", searchReq},
+		{"ApprovalRequestedEvent", approvalReq},
 	}
 	for _, tc := range checks {
 		raw, err := json.Marshal(tc.val)
@@ -745,7 +876,65 @@ func TestSideBranchAndMainlineResetConformToHubProtocolV1Schema(t *testing.T) {
 			t.Fatalf("unmarshal %s: %v", tc.def, err)
 		}
 		if err := validateValueAgainstDef(doc, doc.Defs[tc.def], generic, tc.def); err != nil {
-			t.Fatalf("%s failed schema validation: %v", tc.def, err)
+			t.Fatalf("%s failed schema validation (%s): %v", tc.def, string(raw), err)
 		}
+	}
+}
+
+func TestSessionBranchUpdateTagsEmptyVsOmittedSerialization(t *testing.T) {
+	t.Parallel()
+
+	// 1. Omitted tags (nil pointer) MUST omit "tags" key on marshal.
+	var omitted SessionBranchUpdatePayload
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","branchId":"br1","title":"Renamed"}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted tags: %v", err)
+	}
+	if omitted.Tags != nil {
+		t.Fatalf("expected omitted Tags == nil, got %+v", *omitted.Tags)
+	}
+	omittedWire, err := json.Marshal(omitted)
+	if err != nil {
+		t.Fatalf("marshal omitted tags: %v", err)
+	}
+	var omittedObj map[string]any
+	if err := json.Unmarshal(omittedWire, &omittedObj); err != nil {
+		t.Fatalf("unmarshal omitted wire: %v", err)
+	}
+	if _, exists := omittedObj["tags"]; exists {
+		t.Fatalf("expected no tags key when omitted, got %s", string(omittedWire))
+	}
+
+	// 2. Explicit empty tags: [] MUST decode to non-nil empty slice and re-marshal as "tags":[].
+	var cleared SessionBranchUpdatePayload
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","branchId":"br1","tags":[]}`), &cleared); err != nil {
+		t.Fatalf("unmarshal empty tags: %v", err)
+	}
+	if cleared.Tags == nil || len(*cleared.Tags) != 0 {
+		t.Fatalf("expected non-nil empty slice for explicit tags:[], got %#v", cleared.Tags)
+	}
+	clearedWire, err := json.Marshal(cleared)
+	if err != nil {
+		t.Fatalf("marshal cleared tags: %v", err)
+	}
+	var clearedObj map[string]any
+	if err := json.Unmarshal(clearedWire, &clearedObj); err != nil {
+		t.Fatalf("unmarshal cleared wire: %v", err)
+	}
+	rawTags, exists := clearedObj["tags"]
+	if !exists {
+		t.Fatalf("explicit empty tags:[] was stripped by omitempty: %s", string(clearedWire))
+	}
+	arr, ok := rawTags.([]any)
+	if !ok || len(arr) != 0 {
+		t.Fatalf("expected tags to marshal as [], got %#v (%s)", rawTags, string(clearedWire))
+	}
+
+	// 3. Non-empty tags preserve values.
+	var populated SessionBranchUpdatePayload
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","branchId":"br1","tags":["perf","audit"]}`), &populated); err != nil {
+		t.Fatalf("unmarshal populated tags: %v", err)
+	}
+	if populated.Tags == nil || len(*populated.Tags) != 2 || (*populated.Tags)[0] != "perf" || (*populated.Tags)[1] != "audit" {
+		t.Fatalf("unexpected populated tags: %#v", populated.Tags)
 	}
 }
