@@ -206,6 +206,8 @@ type SideBranchRecord struct {
 	WorktreePath    *string    `json:"worktreePath,omitempty"`
 	SummaryEntryID  *string    `json:"summaryEntryId,omitempty"`
 	DetachedAtEpoch *int64     `json:"detachedAtEpoch,omitempty"`
+	Pinned          bool       `json:"pinned,omitempty"`
+	Tags            []string   `json:"tags,omitempty"`
 	CreatedAt       time.Time  `json:"createdAt"`
 	UpdatedAt       *time.Time `json:"updatedAt,omitempty"`
 }

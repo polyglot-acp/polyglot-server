@@ -273,12 +273,14 @@ type SessionBranchForkPayload struct {
 
 // SessionBranchLandPayload mirrors SessionBranchLandRequest in hub-protocol-v1.schema.json.
 type SessionBranchLandPayload struct {
-	NodeID               string  `json:"nodeId,omitempty"`
-	SessionID            string  `json:"sessionId"`
-	BranchID             string  `json:"branchId"`
-	SummaryText          *string `json:"summaryText,omitempty"`
-	DirectInsertMaxChars *int    `json:"directInsertMaxChars,omitempty"`
-	DisposeUpstream      *bool   `json:"disposeUpstream,omitempty"`
+	NodeID                string  `json:"nodeId,omitempty"`
+	SessionID             string  `json:"sessionId"`
+	BranchID              string  `json:"branchId"`
+	SummaryText           *string `json:"summaryText,omitempty"`
+	DirectInsertMaxChars  *int    `json:"directInsertMaxChars,omitempty"`
+	DisposeUpstream       *bool   `json:"disposeUpstream,omitempty"`
+	SwitchAdopted         bool    `json:"switchAdopted,omitempty"`
+	ReplaceSummaryEntryID *string `json:"replaceSummaryEntryId,omitempty"`
 }
 
 // SessionBranchLandResultPayload mirrors SessionBranchLandResult in hub-protocol-v1.schema.json.
@@ -288,6 +290,7 @@ type SessionBranchLandResultPayload struct {
 	SummaryEntryID   string `json:"summaryEntryId"`
 	DirectInserted   bool   `json:"directInserted"`
 	DisposedUpstream bool   `json:"disposedUpstream"`
+	ReplacedExisting bool   `json:"replacedExisting,omitempty"`
 }
 
 // SessionBranchPrunePayload mirrors SessionBranchPruneRequest in hub-protocol-v1.schema.json.
@@ -315,6 +318,7 @@ type SessionBranchPeekPayload struct {
 	BranchID                *string `json:"branchId,omitempty"`
 	SinceEntryID            *string `json:"sinceEntryId,omitempty"`
 	IncludeSiblingSummaries *bool   `json:"includeSiblingSummaries,omitempty"`
+	ReadBranchID            *string `json:"readBranchId,omitempty"`
 }
 
 // SessionBranchPeekResultPayload mirrors SessionBranchPeekResult in hub-protocol-v1.schema.json.
@@ -323,6 +327,36 @@ type SessionBranchPeekResultPayload struct {
 	MainlineEpoch    int                      `json:"mainlineEpoch"`
 	MainlineDelta    []TranscriptEntry        `json:"mainlineDelta"`
 	SiblingSummaries []SideBranchSummaryIndex `json:"siblingSummaries"`
+	PeerEntries      []TranscriptEntry        `json:"peerEntries,omitempty"`
+}
+
+// SessionBranchSendPayload mirrors SessionBranchSendRequest in hub-protocol-v1.schema.json (ADR 0007 M3).
+type SessionBranchSendPayload struct {
+	NodeID            string            `json:"nodeId,omitempty"`
+	SessionID         string            `json:"sessionId"`
+	BranchID          string            `json:"branchId"`
+	Prompt            string            `json:"prompt"`
+	BypassPermissions bool              `json:"bypassPermissions,omitempty"`
+	McpServers        []json.RawMessage `json:"mcpServers,omitempty"`
+	SystemPrompt      json.RawMessage   `json:"systemPrompt,omitempty"`
+	EnvOverrides      map[string]string `json:"envOverrides,omitempty"`
+}
+
+// SessionBranchUpdatePayload mirrors SessionBranchUpdateRequest in hub-protocol-v1.schema.json (ADR 0007 M3).
+type SessionBranchUpdatePayload struct {
+	NodeID    string   `json:"nodeId,omitempty"`
+	SessionID string   `json:"sessionId"`
+	BranchID  string   `json:"branchId"`
+	Title     *string  `json:"title,omitempty"`
+	Pinned    *bool    `json:"pinned,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+}
+
+// SessionBranchRestorePayload mirrors SessionBranchRestoreRequest in hub-protocol-v1.schema.json (ADR 0007 M3).
+type SessionBranchRestorePayload struct {
+	NodeID    string `json:"nodeId,omitempty"`
+	SessionID string `json:"sessionId"`
+	BranchID  string `json:"branchId"`
 }
 
 // SessionDeltaPayload mirrors SessionDelta in hub-protocol-v1.schema.json.
