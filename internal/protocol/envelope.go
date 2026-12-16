@@ -58,6 +58,9 @@ const (
 	TypeSessionBranchPrune           = "session.branch.prune"
 	TypeSessionBranchPeek            = "session.branch.peek"
 	TypeSessionBranchPeekResult      = "session.branch.peek.result"
+	TypeSessionBranchSend            = "session.branch.send"
+	TypeSessionBranchUpdate          = "session.branch.update"
+	TypeSessionBranchRestore         = "session.branch.restore"
 
 	// Prompt delivery: canonical `prompt.send` and M1 alias `session.prompt`.
 	TypePromptSend         = "prompt.send"
