@@ -48,8 +48,16 @@ const (
 	TypeSessionMainlineReset       = "session.mainline.reset"
 	TypeSessionMainlineResetResult = "session.mainline.reset.result"
 	TypeSessionMainlineUndoReset   = "session.mainline.undo_reset"
-	TypeSessionBranchDispose       = "session.branch.dispose"
-	TypeSessionBranchDisposed      = "session.branch.disposed"
+	TypeSessionBranchDispose         = "session.branch.dispose"
+	TypeSessionBranchDisposed        = "session.branch.disposed"
+	TypeSessionBranchBroadcast       = "session.branch.broadcast"
+	TypeSessionBranchBroadcastResult = "session.branch.broadcast.result"
+	TypeSessionBranchFork            = "session.branch.fork"
+	TypeSessionBranchLand            = "session.branch.land"
+	TypeSessionBranchLandResult      = "session.branch.land.result"
+	TypeSessionBranchPrune           = "session.branch.prune"
+	TypeSessionBranchPeek            = "session.branch.peek"
+	TypeSessionBranchPeekResult      = "session.branch.peek.result"
 
 	// Prompt delivery: canonical `prompt.send` and M1 alias `session.prompt`.
 	TypePromptSend         = "prompt.send"
