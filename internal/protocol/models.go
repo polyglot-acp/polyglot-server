@@ -214,6 +214,27 @@ type TranscriptEntry struct {
 	SummaryOfBranchID  *string                   `json:"summaryOfBranchId,omitempty"`
 	LandedBy           string                    `json:"landedBy,omitempty"`
 	MergeGroupID       string                    `json:"mergeGroupId,omitempty"`
+	LandedTrace        []TranscriptEntry         `json:"landedTrace,omitempty"`
+}
+
+// MarshalJSON preserves the schema-required `"text": ""` field for text-bearing entry
+// variants (e.g. tool-only landed `assistant_message` with `landedTrace`, ADR 0003 §2.3)
+// without emitting `"text"` on non-text variants (`tool_call`, `local_shell`, `provider_handoff`).
+func (e TranscriptEntry) MarshalJSON() ([]byte, error) {
+	type transcriptEntryAlias TranscriptEntry
+	if e.Text == "" && (e.Type == "assistant_message" || e.Type == "user_prompt" || e.Type == "thought") {
+		raw, err := json.Marshal(transcriptEntryAlias(e))
+		if err != nil {
+			return nil, err
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
+		m["text"] = json.RawMessage(`""`)
+		return json.Marshal(m)
+	}
+	return json.Marshal(transcriptEntryAlias(e))
 }
 
 // SideBranchRecord mirrors SideBranchRecord in hub-protocol-v1.schema.json (ADR 0007).
