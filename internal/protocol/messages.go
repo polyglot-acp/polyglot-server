@@ -170,12 +170,13 @@ type TranscriptDeltaOp struct {
 	PreviousEpoch       *int64               `json:"previousEpoch,omitempty"`
 	MainlineEpoch       *int64               `json:"mainlineEpoch,omitempty"`
 	RestoredEpoch       *int64               `json:"restoredEpoch,omitempty"`
-	DetachedEntryIDs    []string             `json:"detachedEntryIds,omitempty"`
-	DetachedBranchIDs   []string             `json:"detachedBranchIds,omitempty"`
-	RestoredEntryIDs    []string             `json:"restoredEntryIds,omitempty"`
-	RestoredBranchIDs   []string             `json:"restoredBranchIds,omitempty"`
-	SideBranches        []SideBranchRecord   `json:"sideBranches,omitempty"`
-	BranchHandles       []BranchHandleRecord `json:"branchHandles,omitempty"`
+	DetachedEntryIDs    []string             `json:"detachedEntryIds,omitzero"`
+	DetachedBranchIDs   []string             `json:"detachedBranchIds,omitzero"`
+	UnlandedBranchIDs   []string             `json:"unlandedBranchIds,omitempty"`
+	RestoredEntryIDs    []string             `json:"restoredEntryIds,omitzero"`
+	RestoredBranchIDs   []string             `json:"restoredBranchIds,omitzero"`
+	SideBranches        []SideBranchRecord   `json:"sideBranches,omitzero"`
+	BranchHandles       []BranchHandleRecord `json:"branchHandles,omitzero"`
 	BranchID            *string              `json:"branchId,omitempty"`
 	Raw                 json.RawMessage      `json:"-"`
 }
@@ -185,6 +186,7 @@ type SessionMainlineResetPayload struct {
 	NodeID        string  `json:"nodeId,omitempty"`
 	SessionID     string  `json:"sessionId"`
 	AnchorEntryID string  `json:"anchorEntryId"`
+	IncludeAnchor bool    `json:"includeAnchor,omitempty"`
 	Reason        *string `json:"reason,omitempty"`
 }
 
@@ -196,7 +198,9 @@ type SessionMainlineResetResultPayload struct {
 	MainlineEpoch         int64    `json:"mainlineEpoch"`
 	DetachedEntryIDs      []string `json:"detachedEntryIds"`
 	DetachedBranchIDs     []string `json:"detachedBranchIds"`
+	UnlandedBranchIDs     []string `json:"unlandedBranchIds,omitempty"`
 	InvalidatedHandleKeys []string `json:"invalidatedHandleKeys"`
+	NoOp                  bool     `json:"noOp,omitempty"`
 }
 
 // SessionMainlineUndoResetPayload mirrors SessionMainlineUndoResetRequest in hub-protocol-v1.schema.json.
@@ -291,6 +295,8 @@ type SessionBranchLandPayload struct {
 	SwitchAdopted         bool    `json:"switchAdopted,omitempty"`
 	ReplaceSummaryEntryID *string `json:"replaceSummaryEntryId,omitempty"`
 	LandedBy              string  `json:"landedBy,omitempty"` // "user" | "agent" | "auto"
+	MergeGroupID          string  `json:"mergeGroupId,omitempty"`
+	SkipSummarization     bool    `json:"skipSummarization,omitempty"`
 }
 
 // SessionBranchLandResultPayload mirrors SessionBranchLandResult in hub-protocol-v1.schema.json.
@@ -303,6 +309,8 @@ type SessionBranchLandResultPayload struct {
 	DisposalDeferred bool   `json:"disposalDeferred,omitempty"`
 	ReplacedExisting bool   `json:"replacedExisting,omitempty"`
 	MainlineEpoch    *int64 `json:"mainlineEpoch,omitempty"`
+	MergeGroupID     string `json:"mergeGroupId,omitempty"`
+	Summarized       bool   `json:"summarized,omitempty"`
 }
 
 // SessionBranchLandBatchPayload mirrors SessionBranchLandBatchRequest in hub-protocol-v1.schema.json.
@@ -315,6 +323,8 @@ type SessionBranchLandBatchPayload struct {
 	DirectInsertMaxChars *int              `json:"directInsertMaxChars,omitempty"`
 	DisposeUpstream      *bool             `json:"disposeUpstream,omitempty"`
 	LandedBy             string            `json:"landedBy,omitempty"` // "user" | "agent" | "auto"
+	MergeGroupID         string            `json:"mergeGroupId,omitempty"`
+	SkipSummarization    bool              `json:"skipSummarization,omitempty"`
 }
 
 // SessionBranchLandBatchItem mirrors SessionBranchLandBatchItem in hub-protocol-v1.schema.json.
@@ -325,12 +335,14 @@ type SessionBranchLandBatchItem struct {
 	DisposedUpstream bool   `json:"disposedUpstream"`
 	DisposalDeferred bool   `json:"disposalDeferred,omitempty"`
 	ReplacedExisting bool   `json:"replacedExisting,omitempty"`
+	Summarized       bool   `json:"summarized,omitempty"`
 }
 
 // SessionBranchLandBatchResultPayload mirrors SessionBranchLandBatchResult in hub-protocol-v1.schema.json.
 type SessionBranchLandBatchResultPayload struct {
 	SessionID     string                       `json:"sessionId"`
 	MainlineEpoch int64                        `json:"mainlineEpoch"`
+	MergeGroupID  string                       `json:"mergeGroupId,omitempty"`
 	Items         []SessionBranchLandBatchItem `json:"items"`
 }
 

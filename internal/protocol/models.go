@@ -213,6 +213,7 @@ type TranscriptEntry struct {
 	DetachedAtEpoch    *int64                    `json:"detachedAtEpoch,omitempty"`
 	SummaryOfBranchID  *string                   `json:"summaryOfBranchId,omitempty"`
 	LandedBy           string                    `json:"landedBy,omitempty"`
+	MergeGroupID       string                    `json:"mergeGroupId,omitempty"`
 }
 
 // SideBranchRecord mirrors SideBranchRecord in hub-protocol-v1.schema.json (ADR 0007).
@@ -230,6 +231,7 @@ type SideBranchRecord struct {
 	Tags                     []string   `json:"tags,omitempty"`
 	ReturnPolicy             string     `json:"returnPolicy,omitempty"` // "direct" | "manual" | "agent_decided"
 	LandedBy                 string     `json:"landedBy,omitempty"`     // "user" | "agent" | "auto"
+	MergeGroupID             string     `json:"mergeGroupId,omitempty"`
 	TurnStatus               string     `json:"turnStatus,omitempty"`   // "idle" | "running" | "error"
 	SuppressedQuestionsCount int        `json:"suppressedQuestionsCount,omitempty"`
 	HasUnlandedUpdates       bool       `json:"hasUnlandedUpdates,omitempty"`

@@ -39,6 +39,8 @@ type jsonSchemaDef struct {
 	AdditionalProperties any                      `json:"additionalProperties"`
 	Properties           map[string]jsonSchemaDef `json:"properties"`
 	Items                *jsonSchemaDef           `json:"items"`
+	MinItems             *int                     `json:"minItems"`
+	MaxItems             *int                     `json:"maxItems"`
 }
 
 func loadPinnedSoTSchema(t *testing.T) hubProtocolSchemaDoc {
@@ -300,11 +302,19 @@ func validateValueAgainstDef(doc hubProtocolSchemaDoc, def jsonSchemaDef, val an
 			return validateObjectAgainstDef(doc, def, m, path)
 		}
 	}
-	if actualType == "array" && def.Items != nil {
+	if actualType == "array" {
 		if arr, ok := val.([]any); ok {
-			for i, item := range arr {
-				if err := validateValueAgainstDef(doc, *def.Items, item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
-					return err
+			if def.MinItems != nil && len(arr) < *def.MinItems {
+				return fmt.Errorf("%s: array length %d < minItems %d", path, len(arr), *def.MinItems)
+			}
+			if def.MaxItems != nil && len(arr) > *def.MaxItems {
+				return fmt.Errorf("%s: array length %d > maxItems %d", path, len(arr), *def.MaxItems)
+			}
+			if def.Items != nil {
+				for i, item := range arr {
+					if err := validateValueAgainstDef(doc, *def.Items, item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -750,6 +760,65 @@ func TestGoldenHubFixturesRoundTripWithoutDroppingFields(t *testing.T) {
 			t.Fatalf("unexpected session_search_branch_scope: %+v", searchReq)
 		}
 	})
+
+	// 9. ADR 0007 v2 golden cases (mergeGroupId, skipSummarization, summarized, includeAnchor, unlandedBranchIds, noOp, entry_update).
+	var resetV2Req SessionMainlineResetPayload
+	roundTripCase("session_mainline_reset_include_anchor", &resetV2Req, func() {
+		if resetV2Req.SessionID != "sess-golden-1" || resetV2Req.AnchorEntryID != "entry-u2" || !resetV2Req.IncludeAnchor {
+			t.Fatalf("unexpected session_mainline_reset_include_anchor: %+v", resetV2Req)
+		}
+	})
+	var resetV2Res SessionMainlineResetResultPayload
+	roundTripCase("session_mainline_reset_result_v2", &resetV2Res, func() {
+		if resetV2Res.MainlineEpoch != 2 || len(resetV2Res.UnlandedBranchIDs) != 1 || resetV2Res.UnlandedBranchIDs[0] != "br-u1-1" || resetV2Res.NoOp {
+			t.Fatalf("unexpected session_mainline_reset_result_v2: %+v", resetV2Res)
+		}
+	})
+	var resetNoopRes SessionMainlineResetResultPayload
+	roundTripCase("session_mainline_reset_result_noop", &resetNoopRes, func() {
+		if resetNoopRes.PreviousEpoch != 0 || resetNoopRes.MainlineEpoch != 0 || !resetNoopRes.NoOp || len(resetNoopRes.DetachedEntryIDs) != 0 {
+			t.Fatalf("unexpected session_mainline_reset_result_noop: %+v", resetNoopRes)
+		}
+	})
+	var landV2Req SessionBranchLandPayload
+	roundTripCase("session_branch_land_v2", &landV2Req, func() {
+		if landV2Req.MergeGroupID != "mg-golden-0001" || !landV2Req.SkipSummarization || landV2Req.LandedBy != BranchLandedByUser {
+			t.Fatalf("unexpected session_branch_land_v2: %+v", landV2Req)
+		}
+	})
+	var landV2Res SessionBranchLandResultPayload
+	roundTripCase("session_branch_land_result_v2", &landV2Res, func() {
+		if landV2Res.MergeGroupID != "mg-golden-0001" || !landV2Res.Summarized || landV2Res.DirectInserted {
+			t.Fatalf("unexpected session_branch_land_result_v2: %+v", landV2Res)
+		}
+	})
+	var landBatchV2Req SessionBranchLandBatchPayload
+	roundTripCase("session_branch_land_batch_v2", &landBatchV2Req, func() {
+		if landBatchV2Req.MergeGroupID != "mg-golden-0002" || landBatchV2Req.SkipSummarization || len(landBatchV2Req.BranchIDs) != 2 {
+			t.Fatalf("unexpected session_branch_land_batch_v2: %+v", landBatchV2Req)
+		}
+	})
+	var landBatchV2Res SessionBranchLandBatchResultPayload
+	roundTripCase("session_branch_land_batch_result_v2", &landBatchV2Res, func() {
+		if landBatchV2Res.MergeGroupID != "mg-golden-0002" || len(landBatchV2Res.Items) != 2 || !landBatchV2Res.Items[0].Summarized || landBatchV2Res.Items[1].Summarized {
+			t.Fatalf("unexpected session_branch_land_batch_result_v2: %+v", landBatchV2Res)
+		}
+	})
+	var deltaV2 SessionDeltaPayload
+	roundTripCase("session_delta_v2_convergence_and_reset", &deltaV2, func() {
+		if deltaV2.Seq != 22 || len(deltaV2.Ops) != 3 {
+			t.Fatalf("unexpected session_delta_v2_convergence_and_reset: %+v", deltaV2)
+		}
+		if deltaV2.Ops[0].Op != "entry_update" || deltaV2.Ops[0].EntryID != "land_1" || deltaV2.Ops[0].Entry == nil || deltaV2.Ops[0].Entry.MergeGroupID != "mg-golden-0002" {
+			t.Fatalf("entry_update op dropped mergeGroupId: %+v", deltaV2.Ops[0])
+		}
+		if deltaV2.Ops[1].Op != "side_branches_replace" || len(deltaV2.Ops[1].SideBranches) != 1 || deltaV2.Ops[1].SideBranches[0].MergeGroupID != "mg-golden-0002" {
+			t.Fatalf("side_branches_replace op dropped mergeGroupId: %+v", deltaV2.Ops[1])
+		}
+		if deltaV2.Ops[2].Op != "mainline_reset" || len(deltaV2.Ops[2].UnlandedBranchIDs) != 1 || deltaV2.Ops[2].UnlandedBranchIDs[0] != "br-agy-1" {
+			t.Fatalf("mainline_reset op dropped unlandedBranchIds: %+v", deltaV2.Ops[2])
+		}
+	})
 }
 
 func lookupEnvelopePayloadDef(doc hubProtocolSchemaDoc, msgType string) (jsonSchemaDef, bool) {
@@ -1177,5 +1246,138 @@ func TestSessionBranchUpdateTagsEmptyVsOmittedSerialization(t *testing.T) {
 	}
 	if populated.Tags == nil || len(*populated.Tags) != 2 || (*populated.Tags)[0] != "perf" || (*populated.Tags)[1] != "audit" {
 		t.Fatalf("unexpected populated tags: %#v", populated.Tags)
+	}
+}
+
+func TestADR0007V2FieldsAndBroadcastCapSchemaContract(t *testing.T) {
+	t.Parallel()
+
+	doc := loadPinnedSoTSchema(t)
+	now := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
+	epoch := int64(2)
+	branchID := "br-v2-1"
+
+	// 1. V2 structs with mergeGroupId, skipSummarization, summarized, includeAnchor, unlandedBranchIds, noOp.
+	landedEntry := NewAssistantMessageEntry("ent-v2-1", "Synthesized summary.", now, "agy", "gemini-4-neon", nil, nil)
+	landedEntry.SummaryOfBranchID = &branchID
+	landedEntry.LandedBy = BranchLandedByUser
+	landedEntry.MergeGroupID = "mg-v2-1"
+
+	branchRec := SideBranchRecord{
+		BranchID:       branchID,
+		AnchorEntryID:  "ent-u1",
+		AgentProfileID: "agy",
+		Status:         "landed",
+		MainlineEpoch:  epoch,
+		LandedBy:       BranchLandedByUser,
+		MergeGroupID:   "mg-v2-1",
+		CreatedAt:      now,
+	}
+
+	resetReq := SessionMainlineResetPayload{
+		SessionID:     "sess-v2",
+		AnchorEntryID: "ent-u2",
+		IncludeAnchor: true,
+	}
+	resetResNoOp := SessionMainlineResetResultPayload{
+		SessionID:             "sess-v2",
+		AnchorEntryID:         "ent-tail",
+		PreviousEpoch:         0,
+		MainlineEpoch:         0,
+		DetachedEntryIDs:      []string{},
+		DetachedBranchIDs:     []string{},
+		UnlandedBranchIDs:     []string{},
+		InvalidatedHandleKeys: []string{},
+		NoOp:                  true,
+	}
+	landReq := SessionBranchLandPayload{
+		SessionID:         "sess-v2",
+		BranchID:          branchID,
+		LandedBy:          BranchLandedByUser,
+		MergeGroupID:      "mg-v2-1",
+		SkipSummarization: true,
+	}
+	landRes := SessionBranchLandResultPayload{
+		SessionID:        "sess-v2",
+		BranchID:         branchID,
+		SummaryEntryID:   "ent-v2-1",
+		DirectInserted:   false,
+		DisposedUpstream: true,
+		MainlineEpoch:    &epoch,
+		MergeGroupID:     "mg-v2-1",
+		Summarized:       true,
+	}
+	landBatchReq := SessionBranchLandBatchPayload{
+		SessionID:         "sess-v2",
+		BranchIDs:         []string{"br-v2-1", "br-v2-2"},
+		LandedBy:          BranchLandedByUser,
+		MergeGroupID:      "mg-v2-1",
+		SkipSummarization: true,
+	}
+	landBatchRes := SessionBranchLandBatchResultPayload{
+		SessionID:     "sess-v2",
+		MainlineEpoch: epoch,
+		MergeGroupID:  "mg-v2-1",
+		Items: []SessionBranchLandBatchItem{
+			{BranchID: "br-v2-1", SummaryEntryID: "ent-v2-1", DirectInserted: false, DisposedUpstream: true, Summarized: true},
+			{BranchID: "br-v2-2", SummaryEntryID: "ent-v2-2", DirectInserted: true, DisposedUpstream: true, Summarized: false},
+		},
+	}
+
+	// 2. Broadcast with 10 targets conforms to SoT schema maxItems: 10.
+	tenTargets := make([]BranchTargetSpec, 10)
+	for i := range tenTargets {
+		tenTargets[i] = BranchTargetSpec{AgentProfileID: "gemini"}
+	}
+	broadcast10 := SessionBranchBroadcastPayload{
+		SessionID: "sess-v2",
+		Prompt:    "Compare 10 slots.",
+		Targets:   tenTargets,
+	}
+
+	checks := []struct {
+		def string
+		val any
+	}{
+		{"TranscriptEntry", landedEntry},
+		{"SideBranchRecord", branchRec},
+		{"SessionMainlineResetRequest", resetReq},
+		{"SessionMainlineResetResult", resetResNoOp},
+		{"SessionBranchLandRequest", landReq},
+		{"SessionBranchLandResult", landRes},
+		{"SessionBranchLandBatchRequest", landBatchReq},
+		{"SessionBranchLandBatchResult", landBatchRes},
+		{"SessionBranchBroadcastRequest", broadcast10},
+	}
+	for _, tc := range checks {
+		raw, err := json.Marshal(tc.val)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", tc.def, err)
+		}
+		var generic any
+		if err := json.Unmarshal(raw, &generic); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.def, err)
+		}
+		if err := validateValueAgainstDef(doc, doc.Defs[tc.def], generic, tc.def); err != nil {
+			t.Fatalf("%s failed v2 schema validation (%s): %v", tc.def, string(raw), err)
+		}
+	}
+
+	// 3. Broadcast with 11 targets MUST fail SoT schema maxItems: 10.
+	broadcast11 := SessionBranchBroadcastPayload{
+		SessionID: "sess-v2",
+		Prompt:    "Too many slots.",
+		Targets:   append(append([]BranchTargetSpec(nil), tenTargets...), BranchTargetSpec{AgentProfileID: "codex"}),
+	}
+	raw11, err := json.Marshal(broadcast11)
+	if err != nil {
+		t.Fatalf("marshal broadcast11: %v", err)
+	}
+	var generic11 any
+	if err := json.Unmarshal(raw11, &generic11); err != nil {
+		t.Fatalf("unmarshal broadcast11: %v", err)
+	}
+	if err := validateValueAgainstDef(doc, doc.Defs["SessionBranchBroadcastRequest"], generic11, "SessionBranchBroadcastRequest"); err == nil {
+		t.Fatalf("expected 11-target SessionBranchBroadcastRequest to fail schema maxItems=10 validation, but it passed")
 	}
 }
