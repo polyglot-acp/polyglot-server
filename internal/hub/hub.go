@@ -22,6 +22,8 @@ import (
 const (
 	// DefaultMaxDelegationDepth matches Polyglot's cross-session recursion guardrail.
 	DefaultMaxDelegationDepth = 5
+	// MaxBroadcastTargets matches ADR 0007 v2's broadcast target concurrency cap (1..=10).
+	MaxBroadcastTargets = 10
 )
 
 type sessionKey struct {
@@ -844,6 +846,10 @@ func (h *Hub) handleSessionBranchBroadcast(peer *Peer, env protocol.Envelope) {
 	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
 	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || len(payload.Targets) == 0 {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.broadcast requires nodeId, sessionId, and at least one target"))
+		return
+	}
+	if len(payload.Targets) > MaxBroadcastTargets {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", fmt.Sprintf("session.branch.broadcast supports at most %d targets", MaxBroadcastTargets)))
 		return
 	}
 	if strings.TrimSpace(payload.Prompt) == "" && len(payload.Blocks) == 0 && len(payload.Attachments) == 0 {

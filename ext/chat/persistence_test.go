@@ -697,6 +697,7 @@ VALUES ('ent_1', 'cs_legacy_1', 0, 'user_prompt', ?, ?)`,
 	landedEntry := protocol.NewAssistantMessageEntry("ent_land_1", "Landed reply", now.Add(3*time.Second), "gemini", "gemini-4-hydrogen", nil, nil)
 	landedEntry.SummaryOfBranchID = &brID
 	landedEntry.LandedBy = protocol.BranchLandedByAgent
+	landedEntry.MergeGroupID = "mg_legacy_1"
 
 	if err := store1.appendEntries(ctx, "cs_legacy_1", 1, []protocol.TranscriptEntry{sideEntry, detachedEntry, landedEntry}, "gemini-4-hydrogen", now.Add(3*time.Second)); err != nil {
 		t.Fatalf("appendEntries with ADR 0007 metadata: %v", err)
@@ -709,6 +710,13 @@ VALUES ('ent_1', 'cs_legacy_1', 0, 'user_prompt', ?, ?)`,
 	rec := headers["cs_legacy_1"]
 	if rec == nil || rec.EntryCount != 2 {
 		t.Fatalf("expected active mainline EntryCount == 2 (legacy user_prompt + landed reply), got %+v", rec)
+	}
+	loadedEntries, err := store1.loadAllEntries(ctx, "cs_legacy_1")
+	if err != nil {
+		t.Fatalf("loadAllEntries: %v", err)
+	}
+	if len(loadedEntries) != 4 || loadedEntries[3].MergeGroupID != "mg_legacy_1" {
+		t.Fatalf("expected landed entry MergeGroupID preserved in SQLite payload_json, got %+v", loadedEntries)
 	}
 	validatePersistedCloudEntriesAgainstSoTSchema(t, sqlStore, "cs_legacy_1", 4)
 }

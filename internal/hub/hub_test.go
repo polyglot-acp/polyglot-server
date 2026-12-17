@@ -1795,3 +1795,221 @@ func TestSessionBranchBroadcastLandBatchCancelAndSearchRouting(t *testing.T) {
 		t.Fatalf("expected approval branchId=\"br_1\" preserved across Hub, got %+v err=%v", apprPayload, err)
 	}
 }
+
+func TestADR0007V2BroadcastCapMergeGroupAndResetAnchorRouting(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Desktop Host", auth.RoleDual)
+	_, clientWS := th.pairAndDial("Web Client", auth.RoleClient)
+	registerNode(t, nodeWS, "node-v2", "Desktop Host", []protocol.SessionSummary{
+		{ID: "sess-v2", Title: "V2", WorkspacePath: "/workspace/demo", HasWorkspace: true, AgentID: "agy", Status: "idle"},
+	})
+
+	// 1. Broadcast cap allows up to 10 targets (ADR 0007 v2 #3) and rejects 11 targets.
+	tenTargets := make([]protocol.BranchTargetSpec, hub.MaxBroadcastTargets)
+	for i := range tenTargets {
+		tenTargets[i] = protocol.BranchTargetSpec{
+			AgentProfileID:  "gemini",
+			ConfigOverrides: map[string]string{"model": "gemini-4-neon"},
+		}
+	}
+	okBroadcast, _ := protocol.NewEnvelope(protocol.TypeSessionBranchBroadcast, protocol.SessionBranchBroadcastPayload{
+		NodeID:    "node-v2",
+		SessionID: "sess-v2",
+		Prompt:    "Evaluate 10 variants.",
+		Targets:   tenTargets,
+	})
+	writeEnvelope(t, clientWS, okBroadcast)
+	fwdTen := readUntilType(t, nodeWS, protocol.TypeSessionBranchBroadcast)
+	fwdTenPayload, err := protocol.DecodePayload[protocol.SessionBranchBroadcastPayload](fwdTen)
+	if err != nil || len(fwdTenPayload.Targets) != hub.MaxBroadcastTargets {
+		t.Fatalf("expected 10 targets forwarded, got len=%d err=%v", len(fwdTenPayload.Targets), err)
+	}
+
+	elevenTargets := append(append([]protocol.BranchTargetSpec(nil), tenTargets...), protocol.BranchTargetSpec{AgentProfileID: "codex"})
+	tooManyBroadcast, _ := protocol.NewEnvelope(protocol.TypeSessionBranchBroadcast, protocol.SessionBranchBroadcastPayload{
+		NodeID:    "node-v2",
+		SessionID: "sess-v2",
+		Prompt:    "Too many targets.",
+		Targets:   elevenTargets,
+	})
+	writeEnvelope(t, clientWS, tooManyBroadcast)
+	capErrEnv := readUntilType(t, clientWS, protocol.TypeError)
+	capErr, _ := protocol.DecodePayload[protocol.ErrorPayload](capErrEnv)
+	if capErrEnv.CorrelationID != tooManyBroadcast.ID || capErr.Code != "invalid_payload" {
+		t.Fatalf("11-target broadcast -> (corr=%q, code=%q), want (%q, invalid_payload)", capErrEnv.CorrelationID, capErr.Code, tooManyBroadcast.ID)
+	}
+
+	// 2. session.branch.land preserves mergeGroupId & skipSummarization; .result preserves mergeGroupId & summarized.
+	landEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchLand, protocol.SessionBranchLandPayload{
+		NodeID:            "node-v2",
+		SessionID:         "sess-v2",
+		BranchID:          "br_1",
+		LandedBy:          protocol.BranchLandedByUser,
+		MergeGroupID:      "mg_001",
+		SkipSummarization: true,
+	})
+	writeEnvelope(t, clientWS, landEnv)
+	fwdLand := readUntilType(t, nodeWS, protocol.TypeSessionBranchLand)
+	fwdLandPayload, err := protocol.DecodePayload[protocol.SessionBranchLandPayload](fwdLand)
+	if err != nil || fwdLandPayload.MergeGroupID != "mg_001" || !fwdLandPayload.SkipSummarization {
+		t.Fatalf("session.branch.land v2 fields dropped: %+v err=%v", fwdLandPayload, err)
+	}
+	landResEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchLandResult, protocol.SessionBranchLandResultPayload{
+		SessionID:        "sess-v2",
+		BranchID:         "br_1",
+		SummaryEntryID:   "ent_land_1",
+		DirectInserted:   false,
+		DisposedUpstream: true,
+		MergeGroupID:     "mg_001",
+		Summarized:       true,
+	})
+	landResEnv.NodeID = "node-v2"
+	landResEnv.CorrelationID = fwdLand.CorrelationID
+	writeEnvelope(t, nodeWS, landResEnv)
+	gotLandRes := readUntilType(t, clientWS, protocol.TypeSessionBranchLandResult)
+	gotLandResPayload, err := protocol.DecodePayload[protocol.SessionBranchLandResultPayload](gotLandRes)
+	if err != nil || gotLandResPayload.MergeGroupID != "mg_001" || !gotLandResPayload.Summarized {
+		t.Fatalf("session.branch.land.result v2 fields dropped: %+v err=%v", gotLandResPayload, err)
+	}
+
+	// 3. session.branch.land_batch preserves mergeGroupId & skipSummarization; .result preserves mergeGroupId & item.summarized.
+	batchEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchLandBatch, protocol.SessionBranchLandBatchPayload{
+		NodeID:            "node-v2",
+		SessionID:         "sess-v2",
+		BranchIDs:         []string{"br_1", "br_2"},
+		LandedBy:          protocol.BranchLandedByUser,
+		MergeGroupID:      "mg_batch_1",
+		SkipSummarization: true,
+	})
+	writeEnvelope(t, clientWS, batchEnv)
+	fwdBatch := readUntilType(t, nodeWS, protocol.TypeSessionBranchLandBatch)
+	fwdBatchPayload, err := protocol.DecodePayload[protocol.SessionBranchLandBatchPayload](fwdBatch)
+	if err != nil || fwdBatchPayload.MergeGroupID != "mg_batch_1" || !fwdBatchPayload.SkipSummarization {
+		t.Fatalf("session.branch.land_batch v2 fields dropped: %+v err=%v", fwdBatchPayload, err)
+	}
+	batchResEnv, _ := protocol.NewEnvelope(protocol.TypeSessionBranchLandBatchResult, protocol.SessionBranchLandBatchResultPayload{
+		SessionID:     "sess-v2",
+		MainlineEpoch: 2,
+		MergeGroupID:  "mg_batch_1",
+		Items: []protocol.SessionBranchLandBatchItem{
+			{BranchID: "br_1", SummaryEntryID: "ent_b1", DirectInserted: true, DisposedUpstream: true, Summarized: false},
+			{BranchID: "br_2", SummaryEntryID: "ent_b2", DirectInserted: false, DisposedUpstream: true, Summarized: true},
+		},
+	})
+	batchResEnv.NodeID = "node-v2"
+	batchResEnv.CorrelationID = fwdBatch.CorrelationID
+	writeEnvelope(t, nodeWS, batchResEnv)
+	gotBatchRes := readUntilType(t, clientWS, protocol.TypeSessionBranchLandBatchResult)
+	gotBatchResPayload, err := protocol.DecodePayload[protocol.SessionBranchLandBatchResultPayload](gotBatchRes)
+	if err != nil || gotBatchResPayload.MergeGroupID != "mg_batch_1" || len(gotBatchResPayload.Items) != 2 || !gotBatchResPayload.Items[1].Summarized {
+		t.Fatalf("session.branch.land_batch.result v2 fields dropped: %+v err=%v", gotBatchResPayload, err)
+	}
+
+	// 4. session.mainline.reset preserves includeAnchor; .result preserves unlandedBranchIds & noOp.
+	resetEnv, _ := protocol.NewEnvelope(protocol.TypeSessionMainlineReset, protocol.SessionMainlineResetPayload{
+		NodeID:        "node-v2",
+		SessionID:     "sess-v2",
+		AnchorEntryID: "u_2",
+		IncludeAnchor: true,
+	})
+	writeEnvelope(t, clientWS, resetEnv)
+	fwdReset := readUntilType(t, nodeWS, protocol.TypeSessionMainlineReset)
+	fwdResetPayload, err := protocol.DecodePayload[protocol.SessionMainlineResetPayload](fwdReset)
+	if err != nil || !fwdResetPayload.IncludeAnchor || fwdResetPayload.AnchorEntryID != "u_2" {
+		t.Fatalf("session.mainline.reset includeAnchor dropped: %+v err=%v", fwdResetPayload, err)
+	}
+	resetResEnv, _ := protocol.NewEnvelope(protocol.TypeSessionMainlineResetResult, protocol.SessionMainlineResetResultPayload{
+		SessionID:             "sess-v2",
+		AnchorEntryID:         "u_2",
+		PreviousEpoch:         2,
+		MainlineEpoch:         3,
+		DetachedEntryIDs:      []string{"u_2", "ent_land_1"},
+		DetachedBranchIDs:     []string{},
+		UnlandedBranchIDs:     []string{"br_1"},
+		InvalidatedHandleKeys: []string{"main:agy:2"},
+		NoOp:                  false,
+	})
+	resetResEnv.NodeID = "node-v2"
+	resetResEnv.CorrelationID = fwdReset.CorrelationID
+	writeEnvelope(t, nodeWS, resetResEnv)
+	gotResetRes := readUntilType(t, clientWS, protocol.TypeSessionMainlineResetResult)
+	gotResetResPayload, err := protocol.DecodePayload[protocol.SessionMainlineResetResultPayload](gotResetRes)
+	if err != nil || len(gotResetResPayload.UnlandedBranchIDs) != 1 || gotResetResPayload.UnlandedBranchIDs[0] != "br_1" || gotResetResPayload.NoOp {
+		t.Fatalf("session.mainline.reset.result v2 fields dropped: %+v err=%v", gotResetResPayload, err)
+	}
+
+	// 5. No-op reset result preserves noOp: true.
+	noopResetEnv, _ := protocol.NewEnvelope(protocol.TypeSessionMainlineReset, protocol.SessionMainlineResetPayload{
+		NodeID:        "node-v2",
+		SessionID:     "sess-v2",
+		AnchorEntryID: "a_tail",
+	})
+	writeEnvelope(t, clientWS, noopResetEnv)
+	fwdNoop := readUntilType(t, nodeWS, protocol.TypeSessionMainlineReset)
+	noopResEnv, _ := protocol.NewEnvelope(protocol.TypeSessionMainlineResetResult, protocol.SessionMainlineResetResultPayload{
+		SessionID:             "sess-v2",
+		AnchorEntryID:         "a_tail",
+		PreviousEpoch:         3,
+		MainlineEpoch:         3,
+		DetachedEntryIDs:      []string{},
+		DetachedBranchIDs:     []string{},
+		InvalidatedHandleKeys: []string{},
+		NoOp:                  true,
+	})
+	noopResEnv.NodeID = "node-v2"
+	noopResEnv.CorrelationID = fwdNoop.CorrelationID
+	writeEnvelope(t, nodeWS, noopResEnv)
+	gotNoopRes := readUntilType(t, clientWS, protocol.TypeSessionMainlineResetResult)
+	gotNoopPayload, err := protocol.DecodePayload[protocol.SessionMainlineResetResultPayload](gotNoopRes)
+	if err != nil || !gotNoopPayload.NoOp || gotNoopPayload.MainlineEpoch != 3 {
+		t.Fatalf("session.mainline.reset.result noOp dropped: %+v err=%v", gotNoopPayload, err)
+	}
+
+	// 6. session.delta with mainline_reset (unlandedBranchIds) & side_branches_replace (mergeGroupId) fans out intact.
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-v2",
+		SessionID: "sess-v2",
+	})
+	subEnv.NodeID = "node-v2"
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+	epoch3 := int64(3)
+	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:    "node-v2",
+		SessionID: "sess-v2",
+		Seq:       1,
+		Ops: []protocol.TranscriptDeltaOp{
+			{
+				Op:                "mainline_reset",
+				AnchorEntryID:     "u_2",
+				MainlineEpoch:     &epoch3,
+				UnlandedBranchIDs: []string{"br_1"},
+			},
+			{
+				Op: "side_branches_replace",
+				SideBranches: []protocol.SideBranchRecord{
+					{BranchID: "br_1", AnchorEntryID: "u_1", AgentProfileID: "codex", Status: "active", MainlineEpoch: 3, CreatedAt: time.Now().UTC()},
+					{BranchID: "br_2", AnchorEntryID: "u_1", AgentProfileID: "gemini", Status: "landed", MainlineEpoch: 3, MergeGroupID: "mg_001", CreatedAt: time.Now().UTC()},
+				},
+			},
+		},
+	})
+	deltaEnv.NodeID = "node-v2"
+	writeEnvelope(t, nodeWS, deltaEnv)
+
+	gotDelta := readUntilType(t, clientWS, protocol.TypeSessionDelta)
+	gotDeltaPayload, err := protocol.DecodePayload[protocol.SessionDeltaPayload](gotDelta)
+	if err != nil || len(gotDeltaPayload.Ops) != 2 {
+		t.Fatalf("DecodePayload(session.delta): %+v err=%v", gotDeltaPayload, err)
+	}
+	if len(gotDeltaPayload.Ops[0].UnlandedBranchIDs) != 1 || gotDeltaPayload.Ops[0].UnlandedBranchIDs[0] != "br_1" {
+		t.Fatalf("delta mainline_reset unlandedBranchIds dropped: %+v", gotDeltaPayload.Ops[0])
+	}
+	if len(gotDeltaPayload.Ops[1].SideBranches) != 2 || gotDeltaPayload.Ops[1].SideBranches[1].MergeGroupID != "mg_001" {
+		t.Fatalf("delta side_branches_replace mergeGroupId dropped: %+v", gotDeltaPayload.Ops[1].SideBranches)
+	}
+}
