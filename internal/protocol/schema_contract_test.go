@@ -819,6 +819,21 @@ func TestGoldenHubFixturesRoundTripWithoutDroppingFields(t *testing.T) {
 			t.Fatalf("mainline_reset op dropped unlandedBranchIds: %+v", deltaV2.Ops[2])
 		}
 	})
+
+	// 10. ADR 0003 §2.3 immutable landedTrace snapshot on tool-only landed mainline entry.
+	var deltaTrace SessionDeltaPayload
+	roundTripCase("session_delta_landed_trace_snapshot", &deltaTrace, func() {
+		if deltaTrace.Seq != 23 || len(deltaTrace.Ops) != 1 {
+			t.Fatalf("unexpected session_delta_landed_trace_snapshot: %+v", deltaTrace)
+		}
+		entry := deltaTrace.Ops[0].Entry
+		if entry == nil || entry.SummaryOfBranchID == nil || *entry.SummaryOfBranchID != "br-agy-tool-only" {
+			t.Fatalf("expected landed entry summaryOfBranchId, got %+v", entry)
+		}
+		if len(entry.LandedTrace) != 2 || entry.LandedTrace[0].Type != "thought" || entry.LandedTrace[1].Type != "tool_call" {
+			t.Fatalf("expected 2 landedTrace items (thought + tool_call), got %+v", entry.LandedTrace)
+		}
+	})
 }
 
 func lookupEnvelopePayloadDef(doc hubProtocolSchemaDoc, msgType string) (jsonSchemaDef, bool) {
