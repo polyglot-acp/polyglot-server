@@ -248,7 +248,12 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 	keepaliveDone := make(chan struct{})
 	go func() {
 		defer close(keepaliveDone)
-		peer.keepaliveLoop(connCtx, h.keepaliveInterval, h.keepaliveTimeout)
+		// Server-dialed bound workers (e.g. AWS Bedrock AgentCore Runtime proxies) emit
+		// application-level node.heartbeat text frames every 15s; skip RFC 6455 Ping frames
+		// which proxies or split WebSocket sinks may not flush while idle between turns.
+		if boundNodeID == "" {
+			peer.keepaliveLoop(connCtx, h.keepaliveInterval, h.keepaliveTimeout, h.logger)
+		}
 	}()
 
 	// Enqueue the linearizable initial snapshot captured at peer registration time

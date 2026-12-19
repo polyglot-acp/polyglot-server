@@ -292,7 +292,9 @@ func (p *Peer) writeLoop(ctx context.Context) {
 	}
 }
 
-func (p *Peer) keepaliveLoop(ctx context.Context, interval, timeout time.Duration) {
+func (p *Peer) keepaliveLoop(ctx context.Context, interval, timeout time.Duration, logger interface {
+	Warn(msg string, args ...any)
+}) {
 	if interval <= 0 {
 		return
 	}
@@ -318,6 +320,9 @@ func (p *Peer) keepaliveLoop(ctx context.Context, interval, timeout time.Duratio
 			err := pinger.Ping(pctx)
 			cancel()
 			if err != nil {
+				if logger != nil {
+					logger.Warn("hub peer keepalive ping timeout", "peerId", p.id, "nodeId", p.NodeID(), "err", err)
+				}
 				p.closeWithStatus(websocket.StatusGoingAway, "keepalive ping timeout")
 				return
 			}
