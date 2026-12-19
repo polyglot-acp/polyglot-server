@@ -424,6 +424,7 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (cre
 		}
 		rec.WorkerID = lease.WorkerID
 		rec.NodeID = lease.NodeID
+		rec.Hydrated = m.dispatchSessionHydrate(ctx, rec.NodeID, *rec, providerID, "/workspace")
 	}
 
 	if err := m.store.insertSession(ctx, rec); err != nil {
@@ -1005,7 +1006,11 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 		}
 		newWorkerID = lease.WorkerID
 		newNodeID = lease.NodeID
-		hydrated = m.dispatchSessionHydrate(ctx, newNodeID, snap, providerID, in.WorkspacePath)
+		workerWS := strings.TrimSpace(in.WorkspacePath)
+		if workerWS == "" {
+			workerWS = "/workspace"
+		}
+		hydrated = m.dispatchSessionHydrate(ctx, newNodeID, snap, providerID, workerWS)
 
 	case TrackC2C:
 		newNodeID = targetNodeID
@@ -1079,19 +1084,57 @@ func (m *Manager) dispatchSessionHydrate(
 		return false
 	}
 
+	canonicalProvider := m.directRegistry.CanonicalID(providerID)
+	if canonicalProvider == "" {
+		canonicalProvider = strings.TrimSpace(providerID)
+	}
+
 	envOverrides := map[string]string{}
 	if apiKey, baseURL, err := m.decryptDirectAPIKey(ctx, sess.ProfileID, providerID); err == nil && apiKey != "" {
 		if envKey := direct.EnvVarForProvider(providerID); envKey != "" {
 			envOverrides[envKey] = apiKey
 		}
-		if baseURL != "" && strings.EqualFold(providerID, direct.ProviderOpenAI) {
-			envOverrides["OPENAI_BASE_URL"] = baseURL
+		switch canonicalProvider {
+		case direct.ProviderOpenAI:
+			envOverrides["CODEX_API_KEY"] = apiKey
+			if baseURL != "" {
+				envOverrides["OPENAI_BASE_URL"] = baseURL
+			}
+		case direct.ProviderGemini:
+			if baseURL != "" {
+				envOverrides["GOOGLE_GEMINI_BASE_URL"] = baseURL
+			}
+		case direct.ProviderAnthropic:
+			if baseURL != "" {
+				envOverrides["ANTHROPIC_BASE_URL"] = baseURL
+			}
+		}
+	}
+
+	entries := make([]protocol.TranscriptEntry, 0, len(sess.Entries))
+	entries = append(entries, sess.Entries...)
+	if len(entries) == 0 && len(sess.Transcript) > 0 {
+		ts := sess.UpdatedAt
+		if ts.IsZero() {
+			ts = m.now().UTC()
+		}
+		for i, msg := range sess.Transcript {
+			entryType := protocol.EntryTypeUserPrompt
+			if strings.EqualFold(msg.Role, "assistant") {
+				entryType = protocol.EntryTypeAssistantMessage
+			}
+			entries = append(entries, protocol.TranscriptEntry{
+				ID:        fmt.Sprintf("hyd_%d", i+1),
+				Timestamp: ts,
+				Type:      entryType,
+				Text:      msg.Text,
+			})
 		}
 	}
 
 	msgs := sess.Transcript
-	if len(msgs) == 0 && len(sess.Entries) > 0 {
-		msgs = deriveMessagesFromEntries(sess.Entries)
+	if len(msgs) == 0 && len(entries) > 0 {
+		msgs = deriveMessagesFromEntries(entries)
 	}
 	history := make([]map[string]any, 0, len(msgs))
 	for _, msg := range msgs {
@@ -1103,9 +1146,10 @@ func (m *Manager) dispatchSessionHydrate(
 
 	payload := map[string]any{
 		"sessionId":     sess.ID,
-		"agentId":       providerID,
+		"agentId":       canonicalProvider,
 		"title":         sess.Title,
 		"workspacePath": strings.TrimSpace(workspacePath),
+		"entries":       entries,
 		"history":       history,
 	}
 	if len(envOverrides) > 0 {
