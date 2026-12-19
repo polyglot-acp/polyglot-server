@@ -346,24 +346,22 @@ func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (lease
 	var cancelConn context.CancelFunc
 	if resp.Mode == ModeInboundWS {
 		// For inbound_ws workers, polyglot-server dials the pre-signed worker WS endpoint directly
-		// and attaches it to Hub as a scoped node peer.
+		// and attaches it to Hub as a scoped node peer pinned authoritatively to nodeID.
 		connCtx, cancel := context.WithCancel(context.Background())
-		if err := m.dialInboundWorker(ctx, connCtx, resp.WSURL, resp.Headers, tokRec.SyntheticDevice(), workerID); err != nil {
+		if err := m.dialInboundWorker(ctx, connCtx, resp.WSURL, resp.Headers, tokRec.SyntheticDevice(), workerID, nodeID); err != nil {
 			cancel()
 			m.authStore.RevokeWorkerToken(tokRec.WorkerID)
 			_ = m.bridge.Stop(context.Background(), StopRequest{WorkerID: workerID, Reason: "inbound_ws_dial_failed"})
 			return WorkerLease{}, fmt.Errorf("dial inbound worker %s: %w", workerID, err)
 		}
 		cancelConn = cancel
-		if m.waitForNodeRegistration(ctx, nodeID, 5*time.Second) {
-			lease.State = WorkerStateConnected
-		} else {
-			m.logger.Warn("inbound_ws worker connected before node.register completed",
-				"workerId", workerID,
-				"nodeId", nodeID,
-			)
-			lease.State = WorkerStateConnected
+		if !m.waitForNodeRegistration(ctx, nodeID, 5*time.Second) {
+			cancel()
+			m.authStore.RevokeWorkerToken(tokRec.WorkerID)
+			_ = m.bridge.Stop(context.Background(), StopRequest{WorkerID: workerID, Reason: "inbound_ws_register_timeout"})
+			return WorkerLease{}, fmt.Errorf("inbound worker %s connected but did not register node %q within 5s", workerID, nodeID)
 		}
+		lease.State = WorkerStateConnected
 	}
 
 	m.mu.Lock()
@@ -514,6 +512,7 @@ func (m *Manager) dialInboundWorker(
 	headers map[string]string,
 	device auth.DeviceRecord,
 	workerID string,
+	nodeID string,
 ) error {
 	httpHeader := http.Header{}
 	for k, v := range headers {
@@ -533,9 +532,9 @@ func (m *Manager) dialInboundWorker(
 		defer m.wg.Done()
 		defer func() { _ = wsConn.CloseNow() }()
 		if m.hub != nil {
-			m.hub.ServeConn(connCtx, wsConn, device)
+			m.hub.ServeBoundNodeConn(connCtx, wsConn, device, nodeID)
 		}
-		m.logger.Debug("inbound_ws worker connection closed", "workerId", workerID)
+		m.logger.Debug("inbound_ws worker connection closed", "workerId", workerID, "nodeId", nodeID)
 	}()
 	return nil
 }
