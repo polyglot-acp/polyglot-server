@@ -265,6 +265,37 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 		}
 	}
 
+	// For server-dialed bound workers behind managed proxies (e.g. AWS Bedrock AgentCore),
+	// the proxy may either drop server-pushed frames emitted at t=0ms during WebSocket upgrade
+	// or defer opening the backend socket until the first client frame arrives. If node.register
+	// has not arrived after 150ms, send a lightweight session.list probe to elicit a live reply.
+	if boundNodeID != "" {
+		go func() {
+			delays := []time.Duration{
+				150 * time.Millisecond,
+				500 * time.Millisecond,
+				1500 * time.Millisecond,
+				3000 * time.Millisecond,
+			}
+			for _, d := range delays {
+				timer := time.NewTimer(d)
+				select {
+				case <-connCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if peer.NodeID() != "" {
+					return
+				}
+				if probe, err := protocol.NewEnvelope("session.list", map[string]any{}); err == nil {
+					probe.NodeID = boundNodeID
+					peer.SendPriority(probe)
+				}
+			}
+		}()
+	}
+
 	defer func() {
 		nodeID := peer.NodeID()
 		h.unregisterPeer(peer)
@@ -275,6 +306,7 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 		<-keepaliveDone
 	}()
 
+	loggedFirstBoundFrame := false
 	for {
 		env, err := transport.ReadEnvelope(connCtx)
 		if err != nil {
@@ -288,6 +320,16 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 		}
 		if boundNodeID != "" {
 			env = rewriteInboundBoundEnvelope(boundNodeID, env)
+			if !loggedFirstBoundFrame {
+				loggedFirstBoundFrame = true
+				h.logger.Info("bound worker first frame", "peerId", peer.id, "boundNodeId", boundNodeID, "type", env.Type)
+			}
+			if peer.NodeID() == "" && env.Type != protocol.TypeNodeRegister {
+				h.registerProvisionalBoundNode(peer, boundNodeID)
+			}
+			if env.Type == "session.list.result" {
+				continue
+			}
 		}
 		if h.devLatency > 0 && env.Type != protocol.TypeNodeHeartbeat {
 			hop := h.devLatency / 2
@@ -2488,6 +2530,53 @@ func cloneSlice[T any](in []T) []T {
 	out := make([]T, len(in))
 	copy(out, in)
 	return out
+}
+
+// registerProvisionalBoundNode registers a live server-dialed cloud worker peer in Hub
+// when an upstream WebSocket proxy swallows the daemon's initial t=0 node.register frame
+// but the worker proves liveness by answering a session.list probe (or sending inventory/heartbeat).
+func (h *Hub) registerProvisionalBoundNode(peer *Peer, boundNodeID string) {
+	now := h.now().UTC()
+	var broadcastTargets []*Peer
+	var presenceEnv protocol.Envelope
+
+	h.mu.Lock()
+	if existing, ok := h.nodes[boundNodeID]; ok && existing.peer == peer {
+		h.mu.Unlock()
+		return
+	}
+	info := protocol.NodeInfo{
+		NodeID:      boundNodeID,
+		DeviceID:    peer.device.ID,
+		Name:        "Polyglot Cloud Sandbox",
+		Kind:        "acpd_daemon",
+		Platform:    "linux",
+		Online:      true,
+		Status:      "online",
+		ConnectedAt: now,
+		LastSeenAt:  now,
+		Projects:    []protocol.ProjectSummary{},
+		Sessions:    []protocol.SessionSummary{},
+	}
+	h.nodes[boundNodeID] = &nodeEntry{
+		peer: peer,
+		info: info,
+	}
+	peer.setNodeID(boundNodeID)
+	presenceEnv = h.buildPresenceEnvelopeLocked()
+	broadcastTargets = make([]*Peer, 0, len(h.peers))
+	for _, p := range h.peers {
+		if p != peer && p.BoundNodeID() == "" {
+			broadcastTargets = append(broadcastTargets, p)
+		}
+	}
+	h.mu.Unlock()
+
+	h.notifyStats()
+	h.logger.Info("hub bound worker provisionally registered after liveness reply", "peerId", peer.id, "nodeId", boundNodeID)
+	for _, target := range broadcastTargets {
+		target.SendDelta(presenceEnv)
+	}
 }
 
 // rewriteInboundBoundEnvelope stamps an authoritative boundNodeID onto an inbound
