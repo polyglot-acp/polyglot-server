@@ -529,3 +529,72 @@ func TestWorkerRBACIsolationAndBridgeFailureRevokesToken(t *testing.T) {
 		t.Fatalf("expected failed ensure to leave active tokens at %d, got %d", activeBefore, activeAfter)
 	}
 }
+
+func TestWorkerInboundWSRecoversViaLivenessProbeWhenInitialRegisterDropped(t *testing.T) {
+	now := time.Date(2026, 12, 20, 2, 35, 0, 0, time.UTC)
+	_, authStore, h := setupSQLiteAuthAndHub(t, func() time.Time { return now })
+
+	inboundNodeID := "pgw-wrk_probe-1234567890abcdef1234567890"
+	workerWSSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.CloseNow() }()
+		// Intentionally do NOT send an initial node.register frame (simulating an upstream
+		// WebSocket proxy swallowing server-pushed frames during upgrade). Wait for the Hub's
+		// session.list liveness probe and reply with session.list.result.
+		for {
+			_, raw, err := ws.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var inEnv protocol.Envelope
+			if json.Unmarshal(raw, &inEnv) == nil && inEnv.Type == "session.list" {
+				reply, _ := protocol.NewEnvelope("session.list.result", map[string]any{"sessions": []any{}})
+				reply.CorrelationID = inEnv.ID
+				b, _ := json.Marshal(reply)
+				_ = ws.Write(r.Context(), websocket.MessageText, b)
+			}
+		}
+	}))
+	defer workerWSSrv.Close()
+
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/workers/ensure":
+			wsURL := "ws" + strings.TrimPrefix(workerWSSrv.URL, "http")
+			_ = json.NewEncoder(w).Encode(EnsureResponse{
+				WorkerID: inboundNodeID,
+				NodeID:   inboundNodeID,
+				Mode:     ModeInboundWS,
+				WSURL:    wsURL,
+			})
+		case "/v1/workers/stop":
+			_ = json.NewEncoder(w).Encode(StopResponse{OK: true})
+		}
+	}))
+	defer bridgeSrv.Close()
+
+	mgr := NewManager(ManagerConfig{
+		BridgeURL: bridgeSrv.URL,
+		IdleTTL:   5 * time.Minute,
+		Now:       func() time.Time { return now },
+	}, authStore, h)
+	defer mgr.Close()
+
+	lease, err := mgr.EnsureWorker(context.Background(), EnsureWorkerInput{
+		UserID:    db.DefaultAdminUserID,
+		SessionID: "sess_probe",
+	})
+	if err != nil {
+		t.Fatalf("EnsureWorker with dropped initial register: %v", err)
+	}
+	if lease.NodeID != inboundNodeID || lease.State != WorkerStateConnected {
+		t.Fatalf("unexpected lease: %+v", lease)
+	}
+	node, ok := h.FindNode(inboundNodeID)
+	if !ok || !node.Online {
+		t.Fatalf("expected Hub to provisionally register %q after liveness reply, got ok=%v node=%+v", inboundNodeID, ok, node)
+	}
+}

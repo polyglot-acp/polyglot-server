@@ -355,11 +355,11 @@ func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (lease
 			return WorkerLease{}, fmt.Errorf("dial inbound worker %s: %w", workerID, err)
 		}
 		cancelConn = cancel
-		if !m.waitForNodeRegistration(ctx, nodeID, 5*time.Second) {
+		if !m.waitForNodeRegistration(ctx, nodeID, 12*time.Second) {
 			cancel()
 			m.authStore.RevokeWorkerToken(tokRec.WorkerID)
 			_ = m.bridge.Stop(context.Background(), StopRequest{WorkerID: workerID, Reason: "inbound_ws_register_timeout"})
-			return WorkerLease{}, fmt.Errorf("inbound worker %s connected but did not register node %q within 5s", workerID, nodeID)
+			return WorkerLease{}, fmt.Errorf("inbound worker %s connected but did not register node %q within 12s", workerID, nodeID)
 		}
 		lease.State = WorkerStateConnected
 	}
