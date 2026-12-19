@@ -300,8 +300,10 @@ func TestInboundWSWorkerDialAndIdleReaper(t *testing.T) {
 			return
 		}
 		defer func() { _ = ws.CloseNow() }()
+		// Simulate an AgentCore container daemon announcing its default nodeId ("acpd-local")
+		// while polyglot-server authoritatively pins the peer to resp.NodeID (inboundNodeID).
 		regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
-			NodeID: inboundNodeID,
+			NodeID: "acpd-local",
 			Name:   "MicroVM Worker",
 		})
 		raw, _ := json.Marshal(regEnv)
@@ -356,22 +358,11 @@ func TestInboundWSWorkerDialAndIdleReaper(t *testing.T) {
 		t.Fatalf("unexpected inbound lease: %+v", lease)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	foundNode := false
-	for time.Now().Before(deadline) {
-		for _, n := range h.ListNodes() {
-			if n.NodeID == inboundNodeID {
-				foundNode = true
-				break
-			}
-		}
-		if foundNode {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	if _, ok := h.FindNode(inboundNodeID); !ok {
+		t.Fatalf("expected Hub to immediately register bound inbound_ws worker node %q", inboundNodeID)
 	}
-	if !foundNode {
-		t.Fatalf("expected Hub to register inbound_ws worker node %q", inboundNodeID)
+	if _, leaked := h.FindNode("acpd-local"); leaked {
+		t.Fatalf("expected daemon default nodeId acpd-local not to leak into Hub node registry")
 	}
 
 	mu.Lock()

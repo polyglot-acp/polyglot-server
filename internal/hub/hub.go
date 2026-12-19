@@ -192,21 +192,34 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 // ServeConn runs the read/write lifecycle for an established WebSocket connection.
 func (h *Hub) ServeConn(ctx context.Context, ws *websocket.Conn, device auth.DeviceRecord) {
-	h.ServeTransport(ctx, newWSTransport(ws, h.maxMessageBytes), device)
+	h.serveTransport(ctx, newWSTransport(ws, h.maxMessageBytes), device, "")
+}
+
+// ServeBoundNodeConn runs the read/write lifecycle for a server-dialed worker node WebSocket,
+// authoritatively pinning all inbound registration and routing envelopes to boundNodeID.
+func (h *Hub) ServeBoundNodeConn(ctx context.Context, ws *websocket.Conn, device auth.DeviceRecord, boundNodeID string) {
+	h.serveTransport(ctx, newWSTransport(ws, h.maxMessageBytes), device, strings.TrimSpace(boundNodeID))
 }
 
 // ServeTransport runs the Hub read/write lifecycle over any FrameTransport
 // (WebSocket for remote devices, AF_UNIX UDS or loopback WS for local polyglot-acpd).
 func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, device auth.DeviceRecord) {
+	h.serveTransport(ctx, transport, device, "")
+}
+
+func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, device auth.DeviceRecord, boundNodeID string) {
 	connCtx, cancel := context.WithCancel(ctx)
 	peerID := fmt.Sprintf("peer_%d", h.peerSeq.Add(1))
 	peer := newPeer(peerID, device, transport, cancel, h.writeTimeout)
+	if boundNodeID != "" {
+		peer.setBoundNodeID(boundNodeID)
+	}
 
 	var initPresence *protocol.Envelope
 	var initInventories []protocol.Envelope
 
 	h.mu.Lock()
-	if len(h.nodes) > 0 {
+	if boundNodeID == "" && len(h.nodes) > 0 {
 		pEnv := h.buildPresenceEnvelopeLocked()
 		initPresence = &pEnv
 		nodeIDs := make([]string, 0, len(h.nodes))
@@ -224,7 +237,7 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 	h.peers[peer.id] = peer
 	h.mu.Unlock()
 	h.notifyStats()
-	h.logger.Info("hub peer connected", "peerId", peer.id, "deviceId", device.ID, "role", device.Role)
+	h.logger.Info("hub peer connected", "peerId", peer.id, "deviceId", device.ID, "role", device.Role, "boundNodeId", boundNodeID)
 
 	writerDone := make(chan struct{})
 	go func() {
@@ -260,11 +273,16 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 	for {
 		env, err := transport.ReadEnvelope(connCtx)
 		if err != nil {
+			h.logger.Info("hub peer read ended", "peerId", peer.id, "deviceId", device.ID, "nodeId", peer.NodeID(), "boundNodeId", boundNodeID, "err", err)
 			return
 		}
 		if err := env.Validate(); err != nil {
+			h.logger.Warn("hub invalid envelope", "peerId", peer.id, "deviceId", device.ID, "type", env.Type, "err", err)
 			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_envelope", err.Error()))
 			continue
+		}
+		if boundNodeID != "" {
+			env = rewriteInboundBoundEnvelope(boundNodeID, env)
 		}
 		if h.devLatency > 0 && env.Type != protocol.TypeNodeHeartbeat {
 			hop := h.devLatency / 2
@@ -484,11 +502,12 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 
 	payload, err := protocol.DecodePayload[protocol.NodeRegisterPayload](env)
 	if err != nil {
+		h.logger.Warn("hub node.register invalid payload", "peerId", peer.id, "deviceId", peer.device.ID, "err", err)
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
 		return
 	}
 
-	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.device.ID)
+	nodeID := firstNonEmpty(peer.BoundNodeID(), payload.NodeID, env.NodeID, peer.device.ID)
 	name := firstNonEmpty(payload.Name, peer.device.Name)
 	kind := firstNonEmpty(payload.Kind, "desktop")
 	now := h.now().UTC()
@@ -2464,4 +2483,37 @@ func cloneSlice[T any](in []T) []T {
 	out := make([]T, len(in))
 	copy(out, in)
 	return out
+}
+
+// rewriteInboundBoundEnvelope stamps an authoritative boundNodeID onto an inbound
+// worker envelope (both top-level nodeId and any payload.nodeId / payload.header.nodeId),
+// ensuring server-dialed cloud sandboxes always register and route under their leased
+// runtimeSessionId regardless of the daemon's default local nodeId.
+func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) protocol.Envelope {
+	env.NodeID = boundNodeID
+	if len(env.Payload) == 0 {
+		return env
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(env.Payload, &obj); err != nil || obj == nil {
+		return env
+	}
+	changed := false
+	if _, hasNodeID := obj["nodeId"]; hasNodeID {
+		obj["nodeId"] = boundNodeID
+		changed = true
+	}
+	if header, ok := obj["header"].(map[string]any); ok {
+		if _, hasHeaderNodeID := header["nodeId"]; hasHeaderNodeID {
+			header["nodeId"] = boundNodeID
+			changed = true
+		}
+	}
+	if !changed {
+		return env
+	}
+	if rewritten, err := json.Marshal(obj); err == nil {
+		env.Payload = rewritten
+	}
+	return env
 }

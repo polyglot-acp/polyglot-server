@@ -96,8 +96,9 @@ type Peer struct {
 	cancel       context.CancelFunc
 	writeTimeout time.Duration
 
-	mu     sync.RWMutex
-	nodeID string
+	mu          sync.RWMutex
+	nodeID      string
+	boundNodeID string
 }
 
 func newPeer(id string, device auth.DeviceRecord, transport FrameTransport, cancel context.CancelFunc, writeTimeout time.Duration) *Peer {
@@ -137,6 +138,19 @@ func (p *Peer) NodeID() string {
 func (p *Peer) setNodeID(nodeID string) {
 	p.mu.Lock()
 	p.nodeID = nodeID
+	p.mu.Unlock()
+}
+
+// BoundNodeID returns the authoritative NodeID pinned to this peer by the server, if any.
+func (p *Peer) BoundNodeID() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.boundNodeID
+}
+
+func (p *Peer) setBoundNodeID(nodeID string) {
+	p.mu.Lock()
+	p.boundNodeID = nodeID
 	p.mu.Unlock()
 }
 
