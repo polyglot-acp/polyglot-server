@@ -355,7 +355,15 @@ func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (lease
 			return WorkerLease{}, fmt.Errorf("dial inbound worker %s: %w", workerID, err)
 		}
 		cancelConn = cancel
-		lease.State = WorkerStateConnected
+		if m.waitForNodeRegistration(ctx, nodeID, 5*time.Second) {
+			lease.State = WorkerStateConnected
+		} else {
+			m.logger.Warn("inbound_ws worker connected before node.register completed",
+				"workerId", workerID,
+				"nodeId", nodeID,
+			)
+			lease.State = WorkerStateConnected
+		}
 	}
 
 	m.mu.Lock()
@@ -530,6 +538,30 @@ func (m *Manager) dialInboundWorker(
 		m.logger.Debug("inbound_ws worker connection closed", "workerId", workerID)
 	}()
 	return nil
+}
+
+func (m *Manager) waitForNodeRegistration(ctx context.Context, nodeID string, timeout time.Duration) bool {
+	if m.hub == nil || strings.TrimSpace(nodeID) == "" {
+		return false
+	}
+	if _, ok := m.hub.FindNode(nodeID); ok {
+		return true
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			_, ok := m.hub.FindNode(nodeID)
+			return ok
+		case <-ticker.C:
+			if _, ok := m.hub.FindNode(nodeID); ok {
+				return true
+			}
+		}
+	}
 }
 
 func (m *Manager) enrichStateLocked(lease WorkerLease) WorkerLease {

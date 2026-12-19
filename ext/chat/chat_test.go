@@ -583,10 +583,168 @@ func TestDirectToC2CDesktopHandoffDeliversSessionHydrate(t *testing.T) {
 	select {
 	case env := <-hydrateCh:
 		payloadStr := string(env.Payload)
-		if !strings.Contains(payloadStr, "Draft a Rust CLI") || !strings.Contains(payloadStr, "GEMINI_API_KEY") || !strings.Contains(payloadStr, "/Users/dev/polyglot") {
+		if !strings.Contains(payloadStr, "Draft a Rust CLI") || !strings.Contains(payloadStr, "GEMINI_API_KEY") || !strings.Contains(payloadStr, "/Users/dev/polyglot") || !strings.Contains(payloadStr, `"entries"`) {
 			t.Fatalf("unexpected hydrate payload: %s", payloadStr)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for session.hydrate envelope on C2C Desktop Node")
+	}
+}
+
+func TestCreateWorkerSessionHydratesWithCanonicalAgentAndWorkspace(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 19, 17, 30, 0, 0, time.UTC)
+
+	sqlStore, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = sqlStore.Close() }()
+
+	authStore, err := auth.OpenWithBackend(sqlStore)
+	if err != nil {
+		t.Fatalf("OpenWithBackend: %v", err)
+	}
+	h := hub.New()
+	defer h.Close()
+
+	prof := db.ProfileRecord{
+		ID:        "prof_worker_create",
+		UserID:    db.DefaultAdminUserID,
+		Name:      "Worker Direct Profile",
+		IsDefault: true,
+		CapabilityPolicy: db.CapabilityPolicy{
+			AllowShell:     true,
+			AllowFileWrite: true,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	_ = sqlStore.UpsertProfile(ctx, prof)
+
+	credsFake := &fakeCredentialResolver{
+		entries: []fakeCredEntry{{
+			binding: CredentialBinding{
+				ID:         "cred_worker_gemini",
+				ProfileID:  prof.ID,
+				ProviderID: "gemini",
+				Mode:       db.CredentialModeAPIKey,
+				Ref:        "profiles/prof_worker_create/credentials/gemini",
+			},
+			apiKey: "AIza-sandbox-key-999",
+		}},
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeWS)))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	_, workerToken, err := authStore.MintWorkerToken(auth.WorkerTokenOptions{
+		UserID: db.DefaultAdminUserID,
+		NodeID: "worker-create-1",
+	})
+	if err != nil {
+		t.Fatalf("MintWorkerToken: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+	ws, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + workerToken}},
+	})
+	if err != nil {
+		t.Fatalf("dial worker ws: %v", err)
+	}
+	defer func() { _ = ws.CloseNow() }()
+
+	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+		NodeID:          "worker-create-1",
+		Name:            "Polyglot Cloud Sandbox",
+		Kind:            "acpd_daemon",
+		Platform:        "linux",
+		AppVersion:      "0.1.0",
+		ProtocolVersion: protocol.ProtocolVersion,
+	})
+	rawReg, _ := json.Marshal(regEnv)
+	if err := ws.Write(dialCtx, websocket.MessageText, rawReg); err != nil {
+		t.Fatalf("write node.register: %v", err)
+	}
+	for i := 0; i < 40; i++ {
+		if _, ok := h.FindNode("worker-create-1"); ok {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	hydrateCh := make(chan protocol.Envelope, 1)
+	go func() {
+		for {
+			_, msg, err := ws.Read(dialCtx)
+			if err != nil {
+				return
+			}
+			var env protocol.Envelope
+			if json.Unmarshal(msg, &env) == nil && env.Type == protocol.TypeSessionHydrate {
+				hydrateCh <- env
+				return
+			}
+		}
+	}()
+
+	workerFake := &fakeWorkerRunner{
+		enabled: true,
+		ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
+			return WorkerLease{
+				WorkerID: "wrk_create_1",
+				NodeID:   "worker-create-1",
+			}, nil
+		},
+	}
+
+	chatMgr, err := NewManager(Deps{
+		SQLDB:   sqlStore.SQLDB(),
+		Creds:   credsFake,
+		Direct:  direct.NewDefaultRegistry(nil),
+		Workers: workerFake,
+		Hub:     h,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	sess, err := chatMgr.CreateSession(ctx, CreateSessionInput{
+		UserID:          db.DefaultAdminUserID,
+		ProfileID:       prof.ID,
+		Title:           "Sandbox Direct Create",
+		ModePreference:  ModeWorker,
+		ProviderID:      "google",
+		EffectivePolicy: prof.CapabilityPolicy,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(worker): %v", err)
+	}
+	if sess.Track != TrackWorker || !sess.Hydrated || sess.NodeID != "worker-create-1" {
+		t.Fatalf("unexpected worker session: %+v", sess)
+	}
+
+	select {
+	case env := <-hydrateCh:
+		var payload struct {
+			SessionID     string            `json:"sessionId"`
+			AgentID       string            `json:"agentId"`
+			WorkspacePath string            `json:"workspacePath"`
+			Entries       []json.RawMessage `json:"entries"`
+			EnvOverrides  map[string]string `json:"envOverrides"`
+		}
+		if err := json.Unmarshal(env.Payload, &payload); err != nil {
+			t.Fatalf("unmarshal hydrate payload: %v", err)
+		}
+		if payload.SessionID != sess.ID || payload.AgentID != "gemini" || payload.WorkspacePath != "/workspace" || payload.EnvOverrides["GEMINI_API_KEY"] != "AIza-sandbox-key-999" {
+			t.Fatalf("unexpected hydrate payload: %+v", payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for session.hydrate on newly created worker")
 	}
 }
