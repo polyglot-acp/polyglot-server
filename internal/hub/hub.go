@@ -131,6 +131,7 @@ type Hub struct {
 	resolvedApprovals *idempotencyWindow
 	pendingRequests   map[string]*Peer
 	pendingHTTPRPC    map[string]*pendingHTTPRPCWaiter
+	snapshotWaiters   map[sessionKey][]chan protocol.Envelope
 	deltaCache        map[sessionKey]*deltaRing
 	unsubscribedNodes map[sessionKey]struct{}
 	promptIdempotency *idempotencyWindow
@@ -155,6 +156,7 @@ func New(opts ...Option) *Hub {
 		resolvedApprovals:  newIdempotencyWindow(defaultIdempotencyCap),
 		pendingRequests:    make(map[string]*Peer),
 		pendingHTTPRPC:     make(map[string]*pendingHTTPRPCWaiter),
+		snapshotWaiters:    make(map[sessionKey][]chan protocol.Envelope),
 		deltaCache:         make(map[sessionKey]*deltaRing),
 		unsubscribedNodes:  make(map[sessionKey]struct{}),
 		promptIdempotency:  newIdempotencyWindow(defaultIdempotencyCap),
@@ -248,9 +250,9 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 	keepaliveDone := make(chan struct{})
 	go func() {
 		defer close(keepaliveDone)
-		// Server-dialed bound workers (e.g. AWS Bedrock AgentCore Runtime proxies) emit
-		// application-level node.heartbeat text frames every 15s; skip RFC 6455 Ping frames
-		// which proxies or split WebSocket sinks may not flush while idle between turns.
+		// Server-dialed bound workers emit application-level node.heartbeat frames every 15s.
+		// Keep RFC 6455 Ping disabled on bound workers while deployed AgentCore images roll
+		// over to polyglot-acpd's explicit Ping->Pong bridge (see ADR 0005).
 		if boundNodeID == "" {
 			peer.keepaliveLoop(connCtx, h.keepaliveInterval, h.keepaliveTimeout, h.logger)
 		}
@@ -265,35 +267,10 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 		}
 	}
 
-	// For server-dialed bound workers behind managed proxies (e.g. AWS Bedrock AgentCore),
-	// the proxy may either drop server-pushed frames emitted at t=0ms during WebSocket upgrade
-	// or defer opening the backend socket until the first client frame arrives. If node.register
-	// has not arrived after 150ms, send a lightweight session.list probe to elicit a live reply.
+	var probeTracker *boundProbeTracker
 	if boundNodeID != "" {
-		go func() {
-			delays := []time.Duration{
-				150 * time.Millisecond,
-				500 * time.Millisecond,
-				1500 * time.Millisecond,
-				3000 * time.Millisecond,
-			}
-			for _, d := range delays {
-				timer := time.NewTimer(d)
-				select {
-				case <-connCtx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-				if peer.NodeID() != "" {
-					return
-				}
-				if probe, err := protocol.NewEnvelope("session.list", map[string]any{}); err == nil {
-					probe.NodeID = boundNodeID
-					peer.SendPriority(probe)
-				}
-			}
-		}()
+		probeTracker = newBoundProbeTracker()
+		startBoundWorkerProber(connCtx, peer, boundNodeID, probeTracker)
 	}
 
 	defer func() {
@@ -327,7 +304,7 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 			if peer.NodeID() == "" && env.Type != protocol.TypeNodeRegister {
 				h.registerProvisionalBoundNode(peer, boundNodeID)
 			}
-			if env.Type == "session.list.result" {
+			if env.Type == "session.list.result" && probeTracker != nil && probeTracker.Consume(env.CorrelationID) {
 				continue
 			}
 		}
@@ -482,7 +459,7 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 	case protocol.TypeSessionMainlineResetResult,
 		protocol.TypeSessionBranchBroadcastResult, protocol.TypeSessionBranchLandResult,
 		protocol.TypeSessionBranchLandBatchResult, protocol.TypeSessionBranchPeekResult,
-		protocol.TypeSessionSearchResult:
+		protocol.TypeSessionSearchResult, "session.list.result":
 		h.handleCorrelatedReply(peer, env)
 	case protocol.TypeSessionShell:
 		h.handleSessionShell(peer, env)
@@ -1523,7 +1500,7 @@ func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
 		return
 	}
-	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.NodeID())
+	nodeID := firstNonEmpty(peer.BoundNodeID(), payload.NodeID, env.NodeID, peer.NodeID())
 	sessionID := strings.TrimSpace(payload.SessionID)
 	if nodeID == "" || sessionID == "" {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.delta requires nodeId and sessionId"))
@@ -1590,7 +1567,7 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 		return
 	}
 
-	nodeID := firstNonEmpty(env.NodeID, snap.Header.NodeID, peer.NodeID())
+	nodeID := firstNonEmpty(peer.BoundNodeID(), env.NodeID, snap.Header.NodeID, peer.NodeID())
 	sessionID := firstNonEmpty(snap.Header.ID, snap.SessionID)
 	if nodeID == "" || sessionID == "" {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.snapshot requires nodeId and session header id"))
@@ -1681,6 +1658,11 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 	if approvalsChanged {
 		entry.info.PendingApprovalCount = h.countNodeApprovalsLocked(nodeID)
 	}
+	var snapWaiters []chan protocol.Envelope
+	if waiting := h.snapshotWaiters[key]; len(waiting) > 0 {
+		snapWaiters = append([]chan protocol.Envelope(nil), waiting...)
+		delete(h.snapshotWaiters, key)
+	}
 	h.mu.Unlock()
 
 	if approvalsChanged {
@@ -1690,6 +1672,12 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 	out := env
 	out.Version = protocol.ProtocolVersion
 	out.NodeID = nodeID
+	for _, ch := range snapWaiters {
+		select {
+		case ch <- out:
+		default:
+		}
+	}
 	for _, sub := range targets {
 		sub.SendPriority(out)
 	}
@@ -1797,7 +1785,7 @@ func (h *Hub) handleApprovalRequest(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
 		return
 	}
-	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.NodeID())
+	nodeID := firstNonEmpty(peer.BoundNodeID(), payload.NodeID, env.NodeID, peer.NodeID())
 	approvalID := strings.TrimSpace(payload.ApprovalID)
 	sessionID := strings.TrimSpace(payload.SessionID)
 	if nodeID == "" || approvalID == "" || sessionID == "" {
@@ -2043,7 +2031,7 @@ func (h *Hub) handleApprovalResolved(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
 		return
 	}
-	nodeID := firstNonEmpty(payload.NodeID, env.NodeID, peer.NodeID())
+	nodeID := firstNonEmpty(peer.BoundNodeID(), payload.NodeID, env.NodeID, peer.NodeID())
 	approvalID := strings.TrimSpace(payload.ApprovalID)
 	sessionID := strings.TrimSpace(payload.SessionID)
 	if nodeID == "" || approvalID == "" {
@@ -2329,6 +2317,17 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 				}
 			}
 
+			// Wake any internal snapshot waiters targeting the disconnected Node.
+			for key, waiters := range h.snapshotWaiters {
+				if key.nodeID != nodeID {
+					continue
+				}
+				delete(h.snapshotWaiters, key)
+				for _, ch := range waiters {
+					close(ch)
+				}
+			}
+
 			// Drop cached delta rings belonging to the disconnected Node.
 			for key := range h.deltaCache {
 				if key.nodeID == nodeID {
@@ -2530,84 +2529,4 @@ func cloneSlice[T any](in []T) []T {
 	out := make([]T, len(in))
 	copy(out, in)
 	return out
-}
-
-// registerProvisionalBoundNode registers a live server-dialed cloud worker peer in Hub
-// when an upstream WebSocket proxy swallows the daemon's initial t=0 node.register frame
-// but the worker proves liveness by answering a session.list probe (or sending inventory/heartbeat).
-func (h *Hub) registerProvisionalBoundNode(peer *Peer, boundNodeID string) {
-	now := h.now().UTC()
-	var broadcastTargets []*Peer
-	var presenceEnv protocol.Envelope
-
-	h.mu.Lock()
-	if existing, ok := h.nodes[boundNodeID]; ok && existing.peer == peer {
-		h.mu.Unlock()
-		return
-	}
-	info := protocol.NodeInfo{
-		NodeID:      boundNodeID,
-		DeviceID:    peer.device.ID,
-		Name:        "Polyglot Cloud Sandbox",
-		Kind:        "acpd_daemon",
-		Platform:    "linux",
-		Online:      true,
-		Status:      "online",
-		ConnectedAt: now,
-		LastSeenAt:  now,
-		Projects:    []protocol.ProjectSummary{},
-		Sessions:    []protocol.SessionSummary{},
-	}
-	h.nodes[boundNodeID] = &nodeEntry{
-		peer: peer,
-		info: info,
-	}
-	peer.setNodeID(boundNodeID)
-	presenceEnv = h.buildPresenceEnvelopeLocked()
-	broadcastTargets = make([]*Peer, 0, len(h.peers))
-	for _, p := range h.peers {
-		if p != peer && p.BoundNodeID() == "" {
-			broadcastTargets = append(broadcastTargets, p)
-		}
-	}
-	h.mu.Unlock()
-
-	h.notifyStats()
-	h.logger.Info("hub bound worker provisionally registered after liveness reply", "peerId", peer.id, "nodeId", boundNodeID)
-	for _, target := range broadcastTargets {
-		target.SendDelta(presenceEnv)
-	}
-}
-
-// rewriteInboundBoundEnvelope stamps an authoritative boundNodeID onto an inbound
-// worker envelope (both top-level nodeId and any payload.nodeId / payload.header.nodeId),
-// ensuring server-dialed cloud sandboxes always register and route under their leased
-// runtimeSessionId regardless of the daemon's default local nodeId.
-func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) protocol.Envelope {
-	env.NodeID = boundNodeID
-	if len(env.Payload) == 0 {
-		return env
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(env.Payload, &obj); err != nil || obj == nil {
-		return env
-	}
-	changed := false
-	if _, hasNodeID := obj["nodeId"]; hasNodeID {
-		obj["nodeId"] = boundNodeID
-		changed = true
-	}
-	if header, ok := obj["header"].(map[string]any); ok {
-		if _, hasHeaderNodeID := header["nodeId"]; hasHeaderNodeID {
-			header["nodeId"] = boundNodeID
-			changed = true
-		}
-	}
-	if !changed {
-		return env
-	}
-	if rewritten, err := json.Marshal(obj); err == nil {
-		env.Payload = rewritten
-	}
-	return env
 }
