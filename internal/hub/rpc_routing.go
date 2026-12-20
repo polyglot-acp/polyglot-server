@@ -1,0 +1,713 @@
+package hub
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/polyglot-acp/polyglot-server/internal/protocol"
+)
+
+func (h *Hub) handleSessionCreate(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionCreatePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.create requires nodeId"))
+		return
+	}
+
+	h.mu.Lock()
+	entry, ok := h.nodes[targetNodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
+		return
+	}
+	if env.ID != "" {
+		h.pendingRequests[env.ID] = peer
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
+	payload.NodeID = targetNodeID
+	fwd, err := protocol.NewEnvelope(protocol.TypeSessionCreate, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionConfigSet(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionConfigSetPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.ConfigID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.config.set requires nodeId, sessionId, and configId"))
+		return
+	}
+
+	h.mu.Lock()
+	entry, ok := h.nodes[targetNodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
+		return
+	}
+	if env.ID != "" {
+		h.pendingRequests[env.ID] = peer
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
+	payload.NodeID = targetNodeID
+	fwd, err := protocol.NewEnvelope(protocol.TypeSessionConfigSet, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionSwitchProvider(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionSwitchProviderPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.TargetAgentID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.switch_provider requires nodeId, sessionId, and targetAgentId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionSwitchProvider, payload)
+}
+
+func (h *Hub) handleSessionUpdate(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionUpdatePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	payload.SessionID = strings.TrimSpace(payload.SessionID)
+	if targetNodeID == "" || payload.SessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.update requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionUpdate, payload)
+}
+
+func (h *Hub) handleSessionCompact(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionCompactPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	payload.SessionID = strings.TrimSpace(payload.SessionID)
+	if targetNodeID == "" || payload.SessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.compact requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionCompact, payload)
+}
+
+func (h *Hub) handleSessionMainlineReset(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionMainlineResetPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.AnchorEntryID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.mainline.reset requires nodeId, sessionId, and anchorEntryId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionMainlineReset, payload)
+}
+
+func (h *Hub) handleSessionMainlineUndoReset(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionMainlineUndoResetPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.mainline.undo_reset requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionMainlineUndoReset, payload)
+}
+
+func (h *Hub) handleSessionBranchDispose(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchDisposePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.BranchID) == "" || strings.TrimSpace(payload.Reason) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.dispose requires nodeId, sessionId, branchId, and reason"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchDispose, payload)
+}
+
+func (h *Hub) handleSessionBranchBroadcast(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchBroadcastPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || len(payload.Targets) == 0 {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.broadcast requires nodeId, sessionId, and at least one target"))
+		return
+	}
+	if len(payload.Targets) > MaxBroadcastTargets {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", fmt.Sprintf("session.branch.broadcast supports at most %d targets", MaxBroadcastTargets)))
+		return
+	}
+	if strings.TrimSpace(payload.Prompt) == "" && len(payload.Blocks) == 0 && len(payload.Attachments) == 0 {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.broadcast requires a non-empty prompt"))
+		return
+	}
+	for _, t := range payload.Targets {
+		if strings.TrimSpace(t.AgentProfileID) == "" {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.broadcast targets require agentProfileId"))
+			return
+		}
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchBroadcast, payload)
+}
+
+func (h *Hub) handleSessionBranchFork(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchForkPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.AnchorEntryID) == "" || strings.TrimSpace(payload.AgentProfileID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.fork requires nodeId, sessionId, anchorEntryId, and agentProfileId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchFork, payload)
+}
+
+func (h *Hub) handleSessionBranchLand(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchLandPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.BranchID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.land requires nodeId, sessionId, and branchId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchLand, payload)
+}
+
+func (h *Hub) handleSessionBranchLandBatch(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchLandBatchPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || len(payload.BranchIDs) == 0 {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.land_batch requires nodeId, sessionId, and at least one branchId"))
+		return
+	}
+	for _, bid := range payload.BranchIDs {
+		if strings.TrimSpace(bid) == "" {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.land_batch branchIds must be non-empty"))
+			return
+		}
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchLandBatch, payload)
+}
+
+func (h *Hub) handleSessionBranchCancel(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchCancelPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.BranchID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.cancel requires nodeId, sessionId, and branchId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchCancel, payload)
+}
+
+func (h *Hub) handleSessionBranchPrune(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchPrunePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.BranchID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.prune requires nodeId, sessionId, and branchId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchPrune, payload)
+}
+
+func (h *Hub) handleSessionBranchPeek(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchPeekPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.peek requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchPeek, payload)
+}
+
+func (h *Hub) handleSessionBranchSend(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchSendPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.BranchID) == "" || strings.TrimSpace(payload.Prompt) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.send requires nodeId, sessionId, branchId, and prompt"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchSend, payload)
+}
+
+func (h *Hub) handleSessionBranchUpdate(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchUpdatePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.BranchID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.update requires nodeId, sessionId, and branchId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchUpdate, payload)
+}
+
+func (h *Hub) handleSessionBranchRestore(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchRestorePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.BranchID) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.restore requires nodeId, sessionId, and branchId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBranchRestore, payload)
+}
+
+func (h *Hub) handleSessionSearch(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionSearchPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.Query) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.search requires nodeId and query"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionSearch, payload)
+}
+
+func (h *Hub) handleSessionBranchDisposed(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBranchDisposedPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	nodeID := firstNonEmpty(env.NodeID, peer.NodeID())
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if nodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.branch.disposed requires nodeId and sessionId"))
+		return
+	}
+
+	corr := strings.TrimSpace(env.CorrelationID)
+	var (
+		requester  *Peer
+		httpWaiter *pendingHTTPRPCWaiter
+		fanout     []*Peer
+	)
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry.peer != peer {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
+		return
+	}
+	entry.info.LastSeenAt = h.now().UTC()
+
+	if corr != "" {
+		if target, found := h.pendingRequests[corr]; found {
+			delete(h.pendingRequests, corr)
+			if target != nil && target != peer {
+				requester = target
+			}
+		} else if w := h.pendingHTTPRPC[corr]; w != nil {
+			delete(h.pendingHTTPRPC, corr)
+			httpWaiter = w
+		}
+	}
+
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	for _, sub := range h.subs[key] {
+		if sub != nil && sub != peer && sub != requester {
+			fanout = append(fanout, sub)
+		}
+	}
+	h.mu.Unlock()
+
+	base := env
+	base.Version = protocol.ProtocolVersion
+	base.NodeID = nodeID
+	if base.ID == "" {
+		base.ID = protocol.NewMessageID()
+	}
+	if base.Timestamp.IsZero() {
+		base.Timestamp = h.now().UTC()
+	}
+
+	if httpWaiter != nil {
+		select {
+		case httpWaiter.ch <- base:
+		default:
+		}
+	} else if requester != nil {
+		requester.SendPriority(base)
+	}
+
+	if len(fanout) > 0 {
+		broadcast := base
+		broadcast.CorrelationID = ""
+		for _, sub := range fanout {
+			sub.SendPriority(broadcast)
+		}
+	}
+}
+
+func (h *Hub) forwardCorrelatedNodeRequest(peer *Peer, env protocol.Envelope, targetNodeID string, msgType string, payload any) {
+	h.mu.Lock()
+	entry, ok := h.nodes[targetNodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
+		return
+	}
+	if env.ID != "" {
+		h.pendingRequests[env.ID] = peer
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
+	fwd, err := protocol.NewEnvelope(msgType, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionShell(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionShellPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.SessionID) == "" || strings.TrimSpace(payload.Command) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.shell requires nodeId, sessionId, and command"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionShell, payload)
+}
+
+func (h *Hub) handleShellHighlight(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.ShellHighlightPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "shell.highlight requires nodeId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeShellHighlight, payload)
+}
+
+func (h *Hub) handleShellComplete(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.ShellCompletePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "shell.complete requires nodeId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeShellComplete, payload)
+}
+
+func (h *Hub) handleNodeSkillsList(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeSkillsListPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.skills.list requires nodeId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeSkillsList, payload)
+}
+
+func (h *Hub) handleNodeSessionsList(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeSessionsListPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.sessions.list requires nodeId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeSessionsList, payload)
+}
+
+func (h *Hub) handleSessionEntriesPage(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionEntriesPagePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if targetNodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.entries.page requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	payload.SessionID = sessionID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionEntriesPage, payload)
+}
+
+func (h *Hub) handleNodeFileRead(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeFileReadPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.Path) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.file.read requires nodeId and path"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeFileRead, payload)
+}
+
+func (h *Hub) handleNodeFileWrite(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeFileWritePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	if targetNodeID == "" || strings.TrimSpace(payload.Path) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.file.write requires nodeId and path"))
+		return
+	}
+	payload.NodeID = targetNodeID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeFileWrite, payload)
+}
+
+func (h *Hub) handleNodeMcpCall(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.NodeMcpCallPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	toolName := strings.TrimSpace(payload.ToolName)
+	if targetNodeID == "" || toolName == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "node.mcp.call requires nodeId and toolName"))
+		return
+	}
+	if len(payload.DelegationChain) >= h.maxDelegationDepth {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "max_depth_exceeded", fmt.Sprintf("delegation depth exceeded limit (%d)", h.maxDelegationDepth)))
+		return
+	}
+	payload.NodeID = targetNodeID
+	payload.ToolName = toolName
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeMcpCall, payload)
+}
+
+func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {
+	corr := strings.TrimSpace(env.CorrelationID)
+	if corr == "" {
+		return
+	}
+	h.mu.Lock()
+	target, ok := h.pendingRequests[corr]
+	if ok {
+		delete(h.pendingRequests, corr)
+	}
+	var httpWaiter *pendingHTTPRPCWaiter
+	if !ok {
+		httpWaiter = h.pendingHTTPRPC[corr]
+		if httpWaiter != nil {
+			delete(h.pendingHTTPRPC, corr)
+		}
+	}
+	h.mu.Unlock()
+	if httpWaiter != nil {
+		out := env
+		out.Version = protocol.ProtocolVersion
+		if out.NodeID == "" {
+			out.NodeID = peer.NodeID()
+		}
+		select {
+		case httpWaiter.ch <- out:
+		default:
+		}
+		return
+	}
+	if !ok || target == nil || target == peer {
+		return
+	}
+	out := env
+	out.Version = protocol.ProtocolVersion
+	if out.NodeID == "" {
+		out.NodeID = peer.NodeID()
+	}
+	target.SendPriority(out)
+}
+
+func (h *Hub) handleSessionDispatch(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionDispatchPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+
+	targetNodeID := firstNonEmpty(derefString(payload.TargetNodeID), env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.dispatch requires targetNodeId"))
+		return
+	}
+	if strings.TrimSpace(payload.Prompt) == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "prompt cannot be empty"))
+		return
+	}
+
+	// Enforce cycle detection & max recursion depth aligned with PolyglotLocalApiService.sendToSession().
+	if targetSession := strings.TrimSpace(derefString(payload.SessionID)); targetSession != "" {
+		if slices.Contains(payload.DelegationChain, targetSession) {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "cycle_detected", fmt.Sprintf("cross-session cycle detected for target session %q", targetSession)))
+			return
+		}
+	}
+	if len(payload.DelegationChain) >= h.maxDelegationDepth {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "max_depth_exceeded", fmt.Sprintf("maximum delegation depth (%d) exceeded", h.maxDelegationDepth)))
+		return
+	}
+
+	h.mu.RLock()
+	entry, ok := h.nodes[targetNodeID]
+	h.mu.RUnlock()
+	if !ok {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("target node %q is offline", targetNodeID)))
+		return
+	}
+
+	if callerNode := peer.NodeID(); callerNode != "" && derefString(payload.CallerNodeID) == "" {
+		payload.CallerNodeID = &callerNode
+	}
+	payload.TargetNodeID = &targetNodeID
+
+	fwd, err := protocol.NewEnvelope(env.Type, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+
+	entry.peer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionDispatchResult(peer *Peer, env protocol.Envelope) {
+	targetNodeID := strings.TrimSpace(env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "orchestration.send_to_session.result requires target nodeId"))
+		return
+	}
+	h.mu.RLock()
+	entry, ok := h.nodes[targetNodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return
+	}
+	out := env
+	out.Version = protocol.ProtocolVersion
+	entry.peer.SendPriority(out)
+}

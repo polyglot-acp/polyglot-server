@@ -11,4 +11,17 @@ Real-time WebSocket data plane (`/v1/ws`) powering pure C2C Desktop relay, Node 
 
 ## Coupling
 
-- **`internal/auth`** (connection authentication and `WorkerClaim` node-ID pinning) and **`internal/protocol`** (wire envelopes). Zero `ext/*` imports.
+- **`internal/auth`** (connection authentication and `WorkerClaim` node-ID pinning) and **`internal/protocol`** (wire envelopes). Zero `ext/*` or `internal/db` imports.
+
+## File Index
+
+- `hub.go`: `Hub` struct, functional `Option`s, transport/WS lifecycle (`ServeWS`, `ServeConn`, `ServeBoundNodeConn`, `ServeTransport`, `Close`), public queries (`ListNodes`, `FindNode`, `SendToNode`, `Stats`), top-level `dispatch`, and `unregisterPeer`.
+- `presence.go`: Node registration, heartbeat, inventory fanout, delta status updates, and presence/inventory envelope builders.
+- `rpc_routing.go`: Correlated session/branch/host RPC forwarding (`session.*`, `branch.*`, `node.*`, `shell.*`, `session.dispatch`) and correlated reply routing.
+- `session_relay.go`: Session subscription/unsubscription, `session.snapshot` / `session.delta` streaming relay, and prompt send/cancel/queue forwarding.
+- `approval.go`: Single-winner `approval.request` / `approval.decide` / `approval.resolved` arbitration.
+- `bound_worker.go`: Inbound bound-worker handshake, liveness probing, provisional registration, and `FetchSessionSnapshot` (ADR 0005).
+- `conn.go`: `FrameTransport`, `WebSocketTransport`, `Peer`, and keepalive loop.
+- `sync.go`: Per-session `deltaRing` (`fromSeq` catch-up) and `clientMessageId` idempotency cache.
+- `transfer.go`: Large-payload chunked transfer relay.
+- `observer.go`: Optional observability hooks (`Observer`, `Stats`).
