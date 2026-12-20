@@ -87,6 +87,10 @@ const (
 	TypeSendToSession       = "orchestration.send_to_session"
 	TypeSendToSessionResult = "orchestration.send_to_session.result"
 	TypeSessionDispatch     = "session.dispatch"
+
+	// Lifecycle hook Host RPC (ADR 0008): blocking protocol-boundary callbacks between acpd-core and Host.
+	TypeHostHookInvoke = "host.hook.invoke"
+	TypeHostHookResult = "host.hook.result"
 )
 
 var (

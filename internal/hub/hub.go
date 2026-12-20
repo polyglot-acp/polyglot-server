@@ -112,6 +112,7 @@ func WithObserver(obs Observer) Option {
 type Hub struct {
 	logger             *slog.Logger
 	observer           Observer
+	hookHandler        HookHandler
 	now                func() time.Time
 	maxMessageBytes    int64
 	writeTimeout       time.Duration
@@ -514,6 +515,10 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionDispatch(peer, env)
 	case protocol.TypeSendToSessionResult:
 		h.handleSessionDispatchResult(peer, env)
+	case protocol.TypeHostHookInvoke:
+		h.handleHostHookInvoke(peer, env)
+	case protocol.TypeHostHookResult:
+		h.handleHostHookResult(peer, env)
 	case protocol.TypeAck, protocol.TypeError:
 		h.handleCorrelatedReply(peer, env)
 	default:

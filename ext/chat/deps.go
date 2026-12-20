@@ -70,5 +70,6 @@ type Deps struct {
 	Direct  *direct.Registry
 	Workers WorkerRunner
 	Hub     *hub.Hub
+	Hooks   *hub.HookPipeline
 	Now     func() time.Time
 }

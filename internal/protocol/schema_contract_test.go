@@ -872,6 +872,20 @@ func TestGoldenHubFixturesRoundTripWithoutDroppingFields(t *testing.T) {
 			t.Fatalf("extended session usage dropped fields on Go round-trip: %+v", usage)
 		}
 	})
+
+	// 12. ADR 0008 host.hook.invoke and host.hook.result round-trip.
+	var hookInvoke HostHookInvokePayload
+	roundTripCase("host_hook_invoke", &hookInvoke, func() {
+		if hookInvoke.InvocationID != "hk_golden_001" || hookInvoke.Event != HookEventBeforePrompt || hookInvoke.SessionID != "sess-golden-1" || hookInvoke.TimeoutMs != 2000 {
+			t.Fatalf("unexpected host_hook_invoke: %+v", hookInvoke)
+		}
+	})
+	var hookResult HostHookResultPayload
+	roundTripCase("host_hook_result", &hookResult, func() {
+		if hookResult.InvocationID != "hk_golden_001" || hookResult.SessionID != "sess-golden-1" || hookResult.Action != HookActionContinue {
+			t.Fatalf("unexpected host_hook_result: %+v", hookResult)
+		}
+	})
 }
 
 func lookupEnvelopePayloadDef(doc hubProtocolSchemaDoc, msgType string) (jsonSchemaDef, bool) {
@@ -1432,5 +1446,106 @@ func TestADR0007V2FieldsAndBroadcastCapSchemaContract(t *testing.T) {
 	}
 	if err := validateValueAgainstDef(doc, doc.Defs["SessionBranchBroadcastRequest"], generic11, "SessionBranchBroadcastRequest"); err == nil {
 		t.Fatalf("expected 11-target SessionBranchBroadcastRequest to fail schema maxItems=10 validation, but it passed")
+	}
+}
+
+func TestADR0008HookPayloadsConformToHubProtocolV1Schema(t *testing.T) {
+	t.Parallel()
+
+	doc := loadPinnedSoTSchema(t)
+	timeout := 2000
+	prompt := "check deploy status"
+	reason := "ok"
+
+	createReq := SessionCreatePayload{
+		HookSubscriptions: []HookSubscription{
+			{Event: HookEventBeforePrompt, TimeoutMs: &timeout, FailurePolicy: HookFailurePolicyFailOpen},
+		},
+	}
+	updateSubs := []HookSubscription{
+		{Event: HookEventOnPermissionRequest, TimeoutMs: &timeout, FailurePolicy: HookFailurePolicyFailClosed},
+	}
+	updateReq := SessionUpdatePayload{
+		SessionID:         "sess-1",
+		HookSubscriptions: &updateSubs,
+	}
+	invokeEv := HostHookInvokePayload{
+		InvocationID:  "hk_schema_1",
+		Event:         HookEventBeforePrompt,
+		SessionID:     "sess-1",
+		AgentID:       "codex",
+		BranchScope:   HookBranchScopeMainline,
+		TimeoutMs:     2000,
+		FailurePolicy: HookFailurePolicyFailOpen,
+		Prompt:        &prompt,
+	}
+	resultReq := HostHookResultPayload{
+		InvocationID: "hk_schema_1",
+		SessionID:    "sess-1",
+		Action:       HookActionContinue,
+		Reason:       &reason,
+		Prompt:       &prompt,
+	}
+
+	checks := []struct {
+		def string
+		val any
+	}{
+		{"SessionCreateRequest", createReq},
+		{"SessionUpdateRequest", updateReq},
+		{"HostHookInvokeEvent", invokeEv},
+		{"HostHookResultRequest", resultReq},
+	}
+	for _, tc := range checks {
+		raw, err := json.Marshal(tc.val)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", tc.def, err)
+		}
+		var generic any
+		if err := json.Unmarshal(raw, &generic); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.def, err)
+		}
+		if err := validateValueAgainstDef(doc, doc.Defs[tc.def], generic, tc.def); err != nil {
+			t.Fatalf("%s failed ADR 0008 schema validation (%s): %v", tc.def, string(raw), err)
+		}
+	}
+
+	// Explicit empty hookSubscriptions slice must serialize as [] (clearing subscriptions)
+	// rather than being omitted, while nil omits the key.
+	emptySubs := []HookSubscription{}
+	clearReq := SessionUpdatePayload{
+		SessionID:         "sess-1",
+		HookSubscriptions: &emptySubs,
+	}
+	clearRaw, err := json.Marshal(clearReq)
+	if err != nil {
+		t.Fatalf("marshal empty hookSubscriptions: %v", err)
+	}
+	var clearObj map[string]any
+	if err := json.Unmarshal(clearRaw, &clearObj); err != nil {
+		t.Fatalf("unmarshal empty hookSubscriptions: %v", err)
+	}
+	if subsVal, exists := clearObj["hookSubscriptions"]; !exists {
+		t.Fatalf("expected explicit empty hookSubscriptions key to be preserved in JSON, got %s", string(clearRaw))
+	} else if arr, ok := subsVal.([]any); !ok || len(arr) != 0 {
+		t.Fatalf("expected hookSubscriptions to be [], got %#v", subsVal)
+	}
+	if err := validateValueAgainstDef(doc, doc.Defs["SessionUpdateRequest"], clearObj, "SessionUpdateRequest(clear)"); err != nil {
+		t.Fatalf("clear hookSubscriptions failed schema validation: %v", err)
+	}
+
+	// Explicit timeoutMs=0 must clamp to MinHookTimeoutMs (50), while nil uses event default.
+	zeroTimeout := 0
+	if got := ClampHookTimeoutMs(0); got != MinHookTimeoutMs {
+		t.Fatalf("ClampHookTimeoutMs(0) = %d, want %d", got, MinHookTimeoutMs)
+	}
+	if got := ResolveHookTimeoutMs(HookEventBeforePrompt, &zeroTimeout); got != MinHookTimeoutMs {
+		t.Fatalf("ResolveHookTimeoutMs(before_prompt, &0) = %d, want %d", got, MinHookTimeoutMs)
+	}
+	if got := ResolveHookTimeoutMs(HookEventBeforePrompt, nil); got != DefaultBeforePromptHookTimeoutMs {
+		t.Fatalf("ResolveHookTimeoutMs(before_prompt, nil) = %d, want %d", got, DefaultBeforePromptHookTimeoutMs)
+	}
+	if got := ResolveHookTimeoutMs(HookEventOnPermissionRequest, nil); got != DefaultPermissionHookTimeoutMs {
+		t.Fatalf("ResolveHookTimeoutMs(on_permission_request, nil) = %d, want %d", got, DefaultPermissionHookTimeoutMs)
 	}
 }

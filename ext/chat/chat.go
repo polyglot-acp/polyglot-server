@@ -240,6 +240,7 @@ type Manager struct {
 	directRegistry *direct.Registry
 	workers        WorkerRunner
 	hub            *hub.Hub
+	hooks          *hub.HookPipeline
 	maxTranscript  int
 	now            func() time.Time
 
@@ -274,6 +275,7 @@ func NewManager(deps Deps) (*Manager, error) {
 		directRegistry: reg,
 		workers:        deps.Workers,
 		hub:            deps.Hub,
+		hooks:          deps.Hooks,
 		maxTranscript:  DefaultMaxTranscriptMessages,
 		now:            nowFn,
 		sessions:       hydrated,
@@ -408,6 +410,8 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (cre
 		entriesLoaded:      true,
 	}
 
+	hookEnv := m.applySessionStartHooks(ctx, rec, "/workspace", false)
+
 	switch decision.Track {
 	case TrackC2C:
 		rec.NodeID = targetNodeID
@@ -425,7 +429,7 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (cre
 		}
 		rec.WorkerID = lease.WorkerID
 		rec.NodeID = lease.NodeID
-		rec.Hydrated = m.dispatchSessionHydrate(ctx, rec.NodeID, *rec, providerID, "/workspace")
+		rec.Hydrated = m.dispatchSessionHydrate(ctx, rec.NodeID, *rec, providerID, "/workspace", hookEnv)
 	}
 
 	if err := m.store.insertSession(ctx, rec); err != nil {
@@ -701,6 +705,7 @@ func (m *Manager) DeleteSession(ctx context.Context, sessionID string) error {
 		return ErrSessionNotFound
 	}
 	workerID := rec.WorkerID
+	deletedSnap := cloneSessionSummary(rec)
 	m.mu.RUnlock()
 
 	if workerID != "" && m.workers != nil {
@@ -713,6 +718,7 @@ func (m *Manager) DeleteSession(ctx context.Context, sessionID string) error {
 	m.mu.Lock()
 	delete(m.sessions, id)
 	m.mu.Unlock()
+	m.fireSessionEndHooks(ctx, deletedSnap, "session_deleted")
 	return nil
 }
 
@@ -890,6 +896,7 @@ func (m *Manager) ExecuteDirectTurn(
 	}
 	m.mu.Unlock()
 
+	m.fireAfterTurnHooks(ctx, updated, prompt, res.Text, "")
 	return res, updated, nil
 }
 
@@ -1019,6 +1026,12 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 		}
 	}
 
+	// Reflect the target track/provider/model on the local snapshot before running
+	// SessionHydrate hooks or dispatching session.hydrate.
+	snap.Track = decision.Track
+	snap.ProviderID = providerID
+	snap.Model = model
+
 	switch decision.Track {
 	case TrackWorker:
 		lease, err := m.workers.EnsureWorker(ctx, WorkerEnsureInput{
@@ -1042,12 +1055,14 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 			if workerWS == "" {
 				workerWS = "/workspace"
 			}
-			hydrated = m.dispatchSessionHydrate(ctx, newNodeID, snap, providerID, workerWS)
+			hookEnv := m.applySessionStartHooks(ctx, &snap, workerWS, true)
+			hydrated = m.dispatchSessionHydrate(ctx, newNodeID, snap, providerID, workerWS, hookEnv)
 		}
 
 	case TrackC2C:
 		newNodeID = targetNodeID
-		hydrated = m.dispatchSessionHydrate(ctx, newNodeID, snap, providerID, in.WorkspacePath)
+		hookEnv := m.applySessionStartHooks(ctx, &snap, in.WorkspacePath, true)
+		hydrated = m.dispatchSessionHydrate(ctx, newNodeID, snap, providerID, in.WorkspacePath, hookEnv)
 		if prevWorkerID != "" && m.workers != nil {
 			_ = m.workers.StopWorker(ctx, prevWorkerID, "switched_to_c2c")
 		}
@@ -1208,6 +1223,7 @@ func (m *Manager) dispatchSessionHydrate(
 	sess SessionRecord,
 	providerID string,
 	workspacePath string,
+	hookEnv map[string]string,
 ) bool {
 	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.dispatch_session_hydrate")
 	defer span.End()
@@ -1227,6 +1243,11 @@ func (m *Manager) dispatchSessionHydrate(
 	}
 
 	envOverrides := map[string]string{}
+	for k, v := range hookEnv {
+		if strings.TrimSpace(k) != "" {
+			envOverrides[k] = v
+		}
+	}
 	if apiKey, baseURL, err := m.decryptDirectAPIKey(ctx, sess.ProfileID, providerID); err == nil && apiKey != "" {
 		if envKey := direct.EnvVarForProvider(providerID); envKey != "" {
 			envOverrides[envKey] = apiKey
@@ -1291,6 +1312,12 @@ func (m *Manager) dispatchSessionHydrate(
 	}
 	if len(envOverrides) > 0 {
 		payload["envOverrides"] = envOverrides
+	}
+	if strings.TrimSpace(sess.SystemPrompt) != "" {
+		payload["systemPrompt"] = sess.SystemPrompt
+	}
+	if subs := m.collectWorkerHookSubscriptions(); len(subs) > 0 {
+		payload["hookSubscriptions"] = subs
 	}
 
 	env, err := protocol.NewEnvelope(protocol.TypeSessionHydrate, payload)
