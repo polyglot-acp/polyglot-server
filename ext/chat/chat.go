@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -984,12 +985,39 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 
 	prevTrack := snap.Track
 	prevWorkerID := snap.WorkerID
+	prevNodeID := strings.TrimSpace(snap.NodeID)
 	span.SetAttributes(
 		attribute.String("chat.from_track", prevTrack),
 		attribute.String("chat.routing_reason", decision.Reason),
 	)
 	var newWorkerID, newNodeID string
+	var syncedCount int
+	workerSyncedOK := false
 	hydrated := false
+	now := m.now().UTC()
+
+	// Whenever leaving or re-hydrating an active TrackWorker session, fetch and durably
+	// persist any newly produced mainline cloud turns BEFORE calling StopWorker or
+	// overwriting worker state. On TrackDirect, validate API key decryption first so an
+	// invalid key aborts without tearing down the active sandbox.
+	if decision.Track == TrackDirect {
+		if _, _, err := m.decryptDirectAPIKey(ctx, snap.ProfileID, providerID); err != nil {
+			return SessionRecord{}, err
+		}
+	}
+	if prevTrack == TrackWorker && prevNodeID != "" {
+		if remoteEntries, ok := m.fetchWorkerEntriesBeforeStop(ctx, prevNodeID, snap.ID); ok {
+			workerSyncedOK = true
+			if len(remoteEntries) > 0 {
+				updatedSnap, addedCount, err := m.persistSyncedWorkerEntries(ctx, snap.ID, remoteEntries, model, now)
+				if err != nil {
+					return SessionRecord{}, err
+				}
+				snap = updatedSnap
+				syncedCount = addedCount
+			}
+		}
+	}
 
 	switch decision.Track {
 	case TrackWorker:
@@ -1006,11 +1034,16 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 		}
 		newWorkerID = lease.WorkerID
 		newNodeID = lease.NodeID
-		workerWS := strings.TrimSpace(in.WorkspacePath)
-		if workerWS == "" {
-			workerWS = "/workspace"
+		if prevTrack == TrackWorker && prevNodeID != "" && newNodeID == prevNodeID && !workerSyncedOK {
+			// Guard against wiping unsynced turns on the same live worker if snapshot pull timed out.
+			hydrated = snap.Hydrated
+		} else {
+			workerWS := strings.TrimSpace(in.WorkspacePath)
+			if workerWS == "" {
+				workerWS = "/workspace"
+			}
+			hydrated = m.dispatchSessionHydrate(ctx, newNodeID, snap, providerID, workerWS)
 		}
-		hydrated = m.dispatchSessionHydrate(ctx, newNodeID, snap, providerID, workerWS)
 
 	case TrackC2C:
 		newNodeID = targetNodeID
@@ -1020,16 +1053,12 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 		}
 
 	case TrackDirect:
-		// Confirm an official api_key is actually decryptable before downgrading.
-		if _, _, err := m.decryptDirectAPIKey(ctx, snap.ProfileID, providerID); err != nil {
-			return SessionRecord{}, err
-		}
 		if prevWorkerID != "" && m.workers != nil {
 			_ = m.workers.StopWorker(ctx, prevWorkerID, "switched_to_direct")
 		}
 	}
 
-	now := m.now().UTC()
+	now = m.now().UTC()
 	m.mu.Lock()
 	live, exists := m.sessions[snap.ID]
 	if !exists {
@@ -1057,9 +1086,117 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 	*live = next
 	updated := cloneSession(live)
 	m.mu.Unlock()
-	span.SetAttributes(attribute.Bool("chat.hydrated", hydrated))
+	span.SetAttributes(
+		attribute.Bool("chat.hydrated", hydrated),
+		attribute.Int("chat.synced_entries_from_worker", syncedCount),
+	)
 
 	return updated, nil
+}
+
+// fetchWorkerEntriesBeforeStop fetches the canonical transcript snapshot from an online
+// cloud worker node prior to teardown or re-hydration. Errors are logged and recorded on
+// the active span without blocking worker teardown.
+func (m *Manager) fetchWorkerEntriesBeforeStop(
+	ctx context.Context,
+	nodeID string,
+	sessionID string,
+) ([]protocol.TranscriptEntry, bool) {
+	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.pull_worker_entries")
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("hub.node_id", nodeID),
+		attribute.String("chat.session_id", sessionID),
+	)
+
+	if m.hub == nil || strings.TrimSpace(nodeID) == "" {
+		return nil, false
+	}
+
+	syncCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	remoteEntries, err := m.hub.FetchSessionSnapshot(syncCtx, nodeID, sessionID)
+	if err != nil {
+		span.SetAttributes(attribute.String("chat.worker_sync_error", err.Error()))
+		slog.Warn(
+			"failed to pull worker transcript snapshot before track switch; proceeding with teardown",
+			"nodeId", nodeID,
+			"sessionId", sessionID,
+			"err", err,
+		)
+		return nil, false
+	}
+	span.SetAttributes(attribute.Int("chat.worker_remote_entries", len(remoteEntries)))
+	return remoteEntries, true
+}
+
+// persistSyncedWorkerEntries deduplicates active mainline entries under m.mu against live
+// session state, clears transient streaming flags, persists them to SQLite, and immediately
+// updates in-memory state so concurrent track switches cannot duplicate rows and a later
+// routing failure never leaves live.EntryCount stale.
+func (m *Manager) persistSyncedWorkerEntries(
+	ctx context.Context,
+	sessionID string,
+	remoteEntries []protocol.TranscriptEntry,
+	model string,
+	now time.Time,
+) (SessionRecord, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	live, exists := m.sessions[sessionID]
+	if !exists {
+		return SessionRecord{}, 0, ErrSessionNotFound
+	}
+
+	seen := make(map[string]struct{}, len(live.Entries))
+	for _, e := range live.Entries {
+		if id := strings.TrimSpace(e.ID); id != "" {
+			seen[id] = struct{}{}
+		}
+	}
+
+	var toAppend []protocol.TranscriptEntry
+	for _, e := range remoteEntries {
+		if e.Detached || (e.BranchID != nil && strings.TrimSpace(*e.BranchID) != "") {
+			continue
+		}
+		id := strings.TrimSpace(e.ID)
+		if id != "" {
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+		}
+		if e.Type == protocol.EntryTypeAssistantMessage {
+			e.IsStreaming = protocol.BoolPtr(false)
+		} else {
+			e.IsStreaming = nil
+		}
+		if e.Timestamp.IsZero() {
+			e.Timestamp = now
+		}
+		toAppend = append(toAppend, e)
+	}
+
+	if len(toAppend) == 0 {
+		return cloneSession(live), 0, nil
+	}
+
+	startSeq := live.EntryCount
+	if live.entriesLoaded && len(live.Entries) > startSeq {
+		startSeq = len(live.Entries)
+	}
+	if err := m.store.appendEntries(ctx, live.ID, startSeq, toAppend, model, now); err != nil {
+		return SessionRecord{}, 0, err
+	}
+	live.EntryCount = startSeq + len(toAppend)
+	live.Entries = append(live.Entries, toAppend...)
+	live.Transcript = deriveMessagesFromEntries(live.Entries)
+	live.entriesLoaded = true
+	live.UpdatedAt = now
+	return cloneSession(live), len(toAppend), nil
 }
 
 // dispatchSessionHydrate sends a canonical Hub Protocol v1 `session.hydrate` envelope carrying
@@ -1185,6 +1322,9 @@ func (m *Manager) decryptDirectAPIKey(ctx context.Context, profileID, providerID
 func deriveMessagesFromEntries(entries []protocol.TranscriptEntry) []direct.Message {
 	out := make([]direct.Message, 0, len(entries))
 	for _, e := range entries {
+		if e.Detached || (e.BranchID != nil && strings.TrimSpace(*e.BranchID) != "") {
+			continue
+		}
 		switch e.Type {
 		case protocol.EntryTypeUserPrompt:
 			out = append(out, direct.Message{Role: "user", Text: e.Text})

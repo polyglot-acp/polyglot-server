@@ -1,0 +1,305 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/polyglot-acp/polyglot-server/internal/protocol"
+)
+
+// boundProbeTracker tracks exact envelope IDs of internal liveness probes sent by
+// Hub to server-dialed bound workers so only Hub's own probe replies are consumed,
+// leaving all caller-initiated `session.list.result` replies intact.
+type boundProbeTracker struct {
+	mu  sync.Mutex
+	ids map[string]struct{}
+}
+
+func newBoundProbeTracker() *boundProbeTracker {
+	return &boundProbeTracker{
+		ids: make(map[string]struct{}),
+	}
+}
+
+func (t *boundProbeTracker) Record(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	t.mu.Lock()
+	t.ids[id] = struct{}{}
+	t.mu.Unlock()
+}
+
+func (t *boundProbeTracker) Consume(correlationID string) bool {
+	correlationID = strings.TrimSpace(correlationID)
+	if correlationID == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.ids[correlationID]; !ok {
+		return false
+	}
+	delete(t.ids, correlationID)
+	return true
+}
+
+// startBoundWorkerProber elicits a live reply from server-dialed bound workers behind
+// managed proxies (e.g. AWS Bedrock AgentCore Runtime) that may drop t=0 server-pushed
+// frames during upgrade or defer opening the backend socket until the first client frame.
+func startBoundWorkerProber(
+	ctx context.Context,
+	peer *Peer,
+	boundNodeID string,
+	tracker *boundProbeTracker,
+) {
+	go func() {
+		delays := []time.Duration{
+			150 * time.Millisecond,
+			500 * time.Millisecond,
+			1500 * time.Millisecond,
+			3000 * time.Millisecond,
+		}
+		for _, d := range delays {
+			timer := time.NewTimer(d)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if peer.NodeID() != "" {
+				return
+			}
+			if probe, err := protocol.NewEnvelope("session.list", map[string]any{}); err == nil {
+				probe.NodeID = boundNodeID
+				tracker.Record(probe.ID)
+				peer.SendPriority(probe)
+			}
+		}
+	}()
+}
+
+// registerProvisionalBoundNode registers a live server-dialed cloud worker peer in Hub
+// when an upstream WebSocket proxy swallows the daemon's initial t=0 node.register frame
+// but the worker proves liveness by answering a tracked probe or sending inventory/heartbeat.
+func (h *Hub) registerProvisionalBoundNode(peer *Peer, boundNodeID string) {
+	now := h.now().UTC()
+	var broadcastTargets []*Peer
+	var presenceEnv protocol.Envelope
+
+	h.mu.Lock()
+	var replacedPeer *Peer
+	if existing, ok := h.nodes[boundNodeID]; ok {
+		if existing.peer == peer {
+			h.mu.Unlock()
+			return
+		}
+		replacedPeer = existing.peer
+	}
+	info := protocol.NodeInfo{
+		NodeID:      boundNodeID,
+		DeviceID:    peer.device.ID,
+		Name:        "Polyglot Cloud Sandbox",
+		Kind:        "acpd_daemon",
+		Platform:    "linux",
+		Online:      true,
+		Status:      "online",
+		ConnectedAt: now,
+		LastSeenAt:  now,
+		Projects:    []protocol.ProjectSummary{},
+		Sessions:    []protocol.SessionSummary{},
+	}
+	h.nodes[boundNodeID] = &nodeEntry{
+		peer: peer,
+		info: info,
+	}
+	peer.setNodeID(boundNodeID)
+	presenceEnv = h.buildPresenceEnvelopeLocked()
+	broadcastTargets = make([]*Peer, 0, len(h.peers))
+	for _, p := range h.peers {
+		if p != peer && p.BoundNodeID() == "" {
+			broadcastTargets = append(broadcastTargets, p)
+		}
+	}
+	h.mu.Unlock()
+
+	if replacedPeer != nil {
+		replacedPeer.Close()
+	}
+
+	h.notifyStats()
+	h.logger.Info("hub bound worker provisionally registered after liveness reply", "peerId", peer.id, "nodeId", boundNodeID)
+	for _, target := range broadcastTargets {
+		target.SendDelta(presenceEnv)
+	}
+}
+
+// shouldRewriteBoundPayload restricts payload JSON rewriting strictly to node-identity
+// control and approval envelopes so high-frequency streaming frames (session.delta) pay
+// zero JSON unmarshal/marshal overhead.
+func shouldRewriteBoundPayload(msgType string) bool {
+	switch msgType {
+	case protocol.TypeNodeRegister,
+		protocol.TypeNodeInventory,
+		protocol.TypeNodeHeartbeat,
+		protocol.TypeNodePresence,
+		protocol.TypeSessionSnapshot,
+		protocol.TypeApprovalRequested,
+		protocol.TypeApprovalRequest,
+		protocol.TypeApprovalResolved:
+		return true
+	default:
+		return false
+	}
+}
+
+// rewriteInboundBoundEnvelope stamps an authoritative boundNodeID onto an inbound
+// worker envelope. Top-level env.NodeID is always stamped in O(1); nested payload.nodeId
+// and payload.header.nodeId are rewritten only on node-identity control envelopes.
+func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) protocol.Envelope {
+	env.NodeID = boundNodeID
+	if len(env.Payload) == 0 || !shouldRewriteBoundPayload(env.Type) {
+		return env
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(env.Payload, &obj); err != nil || obj == nil {
+		return env
+	}
+	changed := false
+	if _, hasNodeID := obj["nodeId"]; hasNodeID {
+		obj["nodeId"] = boundNodeID
+		changed = true
+	}
+	if header, ok := obj["header"].(map[string]any); ok {
+		if _, hasHeaderNodeID := header["nodeId"]; hasHeaderNodeID {
+			header["nodeId"] = boundNodeID
+			changed = true
+		}
+	}
+	if !changed {
+		return env
+	}
+	if rewritten, err := json.Marshal(obj); err == nil {
+		env.Payload = rewritten
+	}
+	return env
+}
+
+// FetchSessionSnapshot requests the authoritative canonical TranscriptEntry snapshot for
+// (nodeID, sessionID) using Hub Protocol v1 (`session.subscribe` -> `session.snapshot`).
+// Used before stopping a cloud worker (worker -> direct / worker -> c2c) so turns produced
+// inside the sandbox are synced back cleanly without losing context.
+func (h *Hub) FetchSessionSnapshot(
+	ctx context.Context,
+	nodeID string,
+	sessionID string,
+) ([]protocol.TranscriptEntry, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	sessionID = strings.TrimSpace(sessionID)
+	if nodeID == "" || sessionID == "" {
+		return nil, fmt.Errorf("fetch session snapshot requires nodeId and sessionId")
+	}
+
+	subEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, map[string]any{
+		"nodeId":    nodeID,
+		"sessionId": sessionID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	subEnv.NodeID = nodeID
+
+	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	snapCh := make(chan protocol.Envelope, 1)
+	errWaiter := &pendingHTTPRPCWaiter{
+		nodeID: nodeID,
+		ch:     make(chan protocol.Envelope, 1),
+	}
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry == nil || entry.peer == nil {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("node %q is offline", nodeID)
+	}
+	nodePeer := entry.peer
+	h.snapshotWaiters[key] = append(h.snapshotWaiters[key], snapCh)
+	h.pendingHTTPRPC[subEnv.ID] = errWaiter
+	h.mu.Unlock()
+
+	defer func() {
+		var sendUnsubPeer *Peer
+		h.mu.Lock()
+		if cur, exists := h.pendingHTTPRPC[subEnv.ID]; exists && cur == errWaiter {
+			delete(h.pendingHTTPRPC, subEnv.ID)
+		}
+		if list := h.snapshotWaiters[key]; len(list) > 0 {
+			filtered := list[:0]
+			for _, ch := range list {
+				if ch != snapCh {
+					filtered = append(filtered, ch)
+				}
+			}
+			if len(filtered) == 0 {
+				delete(h.snapshotWaiters, key)
+			} else {
+				h.snapshotWaiters[key] = filtered
+			}
+		}
+		// Avoid leaving a dangling subscriber refcount on the node when no real
+		// client subscribers exist for (nodeID, sessionID).
+		if len(h.subs[key]) == 0 {
+			if curEntry, online := h.nodes[nodeID]; online && curEntry.peer == nodePeer {
+				sendUnsubPeer = nodePeer
+			}
+		}
+		h.mu.Unlock()
+
+		if sendUnsubPeer != nil {
+			if unsubEnv, err := protocol.NewEnvelope(protocol.TypeSessionUnsubscribe, protocol.SessionUnsubscribePayload{
+				NodeID:    nodeID,
+				SessionID: sessionID,
+			}); err == nil {
+				unsubEnv.NodeID = nodeID
+				sendUnsubPeer.SendPriority(unsubEnv)
+			}
+		}
+	}()
+
+	if !nodePeer.SendPriority(subEnv) {
+		return nil, fmt.Errorf("node %q send queue closed", nodeID)
+	}
+
+	select {
+	case env, open := <-snapCh:
+		if !open {
+			return nil, fmt.Errorf("node %q disconnected while awaiting session.snapshot", nodeID)
+		}
+		var snap struct {
+			Entries []protocol.TranscriptEntry `json:"entries"`
+		}
+		if err := json.Unmarshal(env.Payload, &snap); err != nil {
+			return nil, fmt.Errorf("decode session.snapshot payload: %w", err)
+		}
+		return snap.Entries, nil
+
+	case errEnv := <-errWaiter.ch:
+		if errEnv.Type == protocol.TypeError {
+			var p protocol.ErrorPayload
+			if err := json.Unmarshal(errEnv.Payload, &p); err == nil && p.Message != "" {
+				return nil, fmt.Errorf("node error (%s): %s", p.Code, p.Message)
+			}
+			return nil, fmt.Errorf("node returned error for session.subscribe")
+		}
+		return nil, fmt.Errorf("unexpected response %q for session.subscribe", errEnv.Type)
+
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
