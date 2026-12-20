@@ -132,6 +132,21 @@ func TestArchitectureImportBoundaries(t *testing.T) {
 		topDir := parts[0]
 		topPkg := parts[0] + "/" + parts[1]
 
+		// Enforce frozen Core membership and directory structure BEFORE checking
+		// imports so stdlib-only or unknown packages cannot slip past fail-open.
+		if topDir == "internal" {
+			if len(parts) < 3 {
+				t.Errorf("production Go file %s must live inside a Core package directory under internal/ (%s)", relPath, architectureDocHint)
+				return
+			}
+			if _, known := allowedCoreLocalImports[topPkg]; !known {
+				t.Errorf("unknown Core package %q in %s; internal/ is frozen Core — move new capabilities to ext/ or register explicit DAG rules in internal/architecture_boundary_test.go (%s)", topPkg, relPath, architectureDocHint)
+			}
+		} else if topDir == "ext" && len(parts) < 3 {
+			t.Errorf("production Go file %s must live inside an extension directory under ext/<capability>/ (%s)", relPath, architectureDocHint)
+			return
+		}
+
 		for _, imp := range imports {
 			for _, vendorPrefix := range forbiddenCloudSDKPrefixes {
 				if strings.HasPrefix(imp, vendorPrefix) {
@@ -196,12 +211,14 @@ func TestTopLevelPackageReadmesPresent(t *testing.T) {
 			t.Fatalf("readdir %s: %v", group, err)
 		}
 		for _, entry := range entries {
-			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			name := entry.Name()
+			if !entry.IsDir() || strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata" {
 				continue
 			}
-			readme := filepath.Join(root, group, entry.Name(), "README.md")
-			if _, err := os.Stat(readme); err != nil {
-				t.Errorf("top-level package %s/%s is missing README.md (%s)", group, entry.Name(), architectureDocHint)
+			readme := filepath.Join(root, group, name, "README.md")
+			info, err := os.Stat(readme)
+			if err != nil || info.IsDir() {
+				t.Errorf("top-level package %s/%s is missing README.md (%s)", group, name, architectureDocHint)
 			}
 		}
 	}
