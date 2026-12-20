@@ -25,4 +25,5 @@ Real-time WebSocket data plane (`/v1/ws`) powering pure C2C Desktop relay, Node 
 - `sync.go`: Per-session `deltaRing` (`fromSeq` catch-up) and `clientMessageId` idempotency cache.
 - `transfer.go`: Large-payload chunked transfer relay.
 - `hooks.go`: Lifecycle `HookHandler` / `HookRunner` / `HookPipeline` and Hub interception of Node `host.hook.invoke` ↔ `host.hook.result` RPCs (ADR 0008).
+- `hooks_config.go`: Declarative `hooks.json` loader, matcher, and SSRF-hardened HMAC-SHA256 `HTTPWebhookHookRunner` refusing server-side `command` execution (ADR 0008 M3).
 - `observer.go`: Optional observability hooks (`Observer`, `Stats`).
