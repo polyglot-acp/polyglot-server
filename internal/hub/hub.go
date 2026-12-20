@@ -422,10 +422,14 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleNodeInventory(peer, env)
 	case protocol.TypeSessionCreate:
 		h.handleSessionCreate(peer, env)
+	case protocol.TypeSessionUpdate:
+		h.handleSessionUpdate(peer, env)
 	case protocol.TypeSessionConfigSet:
 		h.handleSessionConfigSet(peer, env)
 	case protocol.TypeSessionSwitchProvider:
 		h.handleSessionSwitchProvider(peer, env)
+	case protocol.TypeSessionCompact:
+		h.handleSessionCompact(peer, env)
 	case protocol.TypeSessionMainlineReset:
 		h.handleSessionMainlineReset(peer, env)
 	case protocol.TypeSessionMainlineUndoReset:
@@ -833,6 +837,38 @@ func (h *Hub) handleSessionSwitchProvider(peer *Peer, env protocol.Envelope) {
 	}
 	payload.NodeID = targetNodeID
 	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionSwitchProvider, payload)
+}
+
+func (h *Hub) handleSessionUpdate(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionUpdatePayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	payload.SessionID = strings.TrimSpace(payload.SessionID)
+	if targetNodeID == "" || payload.SessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.update requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionUpdate, payload)
+}
+
+func (h *Hub) handleSessionCompact(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionCompactPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	payload.SessionID = strings.TrimSpace(payload.SessionID)
+	if targetNodeID == "" || payload.SessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.compact requires nodeId and sessionId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionCompact, payload)
 }
 
 func (h *Hub) handleSessionMainlineReset(peer *Peer, env protocol.Envelope) {

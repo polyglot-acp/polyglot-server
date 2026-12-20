@@ -171,6 +171,22 @@ func TestTranscriptEntriesConformToHubProtocolV1Schema(t *testing.T) {
 				SummaryNote:  "Upgraded to sandboxed worker",
 			},
 		},
+		{
+			name: "compaction",
+			entry: func() TranscriptEntry {
+				summary := "Retained open TODOs and architecture constraints."
+				return TranscriptEntry{
+					ID:           "ent_cmp1",
+					Timestamp:    now,
+					Type:         EntryTypeCompaction,
+					Status:       "completed",
+					Trigger:      "manual",
+					Summary:      &summary,
+					TokensBefore: Int64Ptr(180000),
+					TokensAfter:  Int64Ptr(24000),
+				}
+			}(),
+		},
 	}
 
 	for _, tc := range samples {
@@ -832,6 +848,28 @@ func TestGoldenHubFixturesRoundTripWithoutDroppingFields(t *testing.T) {
 		}
 		if len(entry.LandedTrace) != 2 || entry.LandedTrace[0].Type != "thought" || entry.LandedTrace[1].Type != "tool_call" {
 			t.Fatalf("expected 2 landedTrace items (thought + tool_call), got %+v", entry.LandedTrace)
+		}
+	})
+
+	// 11. ADR 0004 session.compact and CompactionEntry + extended SessionUsage delta round-trip.
+	var compactReq SessionCompactPayload
+	roundTripCase("session_compact_manual", &compactReq, func() {
+		if compactReq.SessionID != "sess-golden-1" || compactReq.Instructions == nil || *compactReq.Instructions != "Keep open TODOs and protocol decisions." || compactReq.Trigger == nil || *compactReq.Trigger != "manual" {
+			t.Fatalf("unexpected session_compact_manual: %+v", compactReq)
+		}
+	})
+	var compactDelta SessionDeltaPayload
+	roundTripCase("session_delta_compaction_and_usage", &compactDelta, func() {
+		if compactDelta.Seq != 210 || len(compactDelta.Ops) != 2 {
+			t.Fatalf("unexpected session_delta_compaction_and_usage: %+v", compactDelta)
+		}
+		cmp := compactDelta.Ops[0].Entry
+		if cmp == nil || cmp.Type != EntryTypeCompaction || cmp.Status != "completed" || cmp.Trigger != "manual" || cmp.Summary == nil || *cmp.Summary != "Retained protocol contract invariants." || cmp.TokensBefore == nil || *cmp.TokensBefore != 180000 || cmp.TokensAfter == nil || *cmp.TokensAfter != 24000 {
+			t.Fatalf("compaction entry dropped fields on Go round-trip: %+v", cmp)
+		}
+		usage := compactDelta.Ops[1].Usage
+		if usage == nil || usage.ContextUsed != 24000 || usage.ContextSize != 1000000 || usage.EffectiveCompactLimit == nil || *usage.EffectiveCompactLimit != 250000 || usage.LastTurnTps == nil || *usage.LastTurnTps != 92.5 || usage.SessionCacheHitRatio == nil || *usage.SessionCacheHitRatio != 0.8 {
+			t.Fatalf("extended session usage dropped fields on Go round-trip: %+v", usage)
 		}
 	})
 }
