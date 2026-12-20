@@ -116,28 +116,32 @@ type SessionUnsubscribePayload struct {
 
 // SessionCreatePayload mirrors SessionCreateRequest in hub-protocol-v1.schema.json.
 type SessionCreatePayload struct {
-	NodeID                string  `json:"nodeId,omitempty"`
-	ProjectID             *string `json:"projectId,omitempty"`
-	WorkspacePath         *string `json:"workspacePath,omitempty"`
-	AgentID               *string `json:"agentId,omitempty"`
-	Title                 *string `json:"title,omitempty"`
-	ModelID               *string `json:"modelId,omitempty"`
-	ThoughtLevel          *string `json:"thoughtLevel,omitempty"`
-	ModeID                *string `json:"modeId,omitempty"`
-	Select                bool              `json:"select,omitempty"`
-	CreateFolderIfMissing bool              `json:"createFolderIfMissing,omitempty"`
-	CompactionPolicy      *CompactionPolicy `json:"compactionPolicy,omitempty"`
+	NodeID                string             `json:"nodeId,omitempty"`
+	ProjectID             *string            `json:"projectId,omitempty"`
+	WorkspacePath         *string            `json:"workspacePath,omitempty"`
+	AgentID               *string            `json:"agentId,omitempty"`
+	Title                 *string            `json:"title,omitempty"`
+	ModelID               *string            `json:"modelId,omitempty"`
+	ThoughtLevel          *string            `json:"thoughtLevel,omitempty"`
+	ModeID                *string            `json:"modeId,omitempty"`
+	Select                bool               `json:"select,omitempty"`
+	CreateFolderIfMissing bool               `json:"createFolderIfMissing,omitempty"`
+	CompactionPolicy      *CompactionPolicy  `json:"compactionPolicy,omitempty"`
+	HookSubscriptions     []HookSubscription `json:"hookSubscriptions,omitempty"`
 }
 
 // SessionUpdatePayload mirrors SessionUpdateRequest in hub-protocol-v1.schema.json.
+// HookSubscriptions is a pointer to a slice so explicit empty `hookSubscriptions: []`
+// clears subscriptions on acpd-core instead of being stripped by omitempty.
 type SessionUpdatePayload struct {
-	NodeID           string            `json:"nodeId,omitempty"`
-	SessionID        string            `json:"sessionId"`
-	Title            *string           `json:"title,omitempty"`
-	Pinned           *bool             `json:"pinned,omitempty"`
-	WorkspacePath    *string           `json:"workspacePath,omitempty"`
-	Select           *bool             `json:"select,omitempty"`
-	CompactionPolicy *CompactionPolicy `json:"compactionPolicy,omitempty"`
+	NodeID            string              `json:"nodeId,omitempty"`
+	SessionID         string              `json:"sessionId"`
+	Title             *string             `json:"title,omitempty"`
+	Pinned            *bool               `json:"pinned,omitempty"`
+	WorkspacePath     *string             `json:"workspacePath,omitempty"`
+	Select            *bool               `json:"select,omitempty"`
+	CompactionPolicy  *CompactionPolicy   `json:"compactionPolicy,omitempty"`
+	HookSubscriptions *[]HookSubscription `json:"hookSubscriptions,omitempty"`
 }
 
 // SessionConfigSetPayload mirrors SessionConfigSetRequest in hub-protocol-v1.schema.json.

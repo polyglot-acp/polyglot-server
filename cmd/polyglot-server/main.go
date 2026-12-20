@@ -146,9 +146,11 @@ func main() {
 		fmt.Printf("Redeem via: POST http://%s/v1/pair {\"pairingCode\":%q,\"deviceName\":\"My Device\",\"role\":\"dual\"}\n", *addr, code.Code)
 	}
 
+	hookPipeline := hub.NewHookPipeline()
 	opts := []hub.Option{
 		hub.WithLogger(logger),
 		hub.WithObserver(tel.HubObserver()),
+		hub.WithHookHandler(hookPipeline),
 	}
 	if *devLatency > 0 {
 		logger.Warn("dev latency injection enabled", "rtt", devLatency.String())
@@ -219,6 +221,7 @@ func main() {
 		Direct:  directRegistry,
 		Workers: chatWorkersAdapter{mgr: workerMgr},
 		Hub:     h,
+		Hooks:   hookPipeline,
 	})
 	if err != nil {
 		logger.Error("failed to initialize chat extension", "err", err)
