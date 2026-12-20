@@ -73,6 +73,8 @@ func main() {
 	workerIdleTTL := flag.Duration("worker-idle-ttl", workers.DefaultIdleTTL, "Idle timeout before reaping inactive worker leases")
 	otlpEndpoint := flag.String("otlp-endpoint", firstEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "POLYGLOT_OTLP_ENDPOINT"), "Optional OTLP/HTTP collector endpoint for metrics and traces (e.g. http://polyglot-fluent-bit:4318)")
 	logFormat := flag.String("log-format", os.Getenv("POLYGLOT_LOG_FORMAT"), "Log format: json or text (defaults to json when --otlp-endpoint is configured)")
+	hooksConfigPath := flag.String("hooks-config", os.Getenv("POLYGLOT_HOOKS_CONFIG"), "Optional path to declarative hooks.json (ADR 0008 M3; HTTP webhooks only on server)")
+	hooksHTTPAllowlist := flag.String("hooks-http-allowlist", os.Getenv("POLYGLOT_HOOKS_HTTP_ALLOWLIST"), "Optional comma-separated host allowlist for HTTP hooks (e.g. hooks.example.com,*.internal.example)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -147,6 +149,20 @@ func main() {
 	}
 
 	hookPipeline := hub.NewHookPipeline()
+	if cfgPath := strings.TrimSpace(*hooksConfigPath); cfgPath != "" {
+		runners, hookErr := hub.LoadHookRunnersFromFile(cfgPath, hub.HookLoaderOptions{
+			AllowedHosts: hub.ParseHookAllowedHosts(*hooksHTTPAllowlist),
+			Logger:       logger,
+		})
+		if hookErr != nil {
+			logger.Error("failed to load declarative hooks config", "path", cfgPath, "err", hookErr)
+			os.Exit(1)
+		}
+		for _, r := range runners {
+			hookPipeline.Register(r)
+		}
+		logger.Info("loaded declarative server hooks", "path", cfgPath, "count", len(runners))
+	}
 	opts := []hub.Option{
 		hub.WithLogger(logger),
 		hub.WithObserver(tel.HubObserver()),

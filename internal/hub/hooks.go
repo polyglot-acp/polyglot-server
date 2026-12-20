@@ -251,18 +251,24 @@ func (p *HookPipeline) RunSessionStart(ctx context.Context, in SessionStartHookC
 	}
 }
 
-func runnerSubscribesToEvent(r HookRunner, event string) bool {
+func runnerPolicyForEvent(r HookRunner, event string) (string, bool) {
+	found := false
+	policy := protocol.HookFailurePolicyFailOpen
 	for _, sub := range r.ProtocolSubscriptions() {
-		if strings.TrimSpace(sub.Event) == event {
-			return true
+		if strings.TrimSpace(sub.Event) != event {
+			continue
+		}
+		found = true
+		if sub.ResolvedFailurePolicy() == protocol.HookFailurePolicyFailClosed {
+			return protocol.HookFailurePolicyFailClosed, true
 		}
 	}
-	return false
+	return policy, found
 }
 
 // HandleHostHook evaluates a blocking `host.hook.invoke` RPC against registered
 // HookRunners subscribed to invoke.Event, honoring prompt rewrites, early decisions,
-// explicit res.Error payloads, and fail_open / fail_closed semantics.
+// explicit res.Error payloads, and per-runner fail_open / fail_closed semantics.
 func (p *HookPipeline) HandleHostHook(
 	ctx context.Context,
 	nodeID string,
@@ -273,21 +279,48 @@ func (p *HookPipeline) HandleHostHook(
 		return defaultHookPassResult(invoke), nil
 	}
 
+	type subscribedRunner struct {
+		runner HookRunner
+		policy string
+	}
+	candidates := make([]subscribedRunner, 0, len(runners))
+	for _, r := range runners {
+		if runnerPolicy, subscribed := runnerPolicyForEvent(r, invoke.Event); subscribed {
+			candidates = append(candidates, subscribedRunner{runner: r, policy: runnerPolicy})
+		}
+	}
+	if len(candidates) == 0 {
+		return defaultHookPassResult(invoke), nil
+	}
+
 	current := invoke
 	promptRewritten := false
 	blocksRewritten := false
 
-	for _, r := range runners {
-		if !runnerSubscribesToEvent(r, invoke.Event) {
-			continue
-		}
+	for i, c := range candidates {
+		r := c.runner
+		runnerPolicy := c.policy
 		if err := ctx.Err(); err != nil {
-			return failureHookResult(invoke, err.Error()), nil
+			anyRemainingFailClosed := false
+			for _, rem := range candidates[i:] {
+				if rem.policy == protocol.HookFailurePolicyFailClosed {
+					anyRemainingFailClosed = true
+					break
+				}
+			}
+			if anyRemainingFailClosed {
+				failPayload := invoke
+				failPayload.FailurePolicy = protocol.HookFailurePolicyFailClosed
+				return failureHookResult(failPayload, err.Error()), nil
+			}
+			break
 		}
 		res, err := invokeProtocolHookSafe(ctx, r, nodeID, current)
 		if err != nil {
-			if current.FailurePolicy == protocol.HookFailurePolicyFailClosed {
-				return failureHookResult(invoke, fmt.Sprintf("hook %s failed: %v", r.ID(), err)), nil
+			if runnerPolicy == protocol.HookFailurePolicyFailClosed {
+				failPayload := invoke
+				failPayload.FailurePolicy = protocol.HookFailurePolicyFailClosed
+				return failureHookResult(failPayload, fmt.Sprintf("hook %s failed: %v", r.ID(), err)), nil
 			}
 			continue
 		}
@@ -295,8 +328,10 @@ func (p *HookPipeline) HandleHostHook(
 			continue
 		}
 		if res.Error != nil && strings.TrimSpace(*res.Error) != "" {
-			if current.FailurePolicy == protocol.HookFailurePolicyFailClosed {
-				return failureHookResult(invoke, strings.TrimSpace(*res.Error)), nil
+			if runnerPolicy == protocol.HookFailurePolicyFailClosed {
+				failPayload := invoke
+				failPayload.FailurePolicy = protocol.HookFailurePolicyFailClosed
+				return failureHookResult(failPayload, strings.TrimSpace(*res.Error)), nil
 			}
 			continue
 		}
