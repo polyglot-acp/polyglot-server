@@ -13,6 +13,7 @@ const (
 	EntryTypeToolCall         = "tool_call"
 	EntryTypeLocalShell       = "local_shell"
 	EntryTypeProviderHandoff  = "provider_handoff"
+	EntryTypeCompaction       = "compaction"
 )
 
 // ADR 0007 branch return policy, landing provenance, turn status, and search scope enums.
@@ -49,6 +50,34 @@ type TokenUsage struct {
 	CachedWriteTokens *int64 `json:"cachedWriteTokens,omitempty"`
 	ThoughtTokens     *int64 `json:"thoughtTokens,omitempty"`
 	TotalTokens       *int64 `json:"totalTokens,omitempty"`
+}
+
+// CompactionPolicy mirrors CompactionPolicy in hub-protocol-v1.schema.json (ADR 0004).
+type CompactionPolicy struct {
+	PostTurnAutoCompact bool   `json:"postTurnAutoCompact,omitempty"`
+	BudgetTokens        *int64 `json:"budgetTokens,omitempty"`
+	BudgetPercent       *int   `json:"budgetPercent,omitempty"`
+	ForwardNativeEnv    *bool  `json:"forwardNativeEnv,omitempty"`
+}
+
+// SessionUsage mirrors SessionUsage in hub-protocol-v1.schema.json (ADR 0004).
+type SessionUsage struct {
+	ContextUsed                int64       `json:"contextUsed"`
+	ContextSize                int64       `json:"contextSize"`
+	EffectiveCompactLimit      *int64      `json:"effectiveCompactLimit,omitempty"`
+	CostAmount                 *float64    `json:"costAmount,omitempty"`
+	CostCurrency               *string     `json:"costCurrency,omitempty"`
+	CompactionInProgress       bool        `json:"compactionInProgress,omitempty"`
+	ContextUsagePendingRefresh bool        `json:"contextUsagePendingRefresh,omitempty"`
+	LastTurnUsage              *TokenUsage `json:"lastTurnUsage,omitempty"`
+	LastTurnTtftMs             *int64      `json:"lastTurnTtftMs,omitempty"`
+	LastTurnGenerationMs       *int64      `json:"lastTurnGenerationMs,omitempty"`
+	LiveTps                    *float64    `json:"liveTps,omitempty"`
+	LastTurnTps                *float64    `json:"lastTurnTps,omitempty"`
+	LastTurnCacheHitRatio      *float64    `json:"lastTurnCacheHitRatio,omitempty"`
+	SessionCacheReadTokens     int64       `json:"sessionCacheReadTokens,omitempty"`
+	SessionPromptTokens        int64       `json:"sessionPromptTokens,omitempty"`
+	SessionCacheHitRatio       *float64    `json:"sessionCacheHitRatio,omitempty"`
 }
 
 // ToolCallLocation mirrors ToolCallLocation in hub-protocol-v1.schema.json.
@@ -200,6 +229,11 @@ type TranscriptEntry struct {
 	ToolCallID         string                    `json:"toolCallId,omitempty"`
 	Title              string                    `json:"title,omitempty"`
 	Status             string                    `json:"status,omitempty"`
+	Trigger            string                    `json:"trigger,omitempty"`
+	Summary            *string                   `json:"summary,omitempty"`
+	TokensBefore       *int64                    `json:"tokensBefore,omitempty"`
+	TokensAfter        *int64                    `json:"tokensAfter,omitempty"`
+	Error              *string                   `json:"error,omitempty"`
 	Kind               string                    `json:"kind,omitempty"`
 	Locations          []ToolCallLocation        `json:"locations,omitempty"`
 	Content            []json.RawMessage         `json:"content,omitempty"`
@@ -382,9 +416,11 @@ type AgentDescriptor struct {
 	Version                   *string                      `json:"version,omitempty"`
 	AuthStatus                string                       `json:"authStatus"`
 	TierLabel                 *string                      `json:"tierLabel,omitempty"`
-	SupportsSubscriptionQuota bool                         `json:"supportsSubscriptionQuota,omitempty"`
-	SupportsNativeSteer       bool                         `json:"supportsNativeSteer,omitempty"`
-	ConfigOptions             []json.RawMessage            `json:"configOptions,omitempty"`
+	SupportsSubscriptionQuota        bool                         `json:"supportsSubscriptionQuota,omitempty"`
+	SupportsNativeSteer              bool                         `json:"supportsNativeSteer,omitempty"`
+	NativeAutoCompactEnvVar          *string                      `json:"nativeAutoCompactEnvVar,omitempty"`
+	NativeAutoCompactSupportsPercent bool                         `json:"nativeAutoCompactSupportsPercent,omitempty"`
+	ConfigOptions                    []json.RawMessage            `json:"configOptions,omitempty"`
 	AvailableCommands         []json.RawMessage            `json:"availableCommands,omitempty"`
 	ModelConfigOptions        map[string][]json.RawMessage `json:"modelConfigOptions,omitempty"`
 }

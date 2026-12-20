@@ -314,6 +314,57 @@ func TestBoundWorkerDispatchesApprovalsDeltasAndNonProbeSessionListResult(t *tes
 		t.Fatalf("session.list.result correlationId = %q, want %q", gotListRes.CorrelationID, listReq.ID)
 	}
 
+	// 6. Client sends session.compact -> Hub forwards to bound worker and correlates ack back.
+	compactReq, _ := protocol.NewEnvelope(protocol.TypeSessionCompact, map[string]any{
+		"nodeId":       boundID,
+		"sessionId":    sessionID,
+		"instructions": "Keep open TODOs",
+		"trigger":      "manual",
+	})
+	clientTr.inCh <- compactReq
+	fwdCompact := waitForEnv(workerTr.outCh, protocol.TypeSessionCompact)
+	var fwdCompactPayload protocol.SessionCompactPayload
+	if err := json.Unmarshal(fwdCompact.Payload, &fwdCompactPayload); err != nil {
+		t.Fatalf("unmarshal forwarded session.compact payload: %v", err)
+	}
+	if fwdCompactPayload.SessionID != sessionID || fwdCompactPayload.NodeID != "" || fwdCompactPayload.Instructions == nil || *fwdCompactPayload.Instructions != "Keep open TODOs" {
+		t.Fatalf("unexpected forwarded session.compact payload: %+v", fwdCompactPayload)
+	}
+	compactAck, _ := protocol.NewEnvelope(protocol.TypeAck, protocol.AckPayload{OK: true, Detail: "compaction_started"})
+	compactAck.CorrelationID = fwdCompact.CorrelationID
+	workerTr.inCh <- compactAck
+	gotCompactAck := waitForEnv(clientTr.outCh, protocol.TypeAck)
+	if gotCompactAck.CorrelationID != compactReq.ID {
+		t.Fatalf("session.compact ack correlationId = %q, want %q", gotCompactAck.CorrelationID, compactReq.ID)
+	}
+
+	// 7. Client sends session.update (compactionPolicy) -> Hub forwards to bound worker and correlates ack.
+	updateReq, _ := protocol.NewEnvelope(protocol.TypeSessionUpdate, map[string]any{
+		"nodeId":    boundID,
+		"sessionId": sessionID,
+		"compactionPolicy": map[string]any{
+			"postTurnAutoCompact": true,
+			"budgetTokens":        200000,
+			"forwardNativeEnv":    true,
+		},
+	})
+	clientTr.inCh <- updateReq
+	fwdUpdate := waitForEnv(workerTr.outCh, protocol.TypeSessionUpdate)
+	var fwdUpdatePayload protocol.SessionUpdatePayload
+	if err := json.Unmarshal(fwdUpdate.Payload, &fwdUpdatePayload); err != nil {
+		t.Fatalf("unmarshal forwarded session.update payload: %v", err)
+	}
+	if fwdUpdatePayload.SessionID != sessionID || fwdUpdatePayload.NodeID != "" || fwdUpdatePayload.CompactionPolicy == nil || fwdUpdatePayload.CompactionPolicy.BudgetTokens == nil || *fwdUpdatePayload.CompactionPolicy.BudgetTokens != 200000 {
+		t.Fatalf("unexpected forwarded session.update payload: %+v", fwdUpdatePayload)
+	}
+	updateAck, _ := protocol.NewEnvelope(protocol.TypeAck, protocol.AckPayload{OK: true, Detail: "session_updated"})
+	updateAck.CorrelationID = fwdUpdate.CorrelationID
+	workerTr.inCh <- updateAck
+	gotUpdateAck := waitForEnv(clientTr.outCh, protocol.TypeAck)
+	if gotUpdateAck.CorrelationID != updateReq.ID {
+		t.Fatalf("session.update ack correlationId = %q, want %q", gotUpdateAck.CorrelationID, updateReq.ID)
+	}
+
 	cancel()
 	<-workerDone
 	<-clientDone

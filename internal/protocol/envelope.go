@@ -35,8 +35,10 @@ const (
 
 	TypeSessionCreate         = "session.create"
 	TypeSessionHydrate        = "session.hydrate"
+	TypeSessionUpdate         = "session.update"
 	TypeSessionConfigSet      = "session.config.set"
 	TypeSessionSwitchProvider = "session.switch_provider"
+	TypeSessionCompact        = "session.compact"
 	TypeSessionShell          = "session.shell"
 	TypeShellHighlight        = "shell.highlight"
 	TypeShellComplete         = "shell.complete"

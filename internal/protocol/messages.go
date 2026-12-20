@@ -124,8 +124,20 @@ type SessionCreatePayload struct {
 	ModelID               *string `json:"modelId,omitempty"`
 	ThoughtLevel          *string `json:"thoughtLevel,omitempty"`
 	ModeID                *string `json:"modeId,omitempty"`
-	Select                bool    `json:"select,omitempty"`
-	CreateFolderIfMissing bool    `json:"createFolderIfMissing,omitempty"`
+	Select                bool              `json:"select,omitempty"`
+	CreateFolderIfMissing bool              `json:"createFolderIfMissing,omitempty"`
+	CompactionPolicy      *CompactionPolicy `json:"compactionPolicy,omitempty"`
+}
+
+// SessionUpdatePayload mirrors SessionUpdateRequest in hub-protocol-v1.schema.json.
+type SessionUpdatePayload struct {
+	NodeID           string            `json:"nodeId,omitempty"`
+	SessionID        string            `json:"sessionId"`
+	Title            *string           `json:"title,omitempty"`
+	Pinned           *bool             `json:"pinned,omitempty"`
+	WorkspacePath    *string           `json:"workspacePath,omitempty"`
+	Select           *bool             `json:"select,omitempty"`
+	CompactionPolicy *CompactionPolicy `json:"compactionPolicy,omitempty"`
 }
 
 // SessionConfigSetPayload mirrors SessionConfigSetRequest in hub-protocol-v1.schema.json.
@@ -144,7 +156,16 @@ type SessionSwitchProviderPayload struct {
 	TargetModelID      *string `json:"targetModelId,omitempty"`
 	TargetThoughtLevel *string `json:"targetThoughtLevel,omitempty"`
 	TargetModeID       *string `json:"targetModeId,omitempty"`
-	SummaryNote        *string `json:"summaryNote,omitempty"`
+	SummaryNote        *string           `json:"summaryNote,omitempty"`
+	CompactionPolicy   *CompactionPolicy `json:"compactionPolicy,omitempty"`
+}
+
+// SessionCompactPayload mirrors SessionCompactRequest in hub-protocol-v1.schema.json (ADR 0004).
+type SessionCompactPayload struct {
+	NodeID       string  `json:"nodeId,omitempty"`
+	SessionID    string  `json:"sessionId"`
+	Instructions *string `json:"instructions,omitempty"`
+	Trigger      *string `json:"trigger,omitempty"`
 }
 
 // TranscriptDeltaOp mirrors TranscriptDeltaOp variants in hub-protocol-v1.schema.json.
@@ -162,6 +183,7 @@ type TranscriptDeltaOp struct {
 	Status              string           `json:"status,omitempty"`
 	ActivityState       string           `json:"activityState,omitempty"`
 	Entries             []PlanEntry      `json:"entries,omitempty"`
+	Usage               *SessionUsage    `json:"usage,omitempty"`
 	TerminalOutputDelta string           `json:"terminalOutputDelta,omitempty"`
 	Phase               string               `json:"phase,omitempty"`
 	BufferedPrompts     json.RawMessage      `json:"bufferedPrompts,omitempty"`
