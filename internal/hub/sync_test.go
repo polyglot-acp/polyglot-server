@@ -416,3 +416,203 @@ func TestHubReplacedNodeRegisterResubscribesActiveSessions(t *testing.T) {
 		t.Fatalf("expected replaced node to receive session.subscribe for sess-active, got %+v err=%v", resubPayload, err)
 	}
 }
+
+func TestHubPromptSendRelaysNodeAckAndErrorToSender(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Desktop Host", auth.RoleNode)
+	_, phoneWS := th.pairAndDial("Phone Client", auth.RoleClient)
+	_, webWS := th.pairAndDial("Web Client", auth.RoleClient)
+
+	registerNode(t, nodeWS, "node-prompt-ack", "Desktop Host", []protocol.SessionSummary{
+		{ID: "sess-1", Title: "Multi-client Queue", WorkspacePath: "/repo", AgentID: "agy", Status: "running"},
+	})
+
+	// Subscribe both clients to the same session.
+	for _, ws := range []*websocket.Conn{phoneWS, webWS} {
+		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+			NodeID:    "node-prompt-ack",
+			SessionID: "sess-1",
+		})
+		writeEnvelope(t, ws, subEnv)
+		_ = readUntilType(t, ws, protocol.TypeAck)
+		_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+	}
+
+	// 1. Phone enqueues a prompt -> Node replies with correlated ack(clientMessageId) -> Phone receives it.
+	phonePrompt, _ := protocol.NewEnvelope(protocol.TypePromptSend, protocol.SessionPromptPayload{
+		NodeID:          "node-prompt-ack",
+		SessionID:       "sess-1",
+		Prompt:          "Queued from phone",
+		DispatchMode:    "enqueue",
+		ClientMessageID: "cmid-phone-1",
+	})
+	writeEnvelope(t, phoneWS, phonePrompt)
+
+	fwdPhone := readUntilType(t, nodeWS, protocol.TypePromptSend)
+	if fwdPhone.CorrelationID != phonePrompt.ID {
+		t.Fatalf("forwarded phone prompt correlationId = %q, want %q", fwdPhone.CorrelationID, phonePrompt.ID)
+	}
+	nodeAck, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
+		"ok":              true,
+		"detail":          "enqueued",
+		"clientMessageId": "cmid-phone-1",
+	})
+	nodeAck.NodeID = "node-prompt-ack"
+	nodeAck.CorrelationID = fwdPhone.CorrelationID
+	writeEnvelope(t, nodeWS, nodeAck)
+
+	gotAck := readUntilType(t, phoneWS, protocol.TypeAck)
+	if gotAck.CorrelationID != phonePrompt.ID {
+		t.Fatalf("phone ack correlationId = %q, want %q", gotAck.CorrelationID, phonePrompt.ID)
+	}
+	var ackBody map[string]any
+	if err := json.Unmarshal(gotAck.Payload, &ackBody); err != nil {
+		t.Fatalf("unmarshal phone ack payload: %v", err)
+	}
+	if ackBody["detail"] != "enqueued" || ackBody["clientMessageId"] != "cmid-phone-1" {
+		t.Fatalf("unexpected phone ack body: %+v", ackBody)
+	}
+
+	// 2. Web sends a prompt that fails on the Node -> Node replies with correlated error -> Web receives it.
+	webPrompt, _ := protocol.NewEnvelope(protocol.TypePromptSend, protocol.SessionPromptPayload{
+		NodeID:          "node-prompt-ack",
+		SessionID:       "sess-1",
+		Prompt:          "Queued from web",
+		DispatchMode:    "enqueue",
+		ClientMessageID: "cmid-web-err",
+	})
+	writeEnvelope(t, webWS, webPrompt)
+
+	fwdWeb := readUntilType(t, nodeWS, protocol.TypePromptSend)
+	nodeErr := protocol.NewErrorEnvelope(fwdWeb.CorrelationID, "prompt_failed", "queue rejected")
+	nodeErr.NodeID = "node-prompt-ack"
+	writeEnvelope(t, nodeWS, nodeErr)
+
+	gotErr := readUntilType(t, webWS, protocol.TypeError)
+	if gotErr.CorrelationID != webPrompt.ID {
+		t.Fatalf("web error correlationId = %q, want %q", gotErr.CorrelationID, webPrompt.ID)
+	}
+	errPayload, err := protocol.DecodePayload[protocol.ErrorPayload](gotErr)
+	if err != nil || errPayload.Code != "prompt_failed" {
+		t.Fatalf("unexpected web error payload: %+v err=%v", errPayload, err)
+	}
+}
+
+func TestHubCorrelatedSnapshotUnicastAndUncorrelatedBroadcast(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Desktop Host", auth.RoleNode)
+	_, phoneWS := th.pairAndDial("Phone Client", auth.RoleClient)
+	_, webWS := th.pairAndDial("Web Client", auth.RoleClient)
+
+	registerNode(t, nodeWS, "node-snap-uni", "Desktop Host", []protocol.SessionSummary{
+		{ID: "sess-1", Title: "Snapshot Unicast", WorkspacePath: "/repo", AgentID: "agy", Status: "running"},
+	})
+	_ = readUntilType(t, phoneWS, protocol.TypeNodeInventory)
+	_ = readUntilType(t, webWS, protocol.TypeNodeInventory)
+
+	// 1. Phone subscribes first and receives its correlated snapshot (seq=10).
+	subPhone, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-snap-uni",
+		SessionID: "sess-1",
+	})
+	writeEnvelope(t, phoneWS, subPhone)
+	_ = readUntilType(t, phoneWS, protocol.TypeAck)
+	fwdSubPhone := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+	snapPhone, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
+		"header":  map[string]any{"id": "sess-1", "nodeId": "node-snap-uni", "status": "running"},
+		"seq":     10,
+		"entries": []any{},
+	})
+	snapPhone.NodeID = "node-snap-uni"
+	snapPhone.CorrelationID = fwdSubPhone.CorrelationID
+	writeEnvelope(t, nodeWS, snapPhone)
+
+	gotPhoneSnap := readUntilType(t, phoneWS, protocol.TypeSessionSnapshot)
+	if gotPhoneSnap.CorrelationID != subPhone.ID {
+		t.Fatalf("phone snapshot correlationId = %q, want %q", gotPhoneSnap.CorrelationID, subPhone.ID)
+	}
+
+	// 2. Web joins later -> Node replies with correlated snapshot (seq=12) followed by delta (seq=13).
+	// Hub MUST unicast snapshot(12) only to Web and NOT clobber Phone's state.
+	subWeb, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-snap-uni",
+		SessionID: "sess-1",
+	})
+	writeEnvelope(t, webWS, subWeb)
+	_ = readUntilType(t, webWS, protocol.TypeAck)
+	fwdSubWeb := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+	snapWeb, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
+		"header":  map[string]any{"id": "sess-1", "nodeId": "node-snap-uni", "status": "running"},
+		"seq":     12,
+		"entries": []any{},
+	})
+	snapWeb.NodeID = "node-snap-uni"
+	snapWeb.CorrelationID = fwdSubWeb.CorrelationID
+	writeEnvelope(t, nodeWS, snapWeb)
+
+	delta13, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:    "node-snap-uni",
+		SessionID: "sess-1",
+		Seq:       13,
+		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "live"}},
+	})
+	delta13.NodeID = "node-snap-uni"
+	writeEnvelope(t, nodeWS, delta13)
+
+	gotWebSnap := readUntilType(t, webWS, protocol.TypeSessionSnapshot)
+	if gotWebSnap.CorrelationID != subWeb.ID {
+		t.Fatalf("web snapshot correlationId = %q, want %q", gotWebSnap.CorrelationID, subWeb.ID)
+	}
+	gotWebDelta := readUntilType(t, webWS, protocol.TypeSessionDelta)
+	if p, err := protocol.DecodePayload[protocol.SessionDeltaPayload](gotWebDelta); err != nil || p.Seq != 13 {
+		t.Fatalf("web delta seq = %+v err=%v, want 13", p, err)
+	}
+
+	// Because session.snapshot travels on priorityCh ahead of session.delta on deltaCh,
+	// if Hub had erroneously broadcast snapWeb to Phone, readUntilType would fail immediately
+	// upon seeing session.snapshot ahead of delta13.
+	phoneNext := readUntilType(t, phoneWS, protocol.TypeSessionDelta)
+	if p, err := protocol.DecodePayload[protocol.SessionDeltaPayload](phoneNext); err != nil || p.Seq != 13 {
+		t.Fatalf("phone delta seq = %+v err=%v, want 13", p, err)
+	}
+
+	// 3. Uncorrelated snapshot (e.g. node-reconnect resync) still broadcasts to all subscribers.
+	broadcastSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
+		"header":  map[string]any{"id": "sess-1", "nodeId": "node-snap-uni", "status": "running"},
+		"seq":     14,
+		"entries": []any{},
+	})
+	broadcastSnap.NodeID = "node-snap-uni"
+	writeEnvelope(t, nodeWS, broadcastSnap)
+
+	_ = readUntilType(t, phoneWS, protocol.TypeSessionSnapshot)
+	_ = readUntilType(t, webWS, protocol.TypeSessionSnapshot)
+
+	// 4. Web unsubscribing leaves Phone's subscription intact (Node does NOT receive unsubscribe).
+	unsubWeb, _ := protocol.NewEnvelope(protocol.TypeSessionUnsubscribe, protocol.SessionUnsubscribePayload{
+		NodeID:    "node-snap-uni",
+		SessionID: "sess-1",
+	})
+	writeEnvelope(t, webWS, unsubWeb)
+	_ = readUntilType(t, webWS, protocol.TypeAck)
+
+	delta15, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:    "node-snap-uni",
+		SessionID: "sess-1",
+		Seq:       15,
+		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "still-here"}},
+	})
+	delta15.NodeID = "node-snap-uni"
+	writeEnvelope(t, nodeWS, delta15)
+
+	gotPhone15 := readUntilType(t, phoneWS, protocol.TypeSessionDelta)
+	if p, err := protocol.DecodePayload[protocol.SessionDeltaPayload](gotPhone15); err != nil || p.Seq != 15 {
+		t.Fatalf("phone delta after web unsubscribe = %+v err=%v, want seq 15", p, err)
+	}
+}

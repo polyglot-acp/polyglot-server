@@ -611,6 +611,13 @@ func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {
 	if ok {
 		delete(h.pendingRequests, corr)
 	}
+	if env.Type == protocol.TypeError {
+		delete(h.pendingSnapshots, corr)
+	} else if env.Type == protocol.TypeAck {
+		if ack, err := protocol.DecodePayload[protocol.AckPayload](env); err == nil && ack.Detail == "up_to_date" {
+			delete(h.pendingSnapshots, corr)
+		}
+	}
 	var httpWaiter *pendingHTTPRPCWaiter
 	if !ok {
 		httpWaiter = h.pendingHTTPRPC[corr]

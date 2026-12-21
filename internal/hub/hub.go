@@ -130,6 +130,7 @@ type Hub struct {
 	approvals         map[string]*pendingApproval
 	resolvedApprovals *idempotencyWindow
 	pendingRequests   map[string]*Peer
+	pendingSnapshots  map[string]*Peer
 	pendingHTTPRPC    map[string]*pendingHTTPRPCWaiter
 	snapshotWaiters   map[sessionKey][]chan protocol.Envelope
 	deltaCache        map[sessionKey]*deltaRing
@@ -155,6 +156,7 @@ func New(opts ...Option) *Hub {
 		approvals:          make(map[string]*pendingApproval),
 		resolvedApprovals:  newIdempotencyWindow(defaultIdempotencyCap),
 		pendingRequests:    make(map[string]*Peer),
+		pendingSnapshots:   make(map[string]*Peer),
 		pendingHTTPRPC:     make(map[string]*pendingHTTPRPCWaiter),
 		snapshotWaiters:    make(map[sessionKey][]chan protocol.Envelope),
 		deltaCache:         make(map[sessionKey]*deltaRing),
@@ -544,10 +546,15 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 	h.mu.Lock()
 	delete(h.peers, peer.id)
 
-	// Clean up any correlated request waiters owned by this peer.
+	// Clean up any correlated request or snapshot waiters owned by this peer.
 	for reqID, waiter := range h.pendingRequests {
 		if waiter == peer {
 			delete(h.pendingRequests, reqID)
+		}
+	}
+	for reqID, waiter := range h.pendingSnapshots {
+		if waiter == peer {
+			delete(h.pendingSnapshots, reqID)
 		}
 	}
 

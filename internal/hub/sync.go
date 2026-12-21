@@ -136,3 +136,26 @@ func (w *idempotencyWindow) CheckAndRecord(key string) bool {
 	w.order = append(w.order, trimmed)
 	return true
 }
+
+// Remove deletes key from the deduplication window if present (for example,
+// when a forwarded prompt cannot be enqueued onto a closing target node).
+func (w *idempotencyWindow) Remove(key string) {
+	if w == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return
+	}
+	if _, exists := w.seen[trimmed]; !exists {
+		return
+	}
+	delete(w.seen, trimmed)
+	for i, item := range w.order {
+		if item == trimmed {
+			copy(w.order[i:], w.order[i+1:])
+			w.order = w.order[:len(w.order)-1]
+			break
+		}
+	}
+}
