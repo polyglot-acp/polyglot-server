@@ -55,6 +55,10 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	willServeFromCache := payload.FromSeq != nil && !nodeUnsubscribed && (cacheStatus == replayUpToDate || cacheStatus == replayDeltas)
 	if !willServeFromCache {
 		delete(h.unsubscribedNodes, key)
+		if nodePeer != nil && nodePeer != peer && env.ID != "" {
+			h.pendingRequests[env.ID] = peer
+			h.pendingSnapshots[env.ID] = peer
+		}
 	}
 
 	// Replay any active pending approvals for this session so late-joining clients can decide.
@@ -91,10 +95,17 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	if nodePeer != nil && nodePeer != peer {
 		payload.NodeID = nodeID
 		fwd, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, payload)
-		if err == nil {
-			fwd.NodeID = nodeID
-			fwd.CorrelationID = env.ID
-			nodePeer.SendPriority(fwd)
+		if err != nil || !nodePeer.SendPriority(fwdWithCorrelation(fwd, nodeID, env.ID)) {
+			if env.ID != "" {
+				h.mu.Lock()
+				if h.pendingRequests[env.ID] == peer {
+					delete(h.pendingRequests, env.ID)
+				}
+				if h.pendingSnapshots[env.ID] == peer {
+					delete(h.pendingSnapshots, env.ID)
+				}
+				h.mu.Unlock()
+			}
 		}
 	}
 
@@ -255,7 +266,9 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 	}
 
 	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	corr := strings.TrimSpace(env.CorrelationID)
 	now := h.now().UTC()
+	var allSubs []*Peer
 	var targets []*Peer
 	approvalsChanged := false
 
@@ -268,8 +281,29 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 	}
 	for _, sub := range h.subs[key] {
 		if sub != peer {
-			targets = append(targets, sub)
+			allSubs = append(allSubs, sub)
 		}
+	}
+	if corr != "" {
+		// Correlated session.snapshot replies are unicast to the requesting
+		// subscriber so late-joining clients do not reset already-connected
+		// peers' scrollback/pagination state. Internal FetchSessionSnapshot
+		// replies are delivered exclusively via snapshotWaiters.
+		if requester, found := h.pendingSnapshots[corr]; found {
+			delete(h.pendingSnapshots, corr)
+			if h.pendingRequests[corr] == requester {
+				delete(h.pendingRequests, corr)
+			}
+			if requester != nil && requester != peer {
+				if _, stillSubscribed := h.subs[key][requester.id]; stillSubscribed {
+					targets = []*Peer{requester}
+				}
+			}
+		} else if _, internalFetch := h.pendingHTTPRPC[corr]; internalFetch {
+			targets = nil
+		}
+	} else {
+		targets = allSubs
 	}
 
 	for id, appr := range incomingApprovals {
@@ -277,7 +311,7 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 			continue
 		}
 		if existing, exists := h.approvals[id]; exists {
-			for _, sub := range targets {
+			for _, sub := range allSubs {
 				existing.recipients[sub.id] = sub
 			}
 			continue
@@ -285,8 +319,8 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 		if appr.ReceivedAt.IsZero() {
 			appr.ReceivedAt = now
 		}
-		recipients := make(map[string]*Peer, len(targets))
-		for _, sub := range targets {
+		recipients := make(map[string]*Peer, len(allSubs))
+		for _, sub := range allSubs {
 			recipients[sub.id] = sub
 		}
 		h.approvals[id] = &pendingApproval{
@@ -358,25 +392,7 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 		return
 	}
 
-	h.mu.Lock()
-	entry, ok := h.nodes[nodeID]
-	if !ok {
-		h.mu.Unlock()
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", nodeID)))
-		return
-	}
-	if cmid := strings.TrimSpace(payload.ClientMessageID); cmid != "" {
-		dedupKey := nodeID + ":" + sessionID + ":" + cmid
-		if !h.promptIdempotency.CheckAndRecord(dedupKey) {
-			h.mu.Unlock()
-			peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "duplicate_ignored"))
-			return
-		}
-	}
-	nodePeer := entry.peer
-	h.mu.Unlock()
-
-	// Stamp server-verified sender provenance.
+	// Stamp server-verified sender provenance before acquiring the hub lock.
 	payload.NodeID = nodeID
 	payload.SessionID = sessionID
 	payload.SenderDeviceID = peer.device.ID
@@ -390,7 +406,45 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 	fwd.NodeID = nodeID
 	fwd.CorrelationID = env.ID
 
-	nodePeer.SendPriority(fwd)
+	var dedupKey string
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", nodeID)))
+		return
+	}
+	if cmid := strings.TrimSpace(payload.ClientMessageID); cmid != "" {
+		dedupKey = nodeID + ":" + sessionID + ":" + cmid
+		if !h.promptIdempotency.CheckAndRecord(dedupKey) {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "duplicate_ignored"))
+			return
+		}
+	}
+	if env.ID != "" {
+		h.pendingRequests[env.ID] = peer
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
+	if !nodePeer.SendPriority(fwd) {
+		h.mu.Lock()
+		if env.ID != "" && h.pendingRequests[env.ID] == peer {
+			delete(h.pendingRequests, env.ID)
+		}
+		if dedupKey != "" {
+			h.promptIdempotency.Remove(dedupKey)
+		}
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", nodeID)))
+	}
+}
+
+func fwdWithCorrelation(env protocol.Envelope, nodeID, correlationID string) protocol.Envelope {
+	env.NodeID = nodeID
+	env.CorrelationID = correlationID
+	return env
 }
 
 func (h *Hub) handlePromptCancel(peer *Peer, env protocol.Envelope) {
