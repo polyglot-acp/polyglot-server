@@ -305,3 +305,36 @@ func TestSessionBackgroundTaskCancelForwardedToTargetNode(t *testing.T) {
 		t.Fatalf("client ack correlationId = %q, want %q", ack.CorrelationID, req.ID)
 	}
 }
+
+func TestChildCompletedNormalizesWhitespaceParentNodeID(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, workerWS := th.pairAndDial("Worker", auth.RoleNode)
+	_, clientWS := th.pairAndDial("Client", auth.RoleClient)
+	registerNode(t, workerWS, "node-w", "Worker", nil)
+
+	wsParent := "   "
+	ev, _ := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, protocol.ChildCompletedPayload{
+		ParentNodeID:           &wsParent,
+		ParentSessionID:        "sess-missing",
+		ChildSessionID:         "sess-c",
+		SourceNodeID:           "node-w",
+		SourceSessionID:        "sess-c",
+		Status:                 protocol.ChildCompletionStatusCompleted,
+		Summary:                "ok",
+		CompletedAt:            time.Date(2026, 12, 26, 1, 40, 0, 0, time.UTC),
+		NotifyParentOnComplete: false,
+	})
+	ev.NodeID = "node-w"
+	writeEnvelope(t, workerWS, ev)
+
+	got := readUntilType(t, clientWS, protocol.TypeOrchestrationChildCompleted)
+	p, err := protocol.DecodePayload[protocol.ChildCompletedPayload](got)
+	if err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if p.ParentNodeID != nil {
+		t.Fatalf("whitespace parentNodeId should be normalized to nil, got %q", *p.ParentNodeID)
+	}
+}

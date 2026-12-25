@@ -1,10 +1,12 @@
 package protocol
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -49,12 +51,73 @@ type goldenHubFixtureBundle struct {
 	Cases         map[string]json.RawMessage `json:"cases"`
 }
 
+func assertNoDuplicateJSONKeys(t *testing.T, raw []byte, label string) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var walk func(path string) error
+	walk = func(path string) error {
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		delim, ok := tok.(json.Delim)
+		if !ok {
+			return nil
+		}
+		switch delim {
+		case '{':
+			seen := make(map[string]struct{})
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return fmt.Errorf("%s key: %w", path, err)
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return fmt.Errorf("%s: expected string key, got %T", path, keyTok)
+				}
+				if _, dup := seen[key]; dup {
+					return fmt.Errorf("%s: duplicate JSON key %q", path, key)
+				}
+				seen[key] = struct{}{}
+				if err := walk(path + "." + key); err != nil {
+					return err
+				}
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim('}') {
+				return fmt.Errorf("%s: expected closing '}'", path)
+			}
+		case '[':
+			idx := 0
+			for dec.More() {
+				if err := walk(fmt.Sprintf("%s[%d]", path, idx)); err != nil {
+					return err
+				}
+				idx++
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim(']') {
+				return fmt.Errorf("%s: expected closing ']'", path)
+			}
+		}
+		return nil
+	}
+	if err := walk("$"); err != nil {
+		t.Fatalf("%s failed strict duplicate-key check: %v", label, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		t.Fatalf("%s has trailing data after JSON document: %v", label, err)
+	}
+}
+
 func loadPinnedSoTSchema(t *testing.T) hubProtocolSchemaDoc {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("testdata", "hub-protocol-v1.schema.json"))
 	if err != nil {
 		t.Fatalf("read pinned SoT schema: %v", err)
 	}
+	assertNoDuplicateJSONKeys(t, raw, "testdata/hub-protocol-v1.schema.json")
 	var doc hubProtocolSchemaDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("parse pinned SoT schema: %v", err)
@@ -68,6 +131,7 @@ func loadPinnedGoldenFixtures(t *testing.T) map[string]json.RawMessage {
 	if err != nil {
 		t.Fatalf("read pinned golden fixtures: %v", err)
 	}
+	assertNoDuplicateJSONKeys(t, raw, "testdata/hub_protocol_v1_golden.json")
 	var bundle goldenHubFixtureBundle
 	if err := json.Unmarshal(raw, &bundle); err != nil {
 		t.Fatalf("parse pinned golden fixtures: %v", err)

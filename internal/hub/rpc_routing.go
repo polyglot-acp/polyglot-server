@@ -748,7 +748,7 @@ func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
 		return
 	}
-	sourceNodeID := strings.TrimSpace(firstNonEmpty(payload.SourceNodeID, env.NodeID, peer.NodeID()))
+	sourceNodeID := strings.TrimSpace(firstNonEmpty(peer.BoundNodeID(), payload.SourceNodeID, env.NodeID, peer.NodeID()))
 	payload.SourceNodeID = sourceNodeID
 	payload.ParentSessionID = strings.TrimSpace(payload.ParentSessionID)
 	payload.ChildSessionID = strings.TrimSpace(payload.ChildSessionID)
@@ -828,9 +828,11 @@ func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
 	}
 	h.mu.Unlock()
 
-	if parentNodeID != "" && derefString(payload.ParentNodeID) == "" {
+	if parentNodeID != "" {
 		pid := parentNodeID
 		payload.ParentNodeID = &pid
+	} else {
+		payload.ParentNodeID = nil
 	}
 
 	out, err := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, payload)
