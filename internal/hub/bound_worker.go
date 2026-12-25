@@ -152,7 +152,8 @@ func shouldRewriteBoundPayload(msgType string) bool {
 		protocol.TypeSessionSnapshot,
 		protocol.TypeApprovalRequested,
 		protocol.TypeApprovalRequest,
-		protocol.TypeApprovalResolved:
+		protocol.TypeApprovalResolved,
+		protocol.TypeOrchestrationChildCompleted:
 		return true
 	default:
 		return false
@@ -174,6 +175,10 @@ func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) prot
 	changed := false
 	if _, hasNodeID := obj["nodeId"]; hasNodeID {
 		obj["nodeId"] = boundNodeID
+		changed = true
+	}
+	if _, hasSourceNodeID := obj["sourceNodeId"]; hasSourceNodeID {
+		obj["sourceNodeId"] = boundNodeID
 		changed = true
 	}
 	if header, ok := obj["header"].(map[string]any); ok {

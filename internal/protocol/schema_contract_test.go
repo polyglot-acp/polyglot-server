@@ -80,7 +80,11 @@ func loadPinnedGoldenFixtures(t *testing.T) map[string]json.RawMessage {
 
 func assertPinnedMatchesUpstream(t *testing.T, pinnedRel string, upstreamRel ...string) {
 	t.Helper()
-	upstreamPath := filepath.Join(append([]string{"..", "..", "..", "polyglot-acpd", "spec"}, upstreamRel...)...)
+	specRoot := os.Getenv("POLYGLOT_ACPD_SPEC_DIR")
+	if specRoot == "" {
+		specRoot = filepath.Join("..", "..", "..", "polyglot-acpd", "spec")
+	}
+	upstreamPath := filepath.Join(append([]string{specRoot}, upstreamRel...)...)
 	upstreamBytes, err := os.ReadFile(upstreamPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -384,7 +388,10 @@ var payloadRegistry = map[string]func() any{
 	TypeNodeFileTransferCommit:       func() any { return new(NodeFileTransferCommitPayload) },
 	TypeNodeFileTransferInit:         func() any { return new(NodeFileTransferInitPayload) },
 	TypeNodeInventory:                func() any { return new(NodeInventoryPayload) },
+	TypeOrchestrationChildCompleted:  func() any { return new(ChildCompletedPayload) },
 	TypePromptSend:                   func() any { return new(SessionPromptPayload) },
+	TypeSendToSession:                func() any { return new(SessionDispatchPayload) },
+	TypeSessionBackgroundTaskCancel:  func() any { return new(SessionBackgroundTaskCancelPayload) },
 	TypeSessionBranchBroadcast:       func() any { return new(SessionBranchBroadcastPayload) },
 	TypeSessionBranchBroadcastResult: func() any { return new(SessionBranchBroadcastResultPayload) },
 	TypeSessionBranchCancel:          func() any { return new(SessionBranchCancelPayload) },
@@ -402,6 +409,7 @@ var payloadRegistry = map[string]func() any{
 	TypeSessionBranchSend:            func() any { return new(SessionBranchSendPayload) },
 	TypeSessionBranchUpdate:          func() any { return new(SessionBranchUpdatePayload) },
 	TypeSessionCompact:               func() any { return new(SessionCompactPayload) },
+	TypeSessionCreate:                func() any { return new(SessionCreatePayload) },
 	TypeSessionDelta:                 func() any { return new(SessionDeltaPayload) },
 	TypeSessionList:                  func() any { return new(SessionListPayload) },
 	TypeSessionListResult:            func() any { return new(SessionListResultPayload) },
@@ -716,5 +724,37 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 		ResolveHookTimeoutMs(HookEventBeforePrompt, nil) != DefaultBeforePromptHookTimeoutMs ||
 		ResolveHookTimeoutMs(HookEventOnPermissionRequest, nil) != DefaultPermissionHookTimeoutMs {
 		t.Fatalf("unexpected hook timeout clamping/default resolution")
+	}
+
+	// 5. ChildCompletedPayload default: omitted notifyParentOnComplete decodes to false,
+	//    and marshaling always emits explicit notifyParentOnComplete for schema compliance.
+	var defaultChild ChildCompletedPayload
+	if err := json.Unmarshal([]byte(`{
+		"parentSessionId": "sess-parent-1",
+		"childSessionId": "sess-child-1",
+		"sourceNodeId": "node-worker-1",
+		"sourceSessionId": "sess-child-1",
+		"status": "completed",
+		"summary": "All checks passed.",
+		"completedAt": "2026-12-26T01:15:00Z"
+	}`), &defaultChild); err != nil {
+		t.Fatalf("unmarshal ChildCompletedPayload default: %v", err)
+	}
+	if defaultChild.NotifyParentOnComplete {
+		t.Fatalf("omitted notifyParentOnComplete must default to false")
+	}
+	marshaledChild, err := json.Marshal(defaultChild)
+	if err != nil {
+		t.Fatalf("marshal ChildCompletedPayload: %v", err)
+	}
+	var childObj map[string]any
+	if err := json.Unmarshal(marshaledChild, &childObj); err != nil {
+		t.Fatalf("unmarshal marshaled ChildCompletedPayload: %v", err)
+	}
+	if val, ok := childObj["notifyParentOnComplete"].(bool); !ok || val {
+		t.Fatalf("expected explicit notifyParentOnComplete=false on wire, got %s", string(marshaledChild))
+	}
+	if err := validateValueAgainstDef(doc, doc.Defs["ChildCompletedEvent"], childObj, "ChildCompletedEvent"); err != nil {
+		t.Fatalf("ChildCompletedEvent failed schema validation: %v", err)
 	}
 }

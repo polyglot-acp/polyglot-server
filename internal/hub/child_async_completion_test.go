@@ -1,0 +1,307 @@
+package hub_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
+	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/protocol"
+)
+
+func TestChildCompletedCrossNodeRoutingAndClientFanout(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, parentWS := th.pairAndDial("Desktop Parent", auth.RoleDual)
+	_, workerWS := th.pairAndDial("Worker Node", auth.RoleNode)
+	_, mobileWS := th.pairAndDial("Mobile Client", auth.RoleClient)
+
+	registerNode(t, parentWS, "node-parent", "Desktop Parent", []protocol.SessionSummary{
+		{
+			ID:            "sess-parent-1",
+			Title:         "Parent Session",
+			WorkspacePath: "/workspace/demo",
+			HasWorkspace:  true,
+			AgentID:       "agy",
+			Status:        "idle",
+		},
+	})
+	registerNode(t, workerWS, "node-worker", "Worker Node", []protocol.SessionSummary{
+		{
+			ID:            "sess-child-1",
+			Title:         "Child Worker",
+			WorkspacePath: "/workspace/demo",
+			HasWorkspace:  true,
+			AgentID:       "agy",
+			Status:        "running",
+		},
+	})
+
+	parentNodeID := "node-parent"
+	completedAt := time.Date(2026, 12, 26, 1, 20, 0, 0, time.UTC)
+
+	// 1. Default event (`notifyParentOnComplete: false`) with explicit `parentNodeId`.
+	evDefault, err := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, protocol.ChildCompletedPayload{
+		ParentNodeID:           &parentNodeID,
+		ParentSessionID:        "sess-parent-1",
+		ChildSessionID:         "sess-child-1",
+		SourceNodeID:           "node-worker",
+		SourceSessionID:        "sess-child-1",
+		Status:                 protocol.ChildCompletionStatusCompleted,
+		Summary:                "All 14 integration checks passed.",
+		CompletedAt:            completedAt,
+		NotifyParentOnComplete: false,
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(child_completed default): %v", err)
+	}
+	evDefault.NodeID = "node-worker"
+	writeEnvelope(t, workerWS, evDefault)
+
+	parentRecv1 := readUntilType(t, parentWS, protocol.TypeOrchestrationChildCompleted)
+	mobileRecv1 := readUntilType(t, mobileWS, protocol.TypeOrchestrationChildCompleted)
+	for name, got := range map[string]protocol.Envelope{"parent": parentRecv1, "mobile": mobileRecv1} {
+		p, err := protocol.DecodePayload[protocol.ChildCompletedPayload](got)
+		if err != nil {
+			t.Fatalf("%s decode ChildCompletedPayload: %v", name, err)
+		}
+		if p.ParentSessionID != "sess-parent-1" || p.ChildSessionID != "sess-child-1" || p.SourceNodeID != "node-worker" || p.SourceSessionID != "sess-child-1" {
+			t.Fatalf("%s unexpected ids: %+v", name, p)
+		}
+		if p.Status != protocol.ChildCompletionStatusCompleted || p.NotifyParentOnComplete {
+			t.Fatalf("%s unexpected status/notify: %+v", name, p)
+		}
+	}
+
+	// 2. Opt-in event (`notifyParentOnComplete: true`) WITHOUT explicit `parentNodeId`:
+	//    Hub must resolve `node-parent` from registered session inventories and stamp `parentNodeId`.
+	evOptIn, err := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, protocol.ChildCompletedPayload{
+		ParentSessionID:        "sess-parent-1",
+		ChildSessionID:         "sess-child-2",
+		SourceNodeID:           "node-worker",
+		SourceSessionID:        "sess-child-2",
+		Status:                 protocol.ChildCompletionStatusFailed,
+		Summary:                "Build failed in acme-utils.",
+		CompletedAt:            completedAt.Add(time.Minute),
+		NotifyParentOnComplete: true,
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(child_completed opt-in): %v", err)
+	}
+	evOptIn.NodeID = "node-worker"
+	writeEnvelope(t, workerWS, evOptIn)
+
+	parentRecv2 := readUntilType(t, parentWS, protocol.TypeOrchestrationChildCompleted)
+	mobileRecv2 := readUntilType(t, mobileWS, protocol.TypeOrchestrationChildCompleted)
+	for name, got := range map[string]protocol.Envelope{"parent": parentRecv2, "mobile": mobileRecv2} {
+		p, err := protocol.DecodePayload[protocol.ChildCompletedPayload](got)
+		if err != nil {
+			t.Fatalf("%s decode opt-in ChildCompletedPayload: %v", name, err)
+		}
+		if p.ParentNodeID == nil || *p.ParentNodeID != "node-parent" {
+			t.Fatalf("%s expected resolved parentNodeId=node-parent, got %+v", name, p.ParentNodeID)
+		}
+		if p.Status != protocol.ChildCompletionStatusFailed || !p.NotifyParentOnComplete {
+			t.Fatalf("%s unexpected opt-in payload: %+v", name, p)
+		}
+	}
+
+	// 3. Deterministic barrier proving zero echo to workerWS and zero duplicate delivery to dual parentWS.
+	hbWorker, _ := protocol.NewEnvelope(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
+		NodeID: "node-worker",
+		Status: "online",
+	})
+	hbWorker.NodeID = "node-worker"
+	writeEnvelope(t, workerWS, hbWorker)
+	workerEcho := readUntilType(t, workerWS, protocol.TypeNodeHeartbeat)
+	if workerEcho.CorrelationID != hbWorker.ID {
+		t.Fatalf("worker heartbeat correlationId = %q, want %q", workerEcho.CorrelationID, hbWorker.ID)
+	}
+
+	hbParent, _ := protocol.NewEnvelope(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
+		NodeID: "node-parent",
+		Status: "online",
+	})
+	hbParent.NodeID = "node-parent"
+	writeEnvelope(t, parentWS, hbParent)
+	parentEcho := readUntilType(t, parentWS, protocol.TypeNodeHeartbeat)
+	if parentEcho.CorrelationID != hbParent.ID {
+		t.Fatalf("parent heartbeat correlationId = %q, want %q", parentEcho.CorrelationID, hbParent.ID)
+	}
+}
+
+func TestChildCompletedRejectsSpoofedSourceNodeAndInvalidStatus(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, parentWS := th.pairAndDial("Desktop Parent", auth.RoleDual)
+	_, workerWS := th.pairAndDial("Worker Node", auth.RoleNode)
+
+	registerNode(t, parentWS, "node-parent", "Desktop Parent", nil)
+	registerNode(t, workerWS, "node-worker", "Worker Node", nil)
+
+	now := time.Date(2026, 12, 26, 1, 25, 0, 0, time.UTC)
+
+	spoofed, _ := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, protocol.ChildCompletedPayload{
+		ParentSessionID:        "sess-parent-1",
+		ChildSessionID:         "sess-child-1",
+		SourceNodeID:           "node-parent",
+		SourceSessionID:        "sess-child-1",
+		Status:                 protocol.ChildCompletionStatusCompleted,
+		Summary:                "spoofed",
+		CompletedAt:            now,
+		NotifyParentOnComplete: false,
+	})
+	spoofed.NodeID = "node-parent"
+	writeEnvelope(t, workerWS, spoofed)
+	errEnv := readUntilType(t, workerWS, protocol.TypeError)
+	errPayload, err := protocol.DecodePayload[protocol.ErrorPayload](errEnv)
+	if err != nil {
+		t.Fatalf("decode spoofed error: %v", err)
+	}
+	if errPayload.Code != "forbidden_node" {
+		t.Fatalf("spoofed error code = %q, want forbidden_node", errPayload.Code)
+	}
+
+	invalidStatus, _ := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, protocol.ChildCompletedPayload{
+		ParentSessionID:        "sess-parent-1",
+		ChildSessionID:         "sess-child-1",
+		SourceNodeID:           "node-worker",
+		SourceSessionID:        "sess-child-1",
+		Status:                 "unknown_status",
+		Summary:                "bad status",
+		CompletedAt:            now,
+		NotifyParentOnComplete: false,
+	})
+	invalidStatus.NodeID = "node-worker"
+	writeEnvelope(t, workerWS, invalidStatus)
+	errEnv2 := readUntilType(t, workerWS, protocol.TypeError)
+	errPayload2, err := protocol.DecodePayload[protocol.ErrorPayload](errEnv2)
+	if err != nil {
+		t.Fatalf("decode invalid status error: %v", err)
+	}
+	if errPayload2.Code != "invalid_payload" {
+		t.Fatalf("invalid status error code = %q, want invalid_payload", errPayload2.Code)
+	}
+}
+
+func TestBoundWorkerRewritesSourceNodeIDOnChildCompleted(t *testing.T) {
+	t.Parallel()
+
+	const boundID = "pgw-worker-42"
+
+	th := newTestHarness(t)
+	_, parentWS := th.pairAndDial("Desktop Parent", auth.RoleDual)
+	_, clientWS := th.pairAndDial("Mobile Client", auth.RoleClient)
+	registerNode(t, parentWS, "node-parent", "Desktop Parent", nil)
+
+	registered := make(chan struct{})
+	sendEvent := make(chan struct{})
+
+	_, stopWorker := dialBoundWorkerOverRealWS(t, th.hub, boundID, func(ctx context.Context, ws *websocket.Conn) {
+		regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+			NodeID: "acpd-local",
+			Name:   "Bound Sandbox Worker",
+			Kind:   "acpd_daemon",
+		})
+		if err := wsjson.Write(ctx, ws, regEnv); err != nil {
+			return
+		}
+		for {
+			var env protocol.Envelope
+			if err := wsjson.Read(ctx, ws, &env); err != nil {
+				return
+			}
+			if env.Type == protocol.TypeAck && env.CorrelationID == regEnv.ID {
+				close(registered)
+				break
+			}
+		}
+
+		<-sendEvent
+		parentNode := "node-parent"
+		ev, _ := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, protocol.ChildCompletedPayload{
+			ParentNodeID:           &parentNode,
+			ParentSessionID:        "sess-parent-1",
+			ChildSessionID:         "sess-bound-child",
+			SourceNodeID:           "acpd-local",
+			SourceSessionID:        "sess-bound-child",
+			Status:                 protocol.ChildCompletionStatusCompleted,
+			Summary:                "Cloud sandbox task finished.",
+			CompletedAt:            time.Date(2026, 12, 26, 1, 30, 0, 0, time.UTC),
+			NotifyParentOnComplete: true,
+		})
+		ev.NodeID = "acpd-local"
+		_ = wsjson.Write(ctx, ws, ev)
+		<-ctx.Done()
+	})
+	defer stopWorker()
+
+	select {
+	case <-registered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("bound worker %q did not register", boundID)
+	}
+	close(sendEvent)
+
+	parentGot := readUntilType(t, parentWS, protocol.TypeOrchestrationChildCompleted)
+	clientGot := readUntilType(t, clientWS, protocol.TypeOrchestrationChildCompleted)
+	for name, env := range map[string]protocol.Envelope{"parent": parentGot, "client": clientGot} {
+		if env.NodeID != boundID {
+			t.Fatalf("%s env.NodeID = %q, want %q", name, env.NodeID, boundID)
+		}
+		p, err := protocol.DecodePayload[protocol.ChildCompletedPayload](env)
+		if err != nil {
+			t.Fatalf("%s decode ChildCompletedPayload: %v", name, err)
+		}
+		if p.SourceNodeID != boundID {
+			t.Fatalf("%s payload.SourceNodeID = %q, want %q", name, p.SourceNodeID, boundID)
+		}
+		if !p.NotifyParentOnComplete {
+			t.Fatalf("%s expected notifyParentOnComplete=true", name)
+		}
+	}
+}
+
+func TestSessionBackgroundTaskCancelForwardedToTargetNode(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Desktop Node", auth.RoleDual)
+	_, clientWS := th.pairAndDial("Mobile Client", auth.RoleClient)
+
+	registerNode(t, nodeWS, "node-a", "Desktop Node", nil)
+
+	req, err := protocol.NewEnvelope(protocol.TypeSessionBackgroundTaskCancel, protocol.SessionBackgroundTaskCancelPayload{
+		NodeID:    "node-a",
+		SessionID: "sess-1",
+		TaskID:    "bg-timer-9",
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(session.background_task.cancel): %v", err)
+	}
+	req.NodeID = "node-a"
+	writeEnvelope(t, clientWS, req)
+
+	fwd := readUntilType(t, nodeWS, protocol.TypeSessionBackgroundTaskCancel)
+	if fwd.NodeID != "node-a" || fwd.CorrelationID != req.ID {
+		t.Fatalf("forwarded envelope header mismatch: nodeId=%q corr=%q", fwd.NodeID, fwd.CorrelationID)
+	}
+	p, err := protocol.DecodePayload[protocol.SessionBackgroundTaskCancelPayload](fwd)
+	if err != nil {
+		t.Fatalf("decode forwarded cancel payload: %v", err)
+	}
+	if p.SessionID != "sess-1" || p.TaskID != "bg-timer-9" {
+		t.Fatalf("unexpected forwarded cancel payload: %+v", p)
+	}
+
+	writeEnvelope(t, nodeWS, protocol.NewAckEnvelope(fwd.CorrelationID, "node-a", "background_task_cancelled"))
+	ack := readUntilType(t, clientWS, protocol.TypeAck)
+	if ack.CorrelationID != req.ID {
+		t.Fatalf("client ack correlationId = %q, want %q", ack.CorrelationID, req.ID)
+	}
+}

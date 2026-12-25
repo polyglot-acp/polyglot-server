@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
 
@@ -125,6 +126,23 @@ func (h *Hub) handleSessionCompact(peer *Peer, env protocol.Envelope) {
 	}
 	payload.NodeID = ""
 	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionCompact, payload)
+}
+
+func (h *Hub) handleSessionBackgroundTaskCancel(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionBackgroundTaskCancelPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	payload.SessionID = strings.TrimSpace(payload.SessionID)
+	payload.TaskID = strings.TrimSpace(payload.TaskID)
+	if targetNodeID == "" || payload.SessionID == "" || payload.TaskID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.background_task.cancel requires nodeId, sessionId, and taskId"))
+		return
+	}
+	payload.NodeID = ""
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionBackgroundTaskCancel, payload)
 }
 
 func (h *Hub) handleSessionMainlineReset(peer *Peer, env protocol.Envelope) {
@@ -717,4 +735,119 @@ func (h *Hub) handleSessionDispatchResult(peer *Peer, env protocol.Envelope) {
 	out := env
 	out.Version = protocol.ProtocolVersion
 	entry.peer.SendPriority(out)
+}
+
+// handleChildCompleted validates and fans out async `orchestration.child_completed` push events
+// (`TD-002a`). Always forwards to connected client/dual UI peers for zero-polling fleet updates,
+// and routes directly to the parent session's owning node when cross-node — with zero echo back
+// to the originating node and zero duplicate delivery. Strictly separate from ADR 0008
+// `host.hook.invoke` blocking gates.
+func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.ChildCompletedPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	sourceNodeID := strings.TrimSpace(firstNonEmpty(payload.SourceNodeID, env.NodeID, peer.NodeID()))
+	payload.SourceNodeID = sourceNodeID
+	payload.ParentSessionID = strings.TrimSpace(payload.ParentSessionID)
+	payload.ChildSessionID = strings.TrimSpace(payload.ChildSessionID)
+	payload.SourceSessionID = strings.TrimSpace(firstNonEmpty(payload.SourceSessionID, payload.ChildSessionID))
+	if sourceNodeID == "" || payload.ParentSessionID == "" || payload.ChildSessionID == "" || payload.SourceSessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "orchestration.child_completed requires sourceNodeId, parentSessionId, childSessionId, and sourceSessionId"))
+		return
+	}
+	switch payload.Status {
+	case protocol.ChildCompletionStatusCompleted,
+		protocol.ChildCompletionStatusFailed,
+		protocol.ChildCompletionStatusCancelled:
+	default:
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", fmt.Sprintf("invalid orchestration.child_completed status %q", payload.Status)))
+		return
+	}
+	if payload.CompletedAt.IsZero() {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "orchestration.child_completed requires completedAt"))
+		return
+	}
+
+	var (
+		parentNodeID   string
+		parentNodePeer *Peer
+		fanout         []*Peer
+	)
+
+	h.mu.Lock()
+	entry, ok := h.nodes[sourceNodeID]
+	if !ok || entry.peer != peer {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", sourceNodeID)))
+		return
+	}
+	entry.info.LastSeenAt = h.now().UTC()
+
+	parentNodeID = strings.TrimSpace(derefString(payload.ParentNodeID))
+	if parentNodeID != "" {
+		if parentEntry, found := h.nodes[parentNodeID]; found && parentEntry.peer != nil {
+			parentNodePeer = parentEntry.peer
+		}
+	} else {
+		for nid, candidate := range h.nodes {
+			if candidate == nil || candidate.peer == nil {
+				continue
+			}
+			for _, sess := range candidate.info.Sessions {
+				if sess.ID == payload.ParentSessionID {
+					parentNodeID = nid
+					parentNodePeer = candidate.peer
+					break
+				}
+			}
+			if parentNodePeer != nil {
+				break
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(h.peers))
+	if parentNodePeer != nil && parentNodePeer != peer {
+		seen[parentNodePeer.id] = struct{}{}
+		fanout = append(fanout, parentNodePeer)
+	}
+	for _, other := range h.peers {
+		if other == nil || other == peer {
+			continue
+		}
+		if _, already := seen[other.id]; already {
+			continue
+		}
+		if other.BoundNodeID() != "" || other.device.Role == auth.RoleNode {
+			continue
+		}
+		seen[other.id] = struct{}{}
+		fanout = append(fanout, other)
+	}
+	h.mu.Unlock()
+
+	if parentNodeID != "" && derefString(payload.ParentNodeID) == "" {
+		pid := parentNodeID
+		payload.ParentNodeID = &pid
+	}
+
+	out, err := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, payload)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	if env.ID != "" {
+		out.ID = env.ID
+	}
+	if !env.Timestamp.IsZero() {
+		out.Timestamp = env.Timestamp
+	}
+	out.NodeID = sourceNodeID
+	out.CorrelationID = env.CorrelationID
+
+	for _, target := range fanout {
+		target.SendPriority(out)
+	}
 }
