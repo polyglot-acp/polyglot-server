@@ -204,6 +204,18 @@ func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) prot
 	return env
 }
 
+// stripSelfBoundNodeID clears a parent/caller/source nodeId field when forwarding to a
+// bound worker whose own boundNodeID matches that field, so internal `acpd-core`
+// instances (e.g. `node_id = "acpd-local"`) recognize same-node relationships locally.
+func stripSelfBoundNodeID(target *Peer, field **string) {
+	if target == nil || field == nil || *field == nil {
+		return
+	}
+	if boundID := target.BoundNodeID(); boundID != "" && strings.TrimSpace(**field) == boundID {
+		*field = nil
+	}
+}
+
 // FetchSessionSnapshot requests the authoritative canonical TranscriptEntry snapshot for
 // (nodeID, sessionID) using Hub Protocol v1 (`session.subscribe` -> `session.snapshot`).
 // Used before stopping a cloud worker (worker -> direct / worker -> c2c) so turns produced

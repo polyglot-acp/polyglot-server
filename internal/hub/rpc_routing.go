@@ -35,9 +35,7 @@ func (h *Hub) handleSessionCreate(peer *Peer, env protocol.Envelope) {
 	h.mu.Unlock()
 
 	payload.NodeID = targetNodeID
-	if boundID := nodePeer.BoundNodeID(); boundID != "" && payload.ParentNodeID != nil && strings.TrimSpace(*payload.ParentNodeID) == boundID {
-		payload.ParentNodeID = nil
-	}
+	stripSelfBoundNodeID(nodePeer, &payload.ParentNodeID)
 	fwd, err := protocol.NewEnvelope(protocol.TypeSessionCreate, payload)
 	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
@@ -707,12 +705,12 @@ func (h *Hub) handleSessionDispatch(peer *Peer, env protocol.Envelope) {
 		return
 	}
 
-	if callerNode := peer.NodeID(); callerNode != "" && derefString(payload.CallerNodeID) == "" {
+	if boundCaller := peer.BoundNodeID(); boundCaller != "" {
+		payload.CallerNodeID = &boundCaller
+	} else if callerNode := peer.NodeID(); callerNode != "" && derefString(payload.CallerNodeID) == "" {
 		payload.CallerNodeID = &callerNode
 	}
-	if boundID := entry.peer.BoundNodeID(); boundID != "" && payload.CallerNodeID != nil && strings.TrimSpace(*payload.CallerNodeID) == boundID {
-		payload.CallerNodeID = nil
-	}
+	stripSelfBoundNodeID(entry.peer, &payload.CallerNodeID)
 	payload.TargetNodeID = &targetNodeID
 
 	fwd, err := protocol.NewEnvelope(env.Type, payload)
@@ -815,9 +813,7 @@ func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
 		}
 	}
 
-	seen := make(map[string]struct{}, len(h.peers))
 	if parentNodePeer != nil && parentNodePeer != peer {
-		seen[parentNodePeer.id] = struct{}{}
 		if parentNodePeer.BoundNodeID() != "" {
 			// Bound workers may run `acpd-core` with an internal `node_id` (e.g. "acpd-local")
 			// distinct from `boundNodeID`. Send them a unicast copy with `parentNodeId == nil`
@@ -828,16 +824,10 @@ func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
 		}
 	}
 	for _, other := range h.peers {
-		if other == nil || other == peer {
+		if other == nil || other == peer || other == parentNodePeer ||
+			other.BoundNodeID() != "" || other.device.Role == auth.RoleNode {
 			continue
 		}
-		if _, already := seen[other.id]; already {
-			continue
-		}
-		if other.BoundNodeID() != "" || other.device.Role == auth.RoleNode {
-			continue
-		}
-		seen[other.id] = struct{}{}
 		fanout = append(fanout, other)
 	}
 	h.mu.Unlock()
@@ -849,35 +839,34 @@ func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
 		payload.ParentNodeID = nil
 	}
 
-	out, err := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, payload)
+	makeOut := func(p protocol.ChildCompletedPayload) (protocol.Envelope, error) {
+		e, err := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, p)
+		if err != nil {
+			return protocol.Envelope{}, err
+		}
+		if env.ID != "" {
+			e.ID = env.ID
+		}
+		if !env.Timestamp.IsZero() {
+			e.Timestamp = env.Timestamp
+		}
+		e.NodeID = sourceNodeID
+		e.CorrelationID = env.CorrelationID
+		return e, nil
+	}
+
+	out, err := makeOut(payload)
 	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
 		return
 	}
-	if env.ID != "" {
-		out.ID = env.ID
-	}
-	if !env.Timestamp.IsZero() {
-		out.Timestamp = env.Timestamp
-	}
-	out.NodeID = sourceNodeID
-	out.CorrelationID = env.CorrelationID
-
 	for _, target := range fanout {
 		target.SendPriority(out)
 	}
 	if boundParentPeer != nil {
 		boundPayload := payload
 		boundPayload.ParentNodeID = nil
-		if boundOut, err := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, boundPayload); err == nil {
-			if env.ID != "" {
-				boundOut.ID = env.ID
-			}
-			if !env.Timestamp.IsZero() {
-				boundOut.Timestamp = env.Timestamp
-			}
-			boundOut.NodeID = sourceNodeID
-			boundOut.CorrelationID = env.CorrelationID
+		if boundOut, err := makeOut(boundPayload); err == nil {
 			boundParentPeer.SendPriority(boundOut)
 		}
 	}

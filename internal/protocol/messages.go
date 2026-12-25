@@ -682,24 +682,24 @@ type ApprovalResolvedPayload struct {
 // SessionDispatchPayload mirrors SendToSessionRequest in hub-protocol-v1.schema.json
 // (accepted on both `orchestration.send_to_session` and `session.dispatch`).
 type SessionDispatchPayload struct {
-	CallerNodeID           *string            `json:"callerNodeId,omitempty"`
-	CallerSessionID        *string            `json:"callerSessionId,omitempty"`
-	TargetNodeID           *string            `json:"targetNodeId,omitempty"`
-	SessionID              *string            `json:"sessionId,omitempty"`
-	ProjectID              *string            `json:"projectId,omitempty"`
-	WorkspacePath          *string            `json:"workspacePath,omitempty"`
-	AgentID                *string            `json:"agentId,omitempty"`
-	Title                  *string            `json:"title,omitempty"`
-	BypassPermissions      *bool              `json:"bypassPermissions,omitempty"`
-	McpServers             []json.RawMessage  `json:"mcpServers,omitempty"`
-	HookSubscriptions      []HookSubscription `json:"hookSubscriptions,omitempty"`
-	Prompt                 string             `json:"prompt"`
-	WaitForTurn            bool               `json:"waitForTurn,omitempty"`
-	TimeoutSec             int                `json:"timeoutSec,omitempty"`
-	QueueIfBusy            *bool              `json:"queueIfBusy,omitempty"`
-	Select                 bool               `json:"select,omitempty"`
-	DelegationChain        []string           `json:"delegationChain,omitempty"`
-	NotifyParentOnComplete bool               `json:"notifyParentOnComplete,omitempty"`
+	CallerNodeID           *string             `json:"callerNodeId,omitempty"`
+	CallerSessionID        *string             `json:"callerSessionId,omitempty"`
+	TargetNodeID           *string             `json:"targetNodeId,omitempty"`
+	SessionID              *string             `json:"sessionId,omitempty"`
+	ProjectID              *string             `json:"projectId,omitempty"`
+	WorkspacePath          *string             `json:"workspacePath,omitempty"`
+	AgentID                *string             `json:"agentId,omitempty"`
+	Title                  *string             `json:"title,omitempty"`
+	BypassPermissions      *bool               `json:"bypassPermissions,omitempty"`
+	McpServers             *[]json.RawMessage  `json:"mcpServers,omitempty"`
+	HookSubscriptions      *[]HookSubscription `json:"hookSubscriptions,omitempty"`
+	Prompt                 string              `json:"prompt"`
+	WaitForTurn            bool                `json:"waitForTurn,omitempty"`
+	TimeoutSec             int                 `json:"timeoutSec,omitempty"`
+	QueueIfBusy            *bool               `json:"queueIfBusy,omitempty"`
+	Select                 bool                `json:"select,omitempty"`
+	DelegationChain        []string            `json:"delegationChain,omitempty"`
+	NotifyParentOnComplete bool                `json:"notifyParentOnComplete,omitempty"`
 }
 
 // Canonical terminal statuses for `orchestration.child_completed` (TD-002a).

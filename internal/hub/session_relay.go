@@ -412,11 +412,8 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 	nodePeer := entry.peer
 	h.mu.Unlock()
 
-	if boundID := nodePeer.BoundNodeID(); boundID != "" && payload.SourceNodeID != nil && strings.TrimSpace(*payload.SourceNodeID) == boundID {
-		payload.SourceNodeID = nil
-	}
-	fwd, err := protocol.NewEnvelope(env.Type, payload)
-	if err != nil {
+	stripSelfBoundNodeID(nodePeer, &payload.SourceNodeID)
+	rollback := func() {
 		h.mu.Lock()
 		if env.ID != "" && h.pendingRequests[env.ID] == peer {
 			delete(h.pendingRequests, env.ID)
@@ -425,6 +422,10 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 			h.promptIdempotency.Remove(dedupKey)
 		}
 		h.mu.Unlock()
+	}
+	fwd, err := protocol.NewEnvelope(env.Type, payload)
+	if err != nil {
+		rollback()
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
 		return
 	}
@@ -432,14 +433,7 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 	fwd.CorrelationID = env.ID
 
 	if !nodePeer.SendPriority(fwd) {
-		h.mu.Lock()
-		if env.ID != "" && h.pendingRequests[env.ID] == peer {
-			delete(h.pendingRequests, env.ID)
-		}
-		if dedupKey != "" {
-			h.promptIdempotency.Remove(dedupKey)
-		}
-		h.mu.Unlock()
+		rollback()
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", nodeID)))
 	}
 }

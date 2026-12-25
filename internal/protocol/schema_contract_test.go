@@ -768,6 +768,12 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 	clSubs, _ := json.Marshal(SessionUpdatePayload{SessionID: "s1", HookSubscriptions: &emptySubs})
 	assertTriStateSlice("SessionUpdatePayload", omSubs, clSubs, "hookSubscriptions")
 
+	emptyMcp := []json.RawMessage{}
+	omDisp, _ := json.Marshal(SessionDispatchPayload{Prompt: "run"})
+	clDisp, _ := json.Marshal(SessionDispatchPayload{Prompt: "run", McpServers: &emptyMcp, HookSubscriptions: &emptySubs})
+	assertTriStateSlice("SessionDispatchPayload", omDisp, clDisp, "mcpServers")
+	assertTriStateSlice("SessionDispatchPayload", omDisp, clDisp, "hookSubscriptions")
+
 	// 3. Broadcast with 11 targets must fail SoT schema maxItems: 10.
 	broadcast11 := SessionBranchBroadcastPayload{
 		SessionID: "sess-v2",
