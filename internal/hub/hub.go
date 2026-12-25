@@ -435,6 +435,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionSwitchProvider(peer, env)
 	case protocol.TypeSessionCompact:
 		h.handleSessionCompact(peer, env)
+	case protocol.TypeSessionBackgroundTaskCancel:
+		h.handleSessionBackgroundTaskCancel(peer, env)
 	case protocol.TypeSessionMainlineReset:
 		h.handleSessionMainlineReset(peer, env)
 	case protocol.TypeSessionMainlineUndoReset:
@@ -520,6 +522,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionDispatch(peer, env)
 	case protocol.TypeSendToSessionResult:
 		h.handleSessionDispatchResult(peer, env)
+	case protocol.TypeOrchestrationChildCompleted:
+		h.handleChildCompleted(peer, env)
 	case protocol.TypeHostHookInvoke:
 		h.handleHostHookInvoke(peer, env)
 	case protocol.TypeHostHookResult:

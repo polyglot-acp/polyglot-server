@@ -1,10 +1,12 @@
 package protocol
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -49,12 +51,73 @@ type goldenHubFixtureBundle struct {
 	Cases         map[string]json.RawMessage `json:"cases"`
 }
 
+func assertNoDuplicateJSONKeys(t *testing.T, raw []byte, label string) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var walk func(path string) error
+	walk = func(path string) error {
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		delim, ok := tok.(json.Delim)
+		if !ok {
+			return nil
+		}
+		switch delim {
+		case '{':
+			seen := make(map[string]struct{})
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return fmt.Errorf("%s key: %w", path, err)
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return fmt.Errorf("%s: expected string key, got %T", path, keyTok)
+				}
+				if _, dup := seen[key]; dup {
+					return fmt.Errorf("%s: duplicate JSON key %q", path, key)
+				}
+				seen[key] = struct{}{}
+				if err := walk(path + "." + key); err != nil {
+					return err
+				}
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim('}') {
+				return fmt.Errorf("%s: expected closing '}'", path)
+			}
+		case '[':
+			idx := 0
+			for dec.More() {
+				if err := walk(fmt.Sprintf("%s[%d]", path, idx)); err != nil {
+					return err
+				}
+				idx++
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim(']') {
+				return fmt.Errorf("%s: expected closing ']'", path)
+			}
+		}
+		return nil
+	}
+	if err := walk("$"); err != nil {
+		t.Fatalf("%s failed strict duplicate-key check: %v", label, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		t.Fatalf("%s has trailing data after JSON document: %v", label, err)
+	}
+}
+
 func loadPinnedSoTSchema(t *testing.T) hubProtocolSchemaDoc {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("testdata", "hub-protocol-v1.schema.json"))
 	if err != nil {
 		t.Fatalf("read pinned SoT schema: %v", err)
 	}
+	assertNoDuplicateJSONKeys(t, raw, "testdata/hub-protocol-v1.schema.json")
 	var doc hubProtocolSchemaDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("parse pinned SoT schema: %v", err)
@@ -68,6 +131,7 @@ func loadPinnedGoldenFixtures(t *testing.T) map[string]json.RawMessage {
 	if err != nil {
 		t.Fatalf("read pinned golden fixtures: %v", err)
 	}
+	assertNoDuplicateJSONKeys(t, raw, "testdata/hub_protocol_v1_golden.json")
 	var bundle goldenHubFixtureBundle
 	if err := json.Unmarshal(raw, &bundle); err != nil {
 		t.Fatalf("parse pinned golden fixtures: %v", err)
@@ -80,7 +144,11 @@ func loadPinnedGoldenFixtures(t *testing.T) map[string]json.RawMessage {
 
 func assertPinnedMatchesUpstream(t *testing.T, pinnedRel string, upstreamRel ...string) {
 	t.Helper()
-	upstreamPath := filepath.Join(append([]string{"..", "..", "..", "polyglot-acpd", "spec"}, upstreamRel...)...)
+	specRoot := os.Getenv("POLYGLOT_ACPD_SPEC_DIR")
+	if specRoot == "" {
+		specRoot = filepath.Join("..", "..", "..", "polyglot-acpd", "spec")
+	}
+	upstreamPath := filepath.Join(append([]string{specRoot}, upstreamRel...)...)
 	upstreamBytes, err := os.ReadFile(upstreamPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -384,7 +452,10 @@ var payloadRegistry = map[string]func() any{
 	TypeNodeFileTransferCommit:       func() any { return new(NodeFileTransferCommitPayload) },
 	TypeNodeFileTransferInit:         func() any { return new(NodeFileTransferInitPayload) },
 	TypeNodeInventory:                func() any { return new(NodeInventoryPayload) },
+	TypeOrchestrationChildCompleted:  func() any { return new(ChildCompletedPayload) },
 	TypePromptSend:                   func() any { return new(SessionPromptPayload) },
+	TypeSendToSession:                func() any { return new(SessionDispatchPayload) },
+	TypeSessionBackgroundTaskCancel:  func() any { return new(SessionBackgroundTaskCancelPayload) },
 	TypeSessionBranchBroadcast:       func() any { return new(SessionBranchBroadcastPayload) },
 	TypeSessionBranchBroadcastResult: func() any { return new(SessionBranchBroadcastResultPayload) },
 	TypeSessionBranchCancel:          func() any { return new(SessionBranchCancelPayload) },
@@ -402,6 +473,7 @@ var payloadRegistry = map[string]func() any{
 	TypeSessionBranchSend:            func() any { return new(SessionBranchSendPayload) },
 	TypeSessionBranchUpdate:          func() any { return new(SessionBranchUpdatePayload) },
 	TypeSessionCompact:               func() any { return new(SessionCompactPayload) },
+	TypeSessionCreate:                func() any { return new(SessionCreatePayload) },
 	TypeSessionDelta:                 func() any { return new(SessionDeltaPayload) },
 	TypeSessionList:                  func() any { return new(SessionListPayload) },
 	TypeSessionListResult:            func() any { return new(SessionListResultPayload) },
@@ -696,6 +768,12 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 	clSubs, _ := json.Marshal(SessionUpdatePayload{SessionID: "s1", HookSubscriptions: &emptySubs})
 	assertTriStateSlice("SessionUpdatePayload", omSubs, clSubs, "hookSubscriptions")
 
+	emptyMcp := []json.RawMessage{}
+	omDisp, _ := json.Marshal(SessionDispatchPayload{Prompt: "run"})
+	clDisp, _ := json.Marshal(SessionDispatchPayload{Prompt: "run", McpServers: &emptyMcp, HookSubscriptions: &emptySubs})
+	assertTriStateSlice("SessionDispatchPayload", omDisp, clDisp, "mcpServers")
+	assertTriStateSlice("SessionDispatchPayload", omDisp, clDisp, "hookSubscriptions")
+
 	// 3. Broadcast with 11 targets must fail SoT schema maxItems: 10.
 	broadcast11 := SessionBranchBroadcastPayload{
 		SessionID: "sess-v2",
@@ -716,5 +794,37 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 		ResolveHookTimeoutMs(HookEventBeforePrompt, nil) != DefaultBeforePromptHookTimeoutMs ||
 		ResolveHookTimeoutMs(HookEventOnPermissionRequest, nil) != DefaultPermissionHookTimeoutMs {
 		t.Fatalf("unexpected hook timeout clamping/default resolution")
+	}
+
+	// 5. ChildCompletedPayload default: omitted notifyParentOnComplete decodes to false,
+	//    and marshaling always emits explicit notifyParentOnComplete for schema compliance.
+	var defaultChild ChildCompletedPayload
+	if err := json.Unmarshal([]byte(`{
+		"parentSessionId": "sess-parent-1",
+		"childSessionId": "sess-child-1",
+		"sourceNodeId": "node-worker-1",
+		"sourceSessionId": "sess-child-1",
+		"status": "completed",
+		"summary": "All checks passed.",
+		"completedAt": "2026-12-26T01:15:00Z"
+	}`), &defaultChild); err != nil {
+		t.Fatalf("unmarshal ChildCompletedPayload default: %v", err)
+	}
+	if defaultChild.NotifyParentOnComplete {
+		t.Fatalf("omitted notifyParentOnComplete must default to false")
+	}
+	marshaledChild, err := json.Marshal(defaultChild)
+	if err != nil {
+		t.Fatalf("marshal ChildCompletedPayload: %v", err)
+	}
+	var childObj map[string]any
+	if err := json.Unmarshal(marshaledChild, &childObj); err != nil {
+		t.Fatalf("unmarshal marshaled ChildCompletedPayload: %v", err)
+	}
+	if val, ok := childObj["notifyParentOnComplete"].(bool); !ok || val {
+		t.Fatalf("expected explicit notifyParentOnComplete=false on wire, got %s", string(marshaledChild))
+	}
+	if err := validateValueAgainstDef(doc, doc.Defs["ChildCompletedEvent"], childObj, "ChildCompletedEvent"); err != nil {
+		t.Fatalf("ChildCompletedEvent failed schema validation: %v", err)
 	}
 }

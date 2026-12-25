@@ -41,6 +41,7 @@ const (
 	TypeSessionConfigSet             = "session.config.set"
 	TypeSessionSwitchProvider        = "session.switch_provider"
 	TypeSessionCompact               = "session.compact"
+	TypeSessionBackgroundTaskCancel  = "session.background_task.cancel"
 	TypeSessionShell                 = "session.shell"
 	TypeShellHighlight               = "shell.highlight"
 	TypeShellComplete                = "shell.complete"
@@ -86,9 +87,10 @@ const (
 	TypeApprovalResolved  = "approval.resolved"
 
 	// Cross-device orchestration: canonical `orchestration.send_to_session` and M1 alias `session.dispatch`.
-	TypeSendToSession       = "orchestration.send_to_session"
-	TypeSendToSessionResult = "orchestration.send_to_session.result"
-	TypeSessionDispatch     = "session.dispatch"
+	TypeSendToSession               = "orchestration.send_to_session"
+	TypeSendToSessionResult         = "orchestration.send_to_session.result"
+	TypeOrchestrationChildCompleted = "orchestration.child_completed"
+	TypeSessionDispatch             = "session.dispatch"
 
 	// Lifecycle hook Host RPC (ADR 0008): blocking protocol-boundary callbacks between acpd-core and Host.
 	TypeHostHookInvoke = "host.hook.invoke"

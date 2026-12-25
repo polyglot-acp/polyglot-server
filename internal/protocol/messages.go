@@ -138,15 +138,18 @@ type SessionHydrateHistoryMessage struct {
 // SessionHydratePayload carries canonical transcript entries, workspace metadata,
 // hook subscriptions, and optional decrypted credential overrides on `session.hydrate`.
 type SessionHydratePayload struct {
-	SessionID         string                         `json:"sessionId"`
-	AgentID           string                         `json:"agentId"`
-	Title             string                         `json:"title,omitempty"`
-	WorkspacePath     string                         `json:"workspacePath,omitempty"`
-	Entries           []TranscriptEntry              `json:"entries"`
-	History           []SessionHydrateHistoryMessage `json:"history,omitempty"`
-	EnvOverrides      map[string]string              `json:"envOverrides,omitempty"`
-	SystemPrompt      string                         `json:"systemPrompt,omitempty"`
-	HookSubscriptions []HookSubscription             `json:"hookSubscriptions,omitempty"`
+	SessionID              string                         `json:"sessionId"`
+	AgentID                string                         `json:"agentId"`
+	Title                  string                         `json:"title,omitempty"`
+	WorkspacePath          string                         `json:"workspacePath,omitempty"`
+	Entries                []TranscriptEntry              `json:"entries"`
+	History                []SessionHydrateHistoryMessage `json:"history,omitempty"`
+	EnvOverrides           map[string]string              `json:"envOverrides,omitempty"`
+	SystemPrompt           string                         `json:"systemPrompt,omitempty"`
+	HookSubscriptions      []HookSubscription             `json:"hookSubscriptions,omitempty"`
+	ParentSessionID        *string                        `json:"parentSessionId,omitempty"`
+	ParentNodeID           *string                        `json:"parentNodeId,omitempty"`
+	NotifyParentOnComplete bool                           `json:"notifyParentOnComplete,omitempty"`
 }
 
 // SessionSnapshotPayload mirrors SessionSnapshot in hub-protocol-v1.schema.json (`session.snapshot`).
@@ -186,18 +189,23 @@ type SessionSnapshotPayload struct {
 
 // SessionCreatePayload mirrors SessionCreateRequest in hub-protocol-v1.schema.json.
 type SessionCreatePayload struct {
-	NodeID                string             `json:"nodeId,omitempty"`
-	ProjectID             *string            `json:"projectId,omitempty"`
-	WorkspacePath         *string            `json:"workspacePath,omitempty"`
-	AgentID               *string            `json:"agentId,omitempty"`
-	Title                 *string            `json:"title,omitempty"`
-	ModelID               *string            `json:"modelId,omitempty"`
-	ThoughtLevel          *string            `json:"thoughtLevel,omitempty"`
-	ModeID                *string            `json:"modeId,omitempty"`
-	Select                bool               `json:"select,omitempty"`
-	CreateFolderIfMissing bool               `json:"createFolderIfMissing,omitempty"`
-	CompactionPolicy      *CompactionPolicy  `json:"compactionPolicy,omitempty"`
-	HookSubscriptions     []HookSubscription `json:"hookSubscriptions,omitempty"`
+	NodeID                 string             `json:"nodeId,omitempty"`
+	ProjectID              *string            `json:"projectId,omitempty"`
+	WorkspacePath          *string            `json:"workspacePath,omitempty"`
+	AgentID                *string            `json:"agentId,omitempty"`
+	Title                  *string            `json:"title,omitempty"`
+	ModelID                *string            `json:"modelId,omitempty"`
+	ThoughtLevel           *string            `json:"thoughtLevel,omitempty"`
+	ModeID                 *string            `json:"modeId,omitempty"`
+	Select                 bool               `json:"select,omitempty"`
+	CreateFolderIfMissing  bool               `json:"createFolderIfMissing,omitempty"`
+	McpServers             []json.RawMessage  `json:"mcpServers,omitempty"`
+	BypassPermissions      bool               `json:"bypassPermissions,omitempty"`
+	CompactionPolicy       *CompactionPolicy  `json:"compactionPolicy,omitempty"`
+	HookSubscriptions      []HookSubscription `json:"hookSubscriptions,omitempty"`
+	ParentSessionID        *string            `json:"parentSessionId,omitempty"`
+	ParentNodeID           *string            `json:"parentNodeId,omitempty"`
+	NotifyParentOnComplete bool               `json:"notifyParentOnComplete,omitempty"`
 }
 
 // SessionUpdatePayload mirrors SessionUpdateRequest in hub-protocol-v1.schema.json.
@@ -240,6 +248,14 @@ type SessionCompactPayload struct {
 	SessionID    string  `json:"sessionId"`
 	Instructions *string `json:"instructions,omitempty"`
 	Trigger      *string `json:"trigger,omitempty"`
+}
+
+// SessionBackgroundTaskCancelPayload mirrors SessionBackgroundTaskCancelRequest in
+// hub-protocol-v1.schema.json (`session.background_task.cancel`, TD-002a).
+type SessionBackgroundTaskCancelPayload struct {
+	NodeID    string `json:"nodeId,omitempty"`
+	SessionID string `json:"sessionId"`
+	TaskID    string `json:"taskId"`
 }
 
 // TranscriptDeltaOp mirrors TranscriptDeltaOp variants in hub-protocol-v1.schema.json.
@@ -602,6 +618,9 @@ type SessionPromptPayload struct {
 	ConfigOverrides        map[string]string    `json:"configOverrides,omitempty"`
 	RestoreConfigAfterTurn map[string]string    `json:"restoreConfigAfterTurn,omitempty"`
 	ForceInterrupt         bool                 `json:"forceInterrupt,omitempty"`
+	SourceNodeID           *string              `json:"sourceNodeId,omitempty"`
+	SourceSessionID        *string              `json:"sourceSessionId,omitempty"`
+	NotifyParentOnComplete *bool                `json:"notifyParentOnComplete,omitempty"`
 }
 
 // PromptQueueControlPayload mirrors PromptQueueControlRequest in acpd-core (`prompt.queue.control`).
@@ -663,20 +682,46 @@ type ApprovalResolvedPayload struct {
 // SessionDispatchPayload mirrors SendToSessionRequest in hub-protocol-v1.schema.json
 // (accepted on both `orchestration.send_to_session` and `session.dispatch`).
 type SessionDispatchPayload struct {
-	CallerNodeID    *string  `json:"callerNodeId,omitempty"`
-	CallerSessionID *string  `json:"callerSessionId,omitempty"`
-	TargetNodeID    *string  `json:"targetNodeId,omitempty"`
-	SessionID       *string  `json:"sessionId,omitempty"`
-	ProjectID       *string  `json:"projectId,omitempty"`
-	WorkspacePath   *string  `json:"workspacePath,omitempty"`
-	AgentID         *string  `json:"agentId,omitempty"`
-	Title           *string  `json:"title,omitempty"`
-	Prompt          string   `json:"prompt"`
-	WaitForTurn     bool     `json:"waitForTurn,omitempty"`
-	TimeoutSec      int      `json:"timeoutSec,omitempty"`
-	QueueIfBusy     *bool    `json:"queueIfBusy,omitempty"`
-	Select          bool     `json:"select,omitempty"`
-	DelegationChain []string `json:"delegationChain,omitempty"`
+	CallerNodeID           *string             `json:"callerNodeId,omitempty"`
+	CallerSessionID        *string             `json:"callerSessionId,omitempty"`
+	TargetNodeID           *string             `json:"targetNodeId,omitempty"`
+	SessionID              *string             `json:"sessionId,omitempty"`
+	ProjectID              *string             `json:"projectId,omitempty"`
+	WorkspacePath          *string             `json:"workspacePath,omitempty"`
+	AgentID                *string             `json:"agentId,omitempty"`
+	Title                  *string             `json:"title,omitempty"`
+	BypassPermissions      *bool               `json:"bypassPermissions,omitempty"`
+	McpServers             *[]json.RawMessage  `json:"mcpServers,omitempty"`
+	HookSubscriptions      *[]HookSubscription `json:"hookSubscriptions,omitempty"`
+	Prompt                 string              `json:"prompt"`
+	WaitForTurn            bool                `json:"waitForTurn,omitempty"`
+	TimeoutSec             int                 `json:"timeoutSec,omitempty"`
+	QueueIfBusy            *bool               `json:"queueIfBusy,omitempty"`
+	Select                 bool                `json:"select,omitempty"`
+	DelegationChain        []string            `json:"delegationChain,omitempty"`
+	NotifyParentOnComplete bool                `json:"notifyParentOnComplete,omitempty"`
+}
+
+// Canonical terminal statuses for `orchestration.child_completed` (TD-002a).
+const (
+	ChildCompletionStatusCompleted = "completed"
+	ChildCompletionStatusFailed    = "failed"
+	ChildCompletionStatusCancelled = "cancelled"
+)
+
+// ChildCompletedPayload mirrors ChildCompletedEvent in hub-protocol-v1.schema.json
+// (`orchestration.child_completed`, TD-002a). Strictly separate from synchronous
+// ADR 0008 `host.hook.invoke` gates.
+type ChildCompletedPayload struct {
+	ParentNodeID           *string   `json:"parentNodeId,omitempty"`
+	ParentSessionID        string    `json:"parentSessionId"`
+	ChildSessionID         string    `json:"childSessionId"`
+	SourceNodeID           string    `json:"sourceNodeId"`
+	SourceSessionID        string    `json:"sourceSessionId"`
+	Status                 string    `json:"status"` // "completed" | "failed" | "cancelled"
+	Summary                string    `json:"summary"`
+	CompletedAt            time.Time `json:"completedAt"`
+	NotifyParentOnComplete bool      `json:"notifyParentOnComplete"`
 }
 
 // SessionShellPayload mirrors SessionShellRequest in hub-protocol-v1.schema.json.

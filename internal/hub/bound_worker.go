@@ -152,7 +152,8 @@ func shouldRewriteBoundPayload(msgType string) bool {
 		protocol.TypeSessionSnapshot,
 		protocol.TypeApprovalRequested,
 		protocol.TypeApprovalRequest,
-		protocol.TypeApprovalResolved:
+		protocol.TypeApprovalResolved,
+		protocol.TypeOrchestrationChildCompleted:
 		return true
 	default:
 		return false
@@ -163,6 +164,7 @@ func shouldRewriteBoundPayload(msgType string) bool {
 // worker envelope. Top-level env.NodeID is always stamped in O(1); nested payload.nodeId
 // and payload.header.nodeId are rewritten only on node-identity control envelopes.
 func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) protocol.Envelope {
+	origEnvNodeID := strings.TrimSpace(env.NodeID)
 	env.NodeID = boundNodeID
 	if len(env.Payload) == 0 || !shouldRewriteBoundPayload(env.Type) {
 		return env
@@ -175,6 +177,17 @@ func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) prot
 	if _, hasNodeID := obj["nodeId"]; hasNodeID {
 		obj["nodeId"] = boundNodeID
 		changed = true
+	}
+	if origSourceRaw, hasSourceNodeID := obj["sourceNodeId"]; hasSourceNodeID {
+		origSource, _ := origSourceRaw.(string)
+		origSource = strings.TrimSpace(firstNonEmpty(origSource, origEnvNodeID))
+		obj["sourceNodeId"] = boundNodeID
+		changed = true
+		if env.Type == protocol.TypeOrchestrationChildCompleted && origSource != "" {
+			if origParent, ok := obj["parentNodeId"].(string); ok && strings.TrimSpace(origParent) == origSource {
+				obj["parentNodeId"] = boundNodeID
+			}
+		}
 	}
 	if header, ok := obj["header"].(map[string]any); ok {
 		if _, hasHeaderNodeID := header["nodeId"]; hasHeaderNodeID {
@@ -189,6 +202,18 @@ func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) prot
 		env.Payload = rewritten
 	}
 	return env
+}
+
+// stripSelfBoundNodeID clears a parent/caller/source nodeId field when forwarding to a
+// bound worker whose own boundNodeID matches that field, so internal `acpd-core`
+// instances (e.g. `node_id = "acpd-local"`) recognize same-node relationships locally.
+func stripSelfBoundNodeID(target *Peer, field **string) {
+	if target == nil || field == nil || *field == nil {
+		return
+	}
+	if boundID := target.BoundNodeID(); boundID != "" && strings.TrimSpace(**field) == boundID {
+		*field = nil
+	}
 }
 
 // FetchSessionSnapshot requests the authoritative canonical TranscriptEntry snapshot for

@@ -1035,6 +1035,113 @@
         "action": "continue",
         "prompt": "Run unit tests"
       }
+    },
+    "session_create_with_mcp_and_hooks": {
+      "version": 1,
+      "id": "msg-golden-create-mcp-hooks-1",
+      "type": "session.create",
+      "timestamp": "2026-12-20T10:41:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "projectId": "proj-golden-1",
+        "workspacePath": "/repo",
+        "agentId": "agy",
+        "title": "Demo App Session",
+        "bypassPermissions": true,
+        "mcpServers": [
+          {
+            "name": "polyglot_app",
+            "url": "https://example.com/mcp"
+          }
+        ],
+        "hookSubscriptions": [
+          {
+            "event": "before_prompt",
+            "timeoutMs": 2000,
+            "failurePolicy": "fail_open"
+          }
+        ]
+      }
+    },
+    "orchestration_send_to_session_with_context": {
+      "version": 1,
+      "id": "msg-golden-send-to-session-1",
+      "type": "orchestration.send_to_session",
+      "timestamp": "2026-12-20T10:41:05Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "callerNodeId": "node-desktop-1",
+        "callerSessionId": "sess-golden-1",
+        "workspacePath": "/repo",
+        "agentId": "agy",
+        "title": "Delegated Audit",
+        "bypassPermissions": true,
+        "mcpServers": [
+          {
+            "name": "polyglot_app",
+            "url": "https://example.com/mcp"
+          }
+        ],
+        "hookSubscriptions": [
+          {
+            "event": "before_prompt",
+            "timeoutMs": 1500,
+            "failurePolicy": "fail_closed"
+          }
+        ],
+        "prompt": "Verify workspace status",
+        "waitForTurn": false,
+        "queueIfBusy": true,
+        "notifyParentOnComplete": true
+      }
+    },
+    "session_background_task_cancel": {
+      "version": 1,
+      "id": "msg-golden-bg-task-cancel-1",
+      "type": "session.background_task.cancel",
+      "timestamp": "2026-12-26T01:00:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "taskId": "bg-task-timer-1"
+      }
+    },
+    "orchestration_child_completed_default": {
+      "version": 1,
+      "id": "msg-golden-child-completed-default-1",
+      "type": "orchestration.child_completed",
+      "timestamp": "2026-12-26T01:05:00Z",
+      "nodeId": "node-worker-2",
+      "payload": {
+        "parentNodeId": "node-desktop-1",
+        "parentSessionId": "sess-golden-1",
+        "childSessionId": "sess-child-99",
+        "sourceNodeId": "node-worker-2",
+        "sourceSessionId": "sess-child-99",
+        "status": "completed",
+        "summary": "All 14 integration checks passed with zero regressions.",
+        "completedAt": "2026-12-26T01:05:00Z",
+        "notifyParentOnComplete": false
+      }
+    },
+    "orchestration_child_completed_notify": {
+      "version": 1,
+      "id": "msg-golden-child-completed-notify-1",
+      "type": "orchestration.child_completed",
+      "timestamp": "2026-12-26T01:06:00Z",
+      "nodeId": "node-worker-2",
+      "payload": {
+        "parentNodeId": "node-desktop-1",
+        "parentSessionId": "sess-golden-1",
+        "childSessionId": "sess-child-100",
+        "sourceNodeId": "node-worker-2",
+        "sourceSessionId": "sess-child-100",
+        "status": "failed",
+        "summary": "Build failed: missing lockfile entry for acme-utils.",
+        "completedAt": "2026-12-26T01:06:00Z",
+        "notifyParentOnComplete": true
+      }
     }
   }
 }
