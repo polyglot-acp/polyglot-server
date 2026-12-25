@@ -14,9 +14,9 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/db"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
-	"github.com/polyglot-acp/polyglot-server/internal/db"
 )
 
 func setupSQLiteAuthAndHub(t *testing.T, nowFn func() time.Time) (*db.SQLiteStore, *auth.Store, *hub.Hub) {
@@ -51,13 +51,13 @@ func mintUserBearer(t *testing.T, authStore *auth.Store, userID, deviceName stri
 
 func TestDeriveHubWSURL(t *testing.T) {
 	cases := map[string]string{
-		"https://hub.example.com":      "wss://hub.example.com/v1/ws",
-		"https://hub.example.com/":     "wss://hub.example.com/v1/ws",
-		"http://127.0.0.1:8787":        "ws://127.0.0.1:8787/v1/ws",
-		"wss://hub.example.com/v1/ws":  "wss://hub.example.com/v1/ws",
-		"wss://hub.example.com":        "wss://hub.example.com/v1/ws",
-		"":                             "",
-		"not-a-url":                    "",
+		"https://hub.example.com":     "wss://hub.example.com/v1/ws",
+		"https://hub.example.com/":    "wss://hub.example.com/v1/ws",
+		"http://127.0.0.1:8787":       "ws://127.0.0.1:8787/v1/ws",
+		"wss://hub.example.com/v1/ws": "wss://hub.example.com/v1/ws",
+		"wss://hub.example.com":       "wss://hub.example.com/v1/ws",
+		"":                            "",
+		"not-a-url":                   "",
 	}
 	for in, want := range cases {
 		if got := DeriveHubWSURL(in); got != want {
@@ -247,18 +247,17 @@ func TestOutboundWorkerEnsureReuseWSConnectAndStop(t *testing.T) {
 		t.Fatalf("ws write node.register: %v", err)
 	}
 
-	// Wait briefly until Hub registers the node and Manager reports WorkerStateConnected.
-	deadline := time.Now().Add(2 * time.Second)
-	connected := false
-	for time.Now().Before(deadline) {
-		if l, ok := mgr.GetWorker(ensureOut.Worker.WorkerID); ok && l.State == WorkerStateConnected {
-			connected = true
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Reading the Hub's registration ack guarantees the node is registered before checking state.
+	_, rawAck, err := wsConn.Read(dialCtx)
+	if err != nil {
+		t.Fatalf("ws read node.register ack: %v", err)
 	}
-	if !connected {
-		t.Fatalf("expected worker state to transition to connected once node registered on Hub")
+	var ackEnv protocol.Envelope
+	if err := json.Unmarshal(rawAck, &ackEnv); err != nil || ackEnv.Type != protocol.TypeAck || ackEnv.CorrelationID != regEnv.ID {
+		t.Fatalf("unexpected registration ack: %s (err=%v)", string(rawAck), err)
+	}
+	if l, ok := mgr.GetWorker(ensureOut.Worker.WorkerID); !ok || l.State != WorkerStateConnected {
+		t.Fatalf("expected worker state connected after registration ack, got ok=%v lease=%+v", ok, l)
 	}
 
 	// 4. Stopping the worker revokes the ephemeral token (even with bridge-assigned distinct workerId)
@@ -550,8 +549,10 @@ func TestWorkerInboundWSRecoversViaLivenessProbeWhenInitialRegisterDropped(t *te
 				return
 			}
 			var inEnv protocol.Envelope
-			if json.Unmarshal(raw, &inEnv) == nil && inEnv.Type == "session.list" {
-				reply, _ := protocol.NewEnvelope("session.list.result", map[string]any{"sessions": []any{}})
+			if json.Unmarshal(raw, &inEnv) == nil && inEnv.Type == protocol.TypeSessionList {
+				reply, _ := protocol.NewEnvelope(protocol.TypeSessionListResult, protocol.SessionListResultPayload{
+					Sessions: []protocol.SessionSummary{},
+				})
 				reply.CorrelationID = inEnv.ID
 				b, _ := json.Marshal(reply)
 				_ = ws.Write(r.Context(), websocket.MessageText, b)
@@ -596,5 +597,75 @@ func TestWorkerInboundWSRecoversViaLivenessProbeWhenInitialRegisterDropped(t *te
 	node, ok := h.FindNode(inboundNodeID)
 	if !ok || !node.Online {
 		t.Fatalf("expected Hub to provisionally register %q after liveness reply, got ok=%v node=%+v", inboundNodeID, ok, node)
+	}
+}
+
+func TestWorkerInboundWSRegistrationTimeoutRollsBackTokenAndStopsBridge(t *testing.T) {
+	now := time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC)
+	_, authStore, h := setupSQLiteAuthAndHub(t, func() time.Time { return now })
+
+	// Silent WS server accepts upgrade but never registers or answers session.list probes.
+	silentWSSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.CloseNow() }()
+		for {
+			if _, _, err := ws.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer silentWSSrv.Close()
+
+	var mu sync.Mutex
+	var stopReqs []StopRequest
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/workers/ensure":
+			wsURL := "ws" + strings.TrimPrefix(silentWSSrv.URL, "http")
+			_ = json.NewEncoder(w).Encode(EnsureResponse{
+				WorkerID: "vm_timeout_1",
+				NodeID:   "pgw-timeout-node-1",
+				Mode:     ModeInboundWS,
+				WSURL:    wsURL,
+			})
+		case "/v1/workers/stop":
+			var req StopRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			stopReqs = append(stopReqs, req)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(StopResponse{OK: true})
+		}
+	}))
+	defer bridgeSrv.Close()
+
+	mgr := NewManager(ManagerConfig{
+		BridgeURL:       bridgeSrv.URL,
+		IdleTTL:         5 * time.Minute,
+		RegisterTimeout: 80 * time.Millisecond,
+		Now:             func() time.Time { return now },
+	}, authStore, h)
+	defer mgr.Close()
+
+	_, err := mgr.EnsureWorker(context.Background(), EnsureWorkerInput{
+		UserID:    db.DefaultAdminUserID,
+		SessionID: "sess_timeout",
+	})
+	if err == nil || !strings.Contains(err.Error(), "did not register") {
+		t.Fatalf("expected registration timeout error, got %v", err)
+	}
+	if active := len(authStore.ListActiveWorkerTokens()); active != 0 {
+		t.Fatalf("expected ephemeral worker token revoked on registration timeout, got %d active", active)
+	}
+	if mgr.Status().ActiveWorkers != 0 {
+		t.Fatalf("expected 0 active worker leases after timeout rollback, got %d", mgr.Status().ActiveWorkers)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stopReqs) != 1 || stopReqs[0].WorkerID != "vm_timeout_1" || stopReqs[0].Reason != "inbound_ws_register_timeout" {
+		t.Fatalf("expected bridge.Stop(vm_timeout_1, inbound_ws_register_timeout), got %+v", stopReqs)
 	}
 }

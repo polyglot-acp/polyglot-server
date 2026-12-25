@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -85,27 +86,28 @@ func (t *wsTransport) closeWithStatus(code websocket.StatusCode, reason string) 
 // It maintains separate bounded priority and delta channels so high-volume
 // transcript delta bursts can never stall approvals, prompts, or heartbeats.
 type Peer struct {
-	id           string
-	device       auth.DeviceRecord
-	transport    FrameTransport
-	priorityCh   chan protocol.Envelope
-	deltaCh      chan protocol.Envelope
-	transferCh   chan protocol.Envelope
-	done         chan struct{}
-	closeOnce    sync.Once
-	cancel       context.CancelFunc
-	writeTimeout time.Duration
+	id                   string
+	device               auth.DeviceRecord
+	transport            FrameTransport
+	priorityCh           chan protocol.Envelope
+	deltaCh              chan protocol.Envelope
+	transferCh           chan protocol.Envelope
+	done                 chan struct{}
+	closeOnce            sync.Once
+	cancel               context.CancelFunc
+	writeTimeout         time.Duration
+	lastActivityUnixNano atomic.Int64
 
 	mu          sync.RWMutex
 	nodeID      string
 	boundNodeID string
 }
 
-func newPeer(id string, device auth.DeviceRecord, transport FrameTransport, cancel context.CancelFunc, writeTimeout time.Duration) *Peer {
+func newPeer(id string, device auth.DeviceRecord, transport FrameTransport, cancel context.CancelFunc, writeTimeout time.Duration, now time.Time) *Peer {
 	if writeTimeout <= 0 {
 		writeTimeout = defaultWriteTimeout
 	}
-	return &Peer{
+	p := &Peer{
 		id:           id,
 		device:       device,
 		transport:    transport,
@@ -116,6 +118,19 @@ func newPeer(id string, device auth.DeviceRecord, transport FrameTransport, canc
 		cancel:       cancel,
 		writeTimeout: writeTimeout,
 	}
+	p.touchActivity(now)
+	return p
+}
+
+func (p *Peer) touchActivity(now time.Time) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	p.lastActivityUnixNano.Store(now.UnixNano())
+}
+
+func (p *Peer) lastActivity() time.Time {
+	return time.Unix(0, p.lastActivityUnixNano.Load()).UTC()
 }
 
 // ID returns the unique connection identifier assigned by the Hub.
@@ -324,6 +339,56 @@ func (p *Peer) keepaliveLoop(ctx context.Context, interval, timeout time.Duratio
 					logger.Warn("hub peer keepalive ping timeout", "peerId", p.id, "nodeId", p.NodeID(), "err", err)
 				}
 				p.closeWithStatus(websocket.StatusGoingAway, "keepalive ping timeout")
+				return
+			}
+		}
+	}
+}
+
+// boundLivenessLoop evicts silently dead server-dialed bound workers when no inbound
+// protocol frames (including application-level node.heartbeat) arrive within interval+timeout,
+// without emitting RFC 6455 Ping control frames that managed proxies may drop.
+func (p *Peer) boundLivenessLoop(
+	ctx context.Context,
+	interval, timeout time.Duration,
+	nowFn func() time.Time,
+	logger interface {
+		Warn(msg string, args ...any)
+	},
+) {
+	if interval <= 0 {
+		return
+	}
+	if timeout <= 0 {
+		timeout = defaultKeepaliveTimeout
+	}
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	idleLimit := interval + timeout
+	checkEvery := interval
+	if timeout < checkEvery {
+		checkEvery = timeout
+	}
+	if checkEvery < 5*time.Millisecond {
+		checkEvery = 5 * time.Millisecond
+	}
+
+	ticker := time.NewTicker(checkEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.done:
+			return
+		case <-ticker.C:
+			if nowFn().Sub(p.lastActivity()) >= idleLimit {
+				if logger != nil {
+					logger.Warn("hub bound worker liveness timeout", "peerId", p.id, "nodeId", p.NodeID(), "boundNodeId", p.BoundNodeID())
+				}
+				p.closeWithStatus(websocket.StatusGoingAway, "bound worker liveness timeout")
 				return
 			}
 		}

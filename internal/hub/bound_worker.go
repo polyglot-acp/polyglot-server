@@ -76,7 +76,7 @@ func startBoundWorkerProber(
 			if peer.NodeID() != "" {
 				return
 			}
-			if probe, err := protocol.NewEnvelope("session.list", map[string]any{}); err == nil {
+			if probe, err := protocol.NewEnvelope(protocol.TypeSessionList, protocol.SessionListPayload{}); err == nil {
 				probe.NodeID = boundNodeID
 				tracker.Record(probe.ID)
 				peer.SendPriority(probe)
@@ -206,9 +206,9 @@ func (h *Hub) FetchSessionSnapshot(
 		return nil, fmt.Errorf("fetch session snapshot requires nodeId and sessionId")
 	}
 
-	subEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, map[string]any{
-		"nodeId":    nodeID,
-		"sessionId": sessionID,
+	subEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    nodeID,
+		SessionID: sessionID,
 	})
 	if err != nil {
 		return nil, err
@@ -281,10 +281,8 @@ func (h *Hub) FetchSessionSnapshot(
 		if !open {
 			return nil, fmt.Errorf("node %q disconnected while awaiting session.snapshot", nodeID)
 		}
-		var snap struct {
-			Entries []protocol.TranscriptEntry `json:"entries"`
-		}
-		if err := json.Unmarshal(env.Payload, &snap); err != nil {
+		snap, err := protocol.DecodePayload[protocol.SessionSnapshotPayload](env)
+		if err != nil {
 			return nil, fmt.Errorf("decode session.snapshot payload: %w", err)
 		}
 		return snap.Entries, nil

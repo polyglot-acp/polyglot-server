@@ -214,7 +214,7 @@ func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, devi
 func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, device auth.DeviceRecord, boundNodeID string) {
 	connCtx, cancel := context.WithCancel(ctx)
 	peerID := fmt.Sprintf("peer_%d", h.peerSeq.Add(1))
-	peer := newPeer(peerID, device, transport, cancel, h.writeTimeout)
+	peer := newPeer(peerID, device, transport, cancel, h.writeTimeout, h.now())
 	if boundNodeID != "" {
 		peer.setBoundNodeID(boundNodeID)
 	}
@@ -257,6 +257,8 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 		// over to polyglot-acpd's explicit Ping->Pong bridge (see ADR 0005).
 		if boundNodeID == "" {
 			peer.keepaliveLoop(connCtx, h.keepaliveInterval, h.keepaliveTimeout, h.logger)
+		} else {
+			peer.boundLivenessLoop(connCtx, h.keepaliveInterval, h.keepaliveTimeout, h.now, h.logger)
 		}
 	}()
 
@@ -292,6 +294,7 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 			h.logger.Info("hub peer read ended", "peerId", peer.id, "deviceId", device.ID, "nodeId", peer.NodeID(), "boundNodeId", boundNodeID, "err", err)
 			return
 		}
+		peer.touchActivity(h.now())
 		if err := env.Validate(); err != nil {
 			h.logger.Warn("hub invalid envelope", "peerId", peer.id, "deviceId", device.ID, "type", env.Type, "err", err)
 			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_envelope", err.Error()))
@@ -306,7 +309,7 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 			if peer.NodeID() == "" && env.Type != protocol.TypeNodeRegister {
 				h.registerProvisionalBoundNode(peer, boundNodeID)
 			}
-			if env.Type == "session.list.result" && probeTracker != nil && probeTracker.Consume(env.CorrelationID) {
+			if env.Type == protocol.TypeSessionListResult && probeTracker != nil && probeTracker.Consume(env.CorrelationID) {
 				continue
 			}
 		}
@@ -465,7 +468,7 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 	case protocol.TypeSessionMainlineResetResult,
 		protocol.TypeSessionBranchBroadcastResult, protocol.TypeSessionBranchLandResult,
 		protocol.TypeSessionBranchLandBatchResult, protocol.TypeSessionBranchPeekResult,
-		protocol.TypeSessionSearchResult, "session.list.result":
+		protocol.TypeSessionSearchResult, protocol.TypeSessionListResult:
 		h.handleCorrelatedReply(peer, env)
 	case protocol.TypeSessionShell:
 		h.handleSessionShell(peer, env)

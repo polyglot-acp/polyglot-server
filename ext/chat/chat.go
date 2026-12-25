@@ -1294,30 +1294,28 @@ func (m *Manager) dispatchSessionHydrate(
 	if len(msgs) == 0 && len(entries) > 0 {
 		msgs = deriveMessagesFromEntries(entries)
 	}
-	history := make([]map[string]any, 0, len(msgs))
+	history := make([]protocol.SessionHydrateHistoryMessage, 0, len(msgs))
 	for _, msg := range msgs {
-		history = append(history, map[string]any{
-			"role": msg.Role,
-			"text": msg.Text,
+		history = append(history, protocol.SessionHydrateHistoryMessage{
+			Role: msg.Role,
+			Text: msg.Text,
 		})
 	}
 
-	payload := map[string]any{
-		"sessionId":     sess.ID,
-		"agentId":       canonicalProvider,
-		"title":         sess.Title,
-		"workspacePath": strings.TrimSpace(workspacePath),
-		"entries":       entries,
-		"history":       history,
+	payload := protocol.SessionHydratePayload{
+		SessionID:         sess.ID,
+		AgentID:           canonicalProvider,
+		Title:             sess.Title,
+		WorkspacePath:     strings.TrimSpace(workspacePath),
+		Entries:           entries,
+		History:           history,
+		HookSubscriptions: m.collectWorkerHookSubscriptions(),
 	}
 	if len(envOverrides) > 0 {
-		payload["envOverrides"] = envOverrides
+		payload.EnvOverrides = envOverrides
 	}
 	if strings.TrimSpace(sess.SystemPrompt) != "" {
-		payload["systemPrompt"] = sess.SystemPrompt
-	}
-	if subs := m.collectWorkerHookSubscriptions(); len(subs) > 0 {
-		payload["hookSubscriptions"] = subs
+		payload.SystemPrompt = sess.SystemPrompt
 	}
 
 	env, err := protocol.NewEnvelope(protocol.TypeSessionHydrate, payload)

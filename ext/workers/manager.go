@@ -23,6 +23,8 @@ import (
 const (
 	// DefaultIdleTTL is how long an unused worker lease remains active before idle reaping.
 	DefaultIdleTTL = 15 * time.Minute
+	// DefaultRegisterTimeout is how long EnsureWorker waits for an inbound_ws worker to register on Hub.
+	DefaultRegisterTimeout = 12 * time.Second
 
 	// WorkerStateStarting indicates the bridge accepted ensure and the worker is connecting.
 	WorkerStateStarting = "starting"
@@ -34,14 +36,15 @@ const (
 
 // ManagerConfig configures the cloud-agnostic worker lifecycle Manager.
 type ManagerConfig struct {
-	BridgeURL   string
-	BridgeToken string
-	HubWSURL    string
-	TokenTTL    time.Duration
-	IdleTTL     time.Duration
-	HTTPClient  *http.Client
-	Logger      *slog.Logger
-	Now         func() time.Time
+	BridgeURL       string
+	BridgeToken     string
+	HubWSURL        string
+	TokenTTL        time.Duration
+	IdleTTL         time.Duration
+	RegisterTimeout time.Duration
+	HTTPClient      *http.Client
+	Logger          *slog.Logger
+	Now             func() time.Time
 }
 
 // Status summarizes worker launcher readiness for /v1/health.
@@ -63,19 +66,19 @@ type EnsureWorkerInput struct {
 // WorkerLease is the sanitized, JSON-safe view of a live worker allocation.
 // Ephemeral tokens and inbound auth headers are never exposed here.
 type WorkerLease struct {
-	WorkerID          string                 `json:"workerId"`
-	NodeID            string                 `json:"nodeId"`
-	UserID            string                 `json:"userId"`
-	ProfileID         string                 `json:"profileId,omitempty"`
-	SessionID         string                 `json:"sessionId"`
-	Mode              string                 `json:"mode"`
-	State             string                 `json:"state"`
-	CredentialRef     string                 `json:"credentialRef,omitempty"`
-	CredentialMode    string                 `json:"credentialMode,omitempty"`
+	WorkerID          string              `json:"workerId"`
+	NodeID            string              `json:"nodeId"`
+	UserID            string              `json:"userId"`
+	ProfileID         string              `json:"profileId,omitempty"`
+	SessionID         string              `json:"sessionId"`
+	Mode              string              `json:"mode"`
+	State             string              `json:"state"`
+	CredentialRef     string              `json:"credentialRef,omitempty"`
+	CredentialMode    string              `json:"credentialMode,omitempty"`
 	CapabilityProfile db.CapabilityPolicy `json:"capabilityProfile"`
-	CreatedAt         time.Time              `json:"createdAt"`
-	LastUsedAt        time.Time              `json:"lastUsedAt"`
-	ExpiresAt         time.Time              `json:"expiresAt"`
+	CreatedAt         time.Time           `json:"createdAt"`
+	LastUsedAt        time.Time           `json:"lastUsedAt"`
+	ExpiresAt         time.Time           `json:"expiresAt"`
 }
 
 type leaseKey struct {
@@ -93,14 +96,15 @@ type activeLease struct {
 // Manager coordinates vendor-neutral worker provisioning, ephemeral single-user token minting,
 // inbound_ws dialing into Hub, and idle worker reaping.
 type Manager struct {
-	bridge    *BridgeClient
-	authStore *auth.Store
-	hub       *hub.Hub
-	hubWSURL  string
-	tokenTTL  time.Duration
-	idleTTL   time.Duration
-	logger    *slog.Logger
-	now       func() time.Time
+	bridge          *BridgeClient
+	authStore       *auth.Store
+	hub             *hub.Hub
+	hubWSURL        string
+	tokenTTL        time.Duration
+	idleTTL         time.Duration
+	registerTimeout time.Duration
+	logger          *slog.Logger
+	now             func() time.Time
 
 	mu      sync.RWMutex
 	byID    map[string]*activeLease
@@ -129,17 +133,22 @@ func NewManager(cfg ManagerConfig, authStore *auth.Store, h *hub.Hub) *Manager {
 	if idleTTL <= 0 {
 		idleTTL = DefaultIdleTTL
 	}
+	registerTimeout := cfg.RegisterTimeout
+	if registerTimeout <= 0 {
+		registerTimeout = DefaultRegisterTimeout
+	}
 	return &Manager{
-		bridge:    NewBridgeClient(cfg.BridgeURL, cfg.BridgeToken, cfg.HTTPClient),
-		authStore: authStore,
-		hub:       h,
-		hubWSURL:  strings.TrimSpace(cfg.HubWSURL),
-		tokenTTL:  tokenTTL,
-		idleTTL:   idleTTL,
-		logger:    logger,
-		now:       nowFn,
-		byID:      make(map[string]*activeLease),
-		byScope:   make(map[leaseKey]string),
+		bridge:          NewBridgeClient(cfg.BridgeURL, cfg.BridgeToken, cfg.HTTPClient),
+		authStore:       authStore,
+		hub:             h,
+		hubWSURL:        strings.TrimSpace(cfg.HubWSURL),
+		tokenTTL:        tokenTTL,
+		idleTTL:         idleTTL,
+		registerTimeout: registerTimeout,
+		logger:          logger,
+		now:             nowFn,
+		byID:            make(map[string]*activeLease),
+		byScope:         make(map[leaseKey]string),
 	}
 }
 
@@ -355,11 +364,11 @@ func (m *Manager) EnsureWorker(ctx context.Context, in EnsureWorkerInput) (lease
 			return WorkerLease{}, fmt.Errorf("dial inbound worker %s: %w", workerID, err)
 		}
 		cancelConn = cancel
-		if !m.waitForNodeRegistration(ctx, nodeID, 12*time.Second) {
+		if !m.waitForNodeRegistration(ctx, nodeID, m.registerTimeout) {
 			cancel()
 			m.authStore.RevokeWorkerToken(tokRec.WorkerID)
 			_ = m.bridge.Stop(context.Background(), StopRequest{WorkerID: workerID, Reason: "inbound_ws_register_timeout"})
-			return WorkerLease{}, fmt.Errorf("inbound worker %s connected but did not register node %q within 12s", workerID, nodeID)
+			return WorkerLease{}, fmt.Errorf("inbound worker %s connected but did not register node %q within %s", workerID, nodeID, m.registerTimeout)
 		}
 		lease.State = WorkerStateConnected
 	}
