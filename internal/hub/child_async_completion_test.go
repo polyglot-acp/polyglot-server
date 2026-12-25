@@ -17,6 +17,7 @@ func TestChildCompletedCrossNodeRoutingAndClientFanout(t *testing.T) {
 
 	th := newTestHarness(t)
 	_, parentWS := th.pairAndDial("Desktop Parent", auth.RoleDual)
+	_, otherDualWS := th.pairAndDial("Other Desktop", auth.RoleDual)
 	_, workerWS := th.pairAndDial("Worker Node", auth.RoleNode)
 	_, mobileWS := th.pairAndDial("Mobile Client", auth.RoleClient)
 
@@ -30,6 +31,7 @@ func TestChildCompletedCrossNodeRoutingAndClientFanout(t *testing.T) {
 			Status:        "idle",
 		},
 	})
+	registerNode(t, otherDualWS, "node-desktop-other", "Other Desktop", nil)
 	registerNode(t, workerWS, "node-worker", "Worker Node", []protocol.SessionSummary{
 		{
 			ID:            "sess-child-1",
@@ -63,8 +65,9 @@ func TestChildCompletedCrossNodeRoutingAndClientFanout(t *testing.T) {
 	writeEnvelope(t, workerWS, evDefault)
 
 	parentRecv1 := readUntilType(t, parentWS, protocol.TypeOrchestrationChildCompleted)
+	otherRecv1 := readUntilType(t, otherDualWS, protocol.TypeOrchestrationChildCompleted)
 	mobileRecv1 := readUntilType(t, mobileWS, protocol.TypeOrchestrationChildCompleted)
-	for name, got := range map[string]protocol.Envelope{"parent": parentRecv1, "mobile": mobileRecv1} {
+	for name, got := range map[string]protocol.Envelope{"parent": parentRecv1, "otherDual": otherRecv1, "mobile": mobileRecv1} {
 		p, err := protocol.DecodePayload[protocol.ChildCompletedPayload](got)
 		if err != nil {
 			t.Fatalf("%s decode ChildCompletedPayload: %v", name, err)
@@ -96,8 +99,9 @@ func TestChildCompletedCrossNodeRoutingAndClientFanout(t *testing.T) {
 	writeEnvelope(t, workerWS, evOptIn)
 
 	parentRecv2 := readUntilType(t, parentWS, protocol.TypeOrchestrationChildCompleted)
+	otherRecv2 := readUntilType(t, otherDualWS, protocol.TypeOrchestrationChildCompleted)
 	mobileRecv2 := readUntilType(t, mobileWS, protocol.TypeOrchestrationChildCompleted)
-	for name, got := range map[string]protocol.Envelope{"parent": parentRecv2, "mobile": mobileRecv2} {
+	for name, got := range map[string]protocol.Envelope{"parent": parentRecv2, "otherDual": otherRecv2, "mobile": mobileRecv2} {
 		p, err := protocol.DecodePayload[protocol.ChildCompletedPayload](got)
 		if err != nil {
 			t.Fatalf("%s decode opt-in ChildCompletedPayload: %v", name, err)
@@ -131,6 +135,17 @@ func TestChildCompletedCrossNodeRoutingAndClientFanout(t *testing.T) {
 	parentEcho := readUntilType(t, parentWS, protocol.TypeNodeHeartbeat)
 	if parentEcho.CorrelationID != hbParent.ID {
 		t.Fatalf("parent heartbeat correlationId = %q, want %q", parentEcho.CorrelationID, hbParent.ID)
+	}
+
+	hbOther, _ := protocol.NewEnvelope(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
+		NodeID: "node-desktop-other",
+		Status: "online",
+	})
+	hbOther.NodeID = "node-desktop-other"
+	writeEnvelope(t, otherDualWS, hbOther)
+	otherEcho := readUntilType(t, otherDualWS, protocol.TypeNodeHeartbeat)
+	if otherEcho.CorrelationID != hbOther.ID {
+		t.Fatalf("otherDual heartbeat correlationId = %q, want %q", otherEcho.CorrelationID, hbOther.ID)
 	}
 }
 
