@@ -164,6 +164,7 @@ func shouldRewriteBoundPayload(msgType string) bool {
 // worker envelope. Top-level env.NodeID is always stamped in O(1); nested payload.nodeId
 // and payload.header.nodeId are rewritten only on node-identity control envelopes.
 func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) protocol.Envelope {
+	origEnvNodeID := strings.TrimSpace(env.NodeID)
 	env.NodeID = boundNodeID
 	if len(env.Payload) == 0 || !shouldRewriteBoundPayload(env.Type) {
 		return env
@@ -177,9 +178,16 @@ func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) prot
 		obj["nodeId"] = boundNodeID
 		changed = true
 	}
-	if _, hasSourceNodeID := obj["sourceNodeId"]; hasSourceNodeID {
+	if origSourceRaw, hasSourceNodeID := obj["sourceNodeId"]; hasSourceNodeID {
+		origSource, _ := origSourceRaw.(string)
+		origSource = strings.TrimSpace(firstNonEmpty(origSource, origEnvNodeID))
 		obj["sourceNodeId"] = boundNodeID
 		changed = true
+		if env.Type == protocol.TypeOrchestrationChildCompleted && origSource != "" {
+			if origParent, ok := obj["parentNodeId"].(string); ok && strings.TrimSpace(origParent) == origSource {
+				obj["parentNodeId"] = boundNodeID
+			}
+		}
 	}
 	if header, ok := obj["header"].(map[string]any); ok {
 		if _, hasHeaderNodeID := header["nodeId"]; hasHeaderNodeID {

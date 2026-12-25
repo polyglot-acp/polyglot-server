@@ -771,9 +771,10 @@ func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
 	}
 
 	var (
-		parentNodeID   string
-		parentNodePeer *Peer
-		fanout         []*Peer
+		parentNodeID    string
+		parentNodePeer  *Peer
+		boundParentPeer *Peer
+		fanout          []*Peer
 	)
 
 	h.mu.Lock()
@@ -811,7 +812,14 @@ func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
 	seen := make(map[string]struct{}, len(h.peers))
 	if parentNodePeer != nil && parentNodePeer != peer {
 		seen[parentNodePeer.id] = struct{}{}
-		fanout = append(fanout, parentNodePeer)
+		if parentNodePeer.BoundNodeID() != "" {
+			// Bound workers may run `acpd-core` with an internal `node_id` (e.g. "acpd-local")
+			// distinct from `boundNodeID`. Send them a unicast copy with `parentNodeId == nil`
+			// because Hub already routed authoritatively to this exact bound worker.
+			boundParentPeer = parentNodePeer
+		} else {
+			fanout = append(fanout, parentNodePeer)
+		}
 	}
 	for _, other := range h.peers {
 		if other == nil || other == peer {
@@ -851,5 +859,20 @@ func (h *Hub) handleChildCompleted(peer *Peer, env protocol.Envelope) {
 
 	for _, target := range fanout {
 		target.SendPriority(out)
+	}
+	if boundParentPeer != nil {
+		boundPayload := payload
+		boundPayload.ParentNodeID = nil
+		if boundOut, err := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, boundPayload); err == nil {
+			if env.ID != "" {
+				boundOut.ID = env.ID
+			}
+			if !env.Timestamp.IsZero() {
+				boundOut.Timestamp = env.Timestamp
+			}
+			boundOut.NodeID = sourceNodeID
+			boundOut.CorrelationID = env.CorrelationID
+			boundParentPeer.SendPriority(boundOut)
+		}
 	}
 }
