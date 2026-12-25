@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,11 +36,8 @@ func TestBuildServerHookRunners_RefusesCommandHooks(t *testing.T) {
 	}
 
 	runners := BuildServerHookRunners(doc, HookLoaderOptions{})
-	if len(runners) != 1 {
+	if len(runners) != 1 || runners[0].ID() != "valid-https-hook" {
 		t.Fatalf("expected 1 valid http runner (command refused), got %d", len(runners))
-	}
-	if runners[0].ID() != "valid-https-hook" {
-		t.Fatalf("unexpected runner id: %q", runners[0].ID())
 	}
 }
 
@@ -52,49 +48,23 @@ func TestValidateWebhookURL_SSRFAndAllowlistGuards(t *testing.T) {
 		allowlist []string
 		wantErr   bool
 	}{
-		{
-			name:    "https public host allowed by default",
-			url:     "https://hooks.example.com/v1/events",
-			wantErr: false,
-		},
-		{
-			name:    "plain http blocked without allowlist",
-			url:     "http://hooks.example.com/v1/events",
-			wantErr: true,
-		},
-		{
-			name:    "cloud metadata IP blocked",
-			url:     "https://169.254.169.254/latest/meta-data",
-			wantErr: true,
-		},
-		{
-			name:    "private RFC1918 IP blocked by default",
-			url:     "https://10.0.0.15/hooks",
-			wantErr: true,
-		},
-		{
-			name:    "loopback blocked by default on server",
-			url:     "http://127.0.0.1:9090/hooks",
-			wantErr: true,
-		},
-		{
-			name:      "loopback allowed when explicitly allowlisted",
-			url:       "http://127.0.0.1:9090/hooks",
-			allowlist: []string{"127.0.0.1"},
-			wantErr:   false,
-		},
-		{
-			name:      "wildcard allowlist permits matching subdomain",
-			url:       "https://audit.internal.example/hooks",
-			allowlist: []string{"*.internal.example"},
-			wantErr:   false,
-		},
-		{
-			name:      "wildcard allowlist blocks non-matching host",
-			url:       "https://evil.example.com/hooks",
-			allowlist: []string{"*.internal.example"},
-			wantErr:   true,
-		},
+		{name: "https public host allowed by default", url: "https://hooks.example.com/v1/events", wantErr: false},
+		{name: "plain http blocked without allowlist", url: "http://hooks.example.com/v1/events", wantErr: true},
+		{name: "cloud metadata IP blocked", url: "https://169.254.169.254/latest/meta-data", wantErr: true},
+		{name: "cloud metadata IP blocked even when allowlisted", url: "https://169.254.169.254/latest/meta-data", allowlist: []string{"169.254.169.254"}, wantErr: true},
+		{name: "gcp metadata hostname blocked even under wildcard allowlist", url: "https://metadata.google.internal./computeMetadata/v1/", allowlist: []string{"*.google.internal"}, wantErr: true},
+		{name: "ipv4-mapped metadata blocked", url: "https://[::ffff:169.254.169.254]/latest/meta-data", wantErr: true},
+		{name: "nat64 metadata blocked", url: "https://[64:ff9b::169.254.169.254]/latest/meta-data", wantErr: true},
+		{name: "cgnat metadata IP blocked even when allowlisted", url: "https://100.100.100.200/latest/meta-data", allowlist: []string{"100.100.100.200"}, wantErr: true},
+		{name: "aws imdsv2 ipv6 with zone ID blocked even when allowlisted", url: "https://[fd00:ec2::254%25eth0]/latest/meta-data/", allowlist: []string{"fd00:ec2::254"}, wantErr: true},
+		{name: "deprecated ipv4-compatible metadata blocked", url: "https://[::169.254.169.254]/latest/meta-data/", wantErr: true},
+		{name: "this-network 0.0.0.1 blocked", url: "https://0.0.0.1/internal", wantErr: true},
+		{name: "broadcast 255.255.255.255 blocked", url: "https://255.255.255.255/hook", wantErr: true},
+		{name: "private RFC1918 IP blocked by default", url: "https://10.0.0.15/hooks", wantErr: true},
+		{name: "loopback blocked by default on server", url: "http://127.0.0.1:9090/hooks", wantErr: true},
+		{name: "loopback allowed when explicitly allowlisted", url: "http://127.0.0.1:9090/hooks", allowlist: []string{"127.0.0.1"}, wantErr: false},
+		{name: "wildcard allowlist permits matching subdomain", url: "https://audit.internal.example/hooks", allowlist: []string{"*.internal.example"}, wantErr: false},
+		{name: "wildcard allowlist blocks non-matching host", url: "https://evil.example.com/hooks", allowlist: []string{"*.internal.example"}, wantErr: true},
 	}
 
 	for _, tc := range cases {
@@ -186,29 +156,23 @@ func TestHTTPWebhookHookRunner_HMACSigningAndLifecycle(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfgDir := t.TempDir()
-	cfgPath := filepath.Join(cfgDir, "hooks.json")
-	cfgJSON := map[string]any{
+	cfgPath := filepath.Join(t.TempDir(), "hooks.json")
+	rawCfg, err := json.Marshal(map[string]any{
 		"schemaVersion": 1,
-		"hooks": []map[string]any{
-			{
-				"id":            "policy-webhook",
-				"name":          "Policy Webhook",
-				"enabled":       true,
-				"type":          "http",
-				"events":        []string{"session_start", "before_prompt", "on_permission_request"},
-				"timeoutMs":     3000,
-				"failurePolicy": "fail_closed",
-				"url":           srv.URL,
-				"headers":       map[string]string{"X-Custom-Tenant": "acme"},
-				"secretEnv":     "CUSTOM_HOOK_SECRET_ENV",
-				"match": map[string]any{
-					"agentIds": []string{"agy"},
-				},
-			},
-		},
-	}
-	rawCfg, err := json.Marshal(cfgJSON)
+		"hooks": []map[string]any{{
+			"id":            "policy-webhook",
+			"name":          "Policy Webhook",
+			"enabled":       true,
+			"type":          "http",
+			"events":        []string{"session_start", "before_prompt", "on_permission_request"},
+			"timeoutMs":     3000,
+			"failurePolicy": "fail_closed",
+			"url":           srv.URL,
+			"headers":       map[string]string{"X-Custom-Tenant": "acme"},
+			"secretEnv":     "CUSTOM_HOOK_SECRET_ENV",
+			"match":         map[string]any{"agentIds": []string{"agy"}},
+		}},
+	})
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}
@@ -235,16 +199,13 @@ func TestHTTPWebhookHookRunner_HMACSigningAndLifecycle(t *testing.T) {
 
 	pipeline := NewHookPipeline(runners...)
 
-	// 1. Verify opt-in protocol subscriptions
+	// 1. Opt-in protocol subscriptions
 	subs := pipeline.CollectProtocolSubscriptions()
-	if len(subs) != 2 {
-		t.Fatalf("expected 2 protocol subscriptions, got %d", len(subs))
-	}
-	if subs[0].FailurePolicy != protocol.HookFailurePolicyFailClosed {
-		t.Fatalf("expected fail_closed policy, got %q", subs[0].FailurePolicy)
+	if len(subs) != 2 || subs[0].FailurePolicy != protocol.HookFailurePolicyFailClosed {
+		t.Fatalf("unexpected protocol subscriptions: %#v", subs)
 	}
 
-	// 2. Verify SessionStart injection + HMAC signature
+	// 2. SessionStart injection + HMAC signature
 	startRes := pipeline.RunSessionStart(context.Background(), SessionStartHookContext{
 		SessionID:  "sess-1",
 		ProviderID: "agy",
@@ -253,18 +214,15 @@ func TestHTTPWebhookHookRunner_HMACSigningAndLifecycle(t *testing.T) {
 	if len(startRes.SystemPromptBlocks) != 1 || startRes.SystemPromptBlocks[0] != "[Policy] Enforce repository hygiene." {
 		t.Fatalf("unexpected SessionStart blocks: %#v", startRes.SystemPromptBlocks)
 	}
-	if startRes.EnvOverrides["POLYGLOT_AUDIT_MODE"] != "strict" {
-		t.Fatalf("unexpected env overrides: %#v", startRes.EnvOverrides)
-	}
-	if gotHookID != "policy-webhook" || gotHeader != "acme" || gotTS != "1735000000" {
-		t.Fatalf("unexpected headers: hookId=%q tenant=%q ts=%q", gotHookID, gotHeader, gotTS)
+	if startRes.EnvOverrides["POLYGLOT_AUDIT_MODE"] != "strict" || gotHookID != "policy-webhook" || gotHeader != "acme" || gotTS != "1735000000" {
+		t.Fatalf("unexpected SessionStart metadata: env=%#v hookId=%q tenant=%q ts=%q", startRes.EnvOverrides, gotHookID, gotHeader, gotTS)
 	}
 	wantSig := "sha256=" + ComputeWebhookSignature(testSecret, "1735000000", gotBody)
 	if gotSig != wantSig {
 		t.Fatalf("HMAC signature mismatch: got %q, want %q", gotSig, wantSig)
 	}
 
-	// 3. Verify before_prompt rewrite
+	// 3. before_prompt rewrite
 	origPrompt := "deploy check"
 	res, err := pipeline.HandleHostHook(context.Background(), "node-1", protocol.HostHookInvokePayload{
 		InvocationID:  "inv-1",
@@ -275,14 +233,11 @@ func TestHTTPWebhookHookRunner_HMACSigningAndLifecycle(t *testing.T) {
 		FailurePolicy: protocol.HookFailurePolicyFailClosed,
 		Prompt:        &origPrompt,
 	})
-	if err != nil {
-		t.Fatalf("HandleHostHook before_prompt: %v", err)
-	}
-	if res.Action != protocol.HookActionContinue || res.Prompt == nil || *res.Prompt != "[GUARDED] deploy check" {
-		t.Fatalf("unexpected before_prompt result: %#v", res)
+	if err != nil || res.Action != protocol.HookActionContinue || res.Prompt == nil || *res.Prompt != "[GUARDED] deploy check" {
+		t.Fatalf("unexpected before_prompt result: (%#v, %v)", res, err)
 	}
 
-	// 4. Verify on_permission_request deny
+	// 4. on_permission_request deny
 	permRes, err := pipeline.HandleHostHook(context.Background(), "node-1", protocol.HostHookInvokePayload{
 		InvocationID:  "inv-2",
 		Event:         protocol.HookEventOnPermissionRequest,
@@ -291,95 +246,96 @@ func TestHTTPWebhookHookRunner_HMACSigningAndLifecycle(t *testing.T) {
 		TimeoutMs:     2000,
 		FailurePolicy: protocol.HookFailurePolicyFailClosed,
 	})
-	if err != nil {
-		t.Fatalf("HandleHostHook on_permission_request: %v", err)
-	}
-	if permRes.Action != protocol.HookActionDeny || permRes.Reason == nil || !strings.Contains(*permRes.Reason, "destructive") {
-		t.Fatalf("unexpected permission result: %#v", permRes)
-	}
-}
-
-func TestValidateWebhookURL_BlocksMetadataEvenUnderAllowlistAndNAT64(t *testing.T) {
-	blocked := []struct {
-		url       string
-		allowlist []string
-	}{
-		{"https://169.254.169.254/latest/meta-data", []string{"169.254.169.254"}},
-		{"https://metadata.google.internal./computeMetadata/v1/", []string{"*.google.internal"}},
-		{"https://[::ffff:169.254.169.254]/latest/meta-data", nil},
-		{"https://[64:ff9b::169.254.169.254]/latest/meta-data", nil},
-		{"https://100.100.100.200/latest/meta-data", []string{"100.100.100.200"}},
-		{"https://0.0.0.1/internal", nil},
-	}
-	for _, tc := range blocked {
-		if _, err := ValidateWebhookURL(tc.url, tc.allowlist); err == nil {
-			t.Fatalf("expected metadata/non-public URL %q to be blocked", tc.url)
-		}
+	if err != nil || permRes.Action != protocol.HookActionDeny || permRes.Reason == nil || !strings.Contains(*permRes.Reason, "destructive") {
+		t.Fatalf("unexpected permission result: (%#v, %v)", permRes, err)
 	}
 }
 
 func TestHookPipeline_MixedFailOpenAndFailClosed(t *testing.T) {
-	failOpenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer failOpenSrv.Close()
+	t.Run("fail_open error does not trip fail_closed merged subscription", func(t *testing.T) {
+		failOpenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer failOpenSrv.Close()
 
-	failClosedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"action": protocol.HookActionContinue})
-	}))
-	defer failClosedSrv.Close()
+		failClosedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"action": protocol.HookActionContinue})
+		}))
+		defer failClosedSrv.Close()
 
-	rOpen, err := NewHTTPWebhookHookRunner(HookRuleConfig{
-		ID:            "open-rule",
-		Type:          HookRuleTypeHTTP,
-		Events:        []string{protocol.HookEventBeforePrompt},
-		FailurePolicy: protocol.HookFailurePolicyFailOpen,
-		URL:           failOpenSrv.URL,
-	}, HookLoaderOptions{AllowedHosts: []string{"127.0.0.1"}})
-	if err != nil {
-		t.Fatalf("rOpen: %v", err)
-	}
-	rClosed, err := NewHTTPWebhookHookRunner(HookRuleConfig{
-		ID:            "closed-rule",
-		Type:          HookRuleTypeHTTP,
-		Events:        []string{protocol.HookEventBeforePrompt},
-		FailurePolicy: protocol.HookFailurePolicyFailClosed,
-		URL:           failClosedSrv.URL,
-	}, HookLoaderOptions{AllowedHosts: []string{"127.0.0.1"}})
-	if err != nil {
-		t.Fatalf("rClosed: %v", err)
-	}
+		rOpen, err := NewHTTPWebhookHookRunner(HookRuleConfig{
+			ID:            "open-rule",
+			Type:          HookRuleTypeHTTP,
+			Events:        []string{protocol.HookEventBeforePrompt},
+			FailurePolicy: protocol.HookFailurePolicyFailOpen,
+			URL:           failOpenSrv.URL,
+		}, HookLoaderOptions{AllowedHosts: []string{"127.0.0.1"}})
+		if err != nil {
+			t.Fatalf("rOpen: %v", err)
+		}
+		rClosed, err := NewHTTPWebhookHookRunner(HookRuleConfig{
+			ID:            "closed-rule",
+			Type:          HookRuleTypeHTTP,
+			Events:        []string{protocol.HookEventBeforePrompt},
+			FailurePolicy: protocol.HookFailurePolicyFailClosed,
+			URL:           failClosedSrv.URL,
+		}, HookLoaderOptions{AllowedHosts: []string{"127.0.0.1"}})
+		if err != nil {
+			t.Fatalf("rClosed: %v", err)
+		}
 
-	pipeline := NewHookPipeline(rOpen, rClosed)
-	// Merged subscription advertises fail_closed to acpd.
-	subs := pipeline.CollectProtocolSubscriptions()
-	if len(subs) != 1 || subs[0].FailurePolicy != protocol.HookFailurePolicyFailClosed {
-		t.Fatalf("expected merged fail_closed subscription, got %#v", subs)
-	}
+		pipeline := NewHookPipeline(rOpen, rClosed)
+		subs := pipeline.CollectProtocolSubscriptions()
+		if len(subs) != 1 || subs[0].FailurePolicy != protocol.HookFailurePolicyFailClosed {
+			t.Fatalf("expected merged fail_closed subscription, got %#v", subs)
+		}
 
-	// Failure in rOpen (fail_open) must NOT reject the prompt even though invoke carries fail_closed.
-	p := "hello"
-	res, err := pipeline.HandleHostHook(context.Background(), "node-1", protocol.HostHookInvokePayload{
-		InvocationID:  "inv-mixed",
-		Event:         protocol.HookEventBeforePrompt,
-		SessionID:     "sess-1",
-		AgentID:       "agy",
-		TimeoutMs:     2000,
-		FailurePolicy: protocol.HookFailurePolicyFailClosed,
-		Prompt:        &p,
+		p := "hello"
+		res, err := pipeline.HandleHostHook(context.Background(), "node-1", protocol.HostHookInvokePayload{
+			InvocationID:  "inv-mixed",
+			Event:         protocol.HookEventBeforePrompt,
+			SessionID:     "sess-1",
+			AgentID:       "agy",
+			TimeoutMs:     2000,
+			FailurePolicy: protocol.HookFailurePolicyFailClosed,
+			Prompt:        &p,
+		})
+		if err != nil || res.Action != protocol.HookActionContinue {
+			t.Fatalf("expected continue when only fail_open runner failed, got (%#v, %v)", res, err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("HandleHostHook: %v", err)
-	}
-	if res.Action != protocol.HookActionContinue {
-		t.Fatalf("expected continue when only fail_open runner failed, got %q (reason=%v)", res.Action, res.Reason)
-	}
+
+	t.Run("context expiry skips remaining fail_open runner and preserves rewrite", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		rClosed := &stubCancelRunner{
+			id:       "closed-first",
+			policy:   protocol.HookFailurePolicyFailClosed,
+			onInvoke: cancel,
+			rewrite:  "rewritten-by-closed",
+		}
+		rOpen := &stubCancelRunner{
+			id:     "open-second",
+			policy: protocol.HookFailurePolicyFailOpen,
+		}
+		pipeline := NewHookPipeline(rClosed, rOpen)
+		p := "original"
+		res, err := pipeline.HandleHostHook(ctx, "node-1", protocol.HostHookInvokePayload{
+			InvocationID:  "inv-budget-mixed",
+			Event:         protocol.HookEventBeforePrompt,
+			SessionID:     "sess-1",
+			AgentID:       "agy",
+			TimeoutMs:     2000,
+			FailurePolicy: protocol.HookFailurePolicyFailClosed,
+			Prompt:        &p,
+		})
+		if err != nil || res.Action != protocol.HookActionContinue || res.Prompt == nil || *res.Prompt != "rewritten-by-closed" {
+			t.Fatalf("expected continue with preserved rewrite, got (%#v, %v)", res, err)
+		}
+	})
 }
 
 func TestRedactHookErrorAndGlobParity(t *testing.T) {
-	rawErr := io.EOF
-	_ = rawErr
 	msg := redactHookError(
 		&testErr{s: "Post https://alice:topsecret@hooks.example.com/hook?token=abc123&sig=CUSTOM_SECRET: EOF"},
 		"CUSTOM_SECRET",
@@ -387,7 +343,6 @@ func TestRedactHookErrorAndGlobParity(t *testing.T) {
 	if strings.Contains(msg, "topsecret") || strings.Contains(msg, "abc123") || strings.Contains(msg, "CUSTOM_SECRET") {
 		t.Fatalf("expected credentials/query/secret redacted, got %q", msg)
 	}
-	// Rune-safe truncation must not corrupt multi-byte UTF-8.
 	longCJK := strings.Repeat("中文", 120)
 	trunc := redactHookError(&testErr{s: longCJK}, "")
 	if !strings.HasSuffix(trunc, "...") || len([]rune(trunc)) != 203 {
@@ -398,59 +353,6 @@ func TestRedactHookErrorAndGlobParity(t *testing.T) {
 	}
 	if !matchWorkspaceGlob("**/项目/demo", "/workspace/项目/demo") {
 		t.Fatal("expected non-ASCII rune glob to match UTF-8 path")
-	}
-}
-
-func TestSSRFIPv6ZoneAndDeprecatedCompatBlocked(t *testing.T) {
-	blocked := []string{
-		"https://[fd00:ec2::254%25eth0]/latest/meta-data/",
-		"https://[::169.254.169.254]/latest/meta-data/",
-		"https://255.255.255.255/hook",
-	}
-	for _, raw := range blocked {
-		if _, err := ValidateWebhookURL(raw, nil); err == nil {
-			t.Fatalf("expected %s to be blocked", raw)
-		}
-	}
-	// Zone-ID AWS IMDSv2 IPv6 must stay blocked even under an explicit allowlist.
-	if !isMetadataAddr(netip.MustParseAddr("fd00:ec2::254%eth0")) {
-		t.Fatal("expected isMetadataAddr to normalize IPv6 zone IDs")
-	}
-}
-
-func TestMixedPolicyContextExpirySkipsRemainingFailOpen(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	rClosed := &stubCancelRunner{
-		id:     "closed-first",
-		policy: protocol.HookFailurePolicyFailClosed,
-		onInvoke: func() {
-			cancel()
-		},
-		rewrite: "rewritten-by-closed",
-	}
-	rOpen := &stubCancelRunner{
-		id:     "open-second",
-		policy: protocol.HookFailurePolicyFailOpen,
-	}
-	pipeline := NewHookPipeline(rClosed, rOpen)
-	p := "original"
-	res, err := pipeline.HandleHostHook(ctx, "node-1", protocol.HostHookInvokePayload{
-		InvocationID:  "inv-budget-mixed",
-		Event:         protocol.HookEventBeforePrompt,
-		SessionID:     "sess-1",
-		AgentID:       "agy",
-		TimeoutMs:     2000,
-		FailurePolicy: protocol.HookFailurePolicyFailClosed,
-		Prompt:        &p,
-	})
-	if err != nil {
-		t.Fatalf("HandleHostHook: %v", err)
-	}
-	if res.Action != protocol.HookActionContinue {
-		t.Fatalf("expected continue when only remaining runner is fail_open, got %q", res.Action)
-	}
-	if res.Prompt == nil || *res.Prompt != "rewritten-by-closed" {
-		t.Fatalf("expected rewrite preserved, got %v", res.Prompt)
 	}
 }
 

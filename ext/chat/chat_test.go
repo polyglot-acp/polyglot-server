@@ -107,1044 +107,633 @@ func (f *fakeWorkerRunner) StopWorker(_ context.Context, workerID, reason string
 	return nil
 }
 
-func TestDecideTrackComplianceAndPolicyGuardrails(t *testing.T) {
-	familyPolicy := db.CapabilityPolicy{
-		AllowedProviders: []string{"gemini"},
-		AllowedModels:    []string{"gemini-4-hydrogen", "gemini-3.5-flash-lite"},
-		AllowShell:       false,
-		AllowFileWrite:   false,
-		AllowComputerUse: false,
-	}
-
-	// 1. Official api_key + no OS needs + supported provider -> auto selects direct.
-	dec, err := DecideTrack(DecisionInput{
-		ModePreference: ModeAuto,
-		ProviderID:     "gemini",
-		Model:          "gemini-4-hydrogen",
-		CredentialMode: db.CredentialModeAPIKey,
-		Policy:         familyPolicy,
-		DirectSupports: true,
-	})
-	if err != nil || dec.Track != TrackDirect {
-		t.Fatalf("expected direct track, got dec=%+v err=%v", dec, err)
-	}
-
-	// 2. oauth_home MUST be unconditionally rejected on direct track (ADR 0003 compliance guardrail).
-	if _, err := DecideTrack(DecisionInput{
-		ModePreference: ModeDirect,
-		ProviderID:     "gemini",
-		Model:          "gemini-4-hydrogen",
-		CredentialMode: db.CredentialModeOAuthHome,
-		Policy:         familyPolicy,
-		DirectSupports: true,
-	}); err == nil || !strings.Contains(err.Error(), "oauth_home") {
-		t.Fatalf("expected compliance rejection for oauth_home on direct, got %v", err)
-	}
-
-	// 3. Disallowed model rejected with ErrPolicyForbidden.
-	if _, err := DecideTrack(DecisionInput{
-		ModePreference: ModeDirect,
-		ProviderID:     "gemini",
-		Model:          "gemini-4-carbon",
-		CredentialMode: db.CredentialModeAPIKey,
-		Policy:         familyPolicy,
-		DirectSupports: true,
-	}); err == nil {
-		t.Fatalf("expected disallowed model to be rejected")
-	}
-
-	// 4. Restricted M profile cannot escalate to shell on worker upgrade.
-	if _, err := DecideTrack(DecisionInput{
-		ModePreference: ModeWorker,
-		ProviderID:     "gemini",
-		Model:          "gemini-4-hydrogen",
-		CredentialMode: db.CredentialModeAPIKey,
-		Policy:         familyPolicy,
-		Requirements:   CapabilityRequirements{NeedShell: true},
-		DirectSupports: true,
-		WorkerEnabled:  true,
-	}); err == nil {
-		t.Fatalf("expected shell escalation to be forbidden")
-	}
-
-	// 5. Developer profile needing shell routes to worker in auto mode.
-	devPolicy := db.CapabilityPolicy{AllowShell: true, AllowFileWrite: true, AllowNetwork: true}
-	dec2, err := DecideTrack(DecisionInput{
-		ModePreference: ModeAuto,
-		ProviderID:     "gemini",
-		Model:          "gemini-4-hydrogen",
-		CredentialMode: db.CredentialModeAPIKey,
-		Policy:         devPolicy,
-		Requirements:   CapabilityRequirements{NeedShell: true},
-		DirectSupports: true,
-		WorkerEnabled:  true,
-	})
-	if err != nil || dec2.Track != TrackWorker {
-		t.Fatalf("expected worker track for shell request, got dec=%+v err=%v", dec2, err)
-	}
+func (f *fakeWorkerRunner) stoppedIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.stopped...)
 }
 
-func TestDirectGeminiTurnUpgradeToWorkerHydrateAndDowngrade(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 12, 13, 15, 30, 0, 0, time.UTC)
+type chatTestEnv struct {
+	t         *testing.T
+	ctx       context.Context
+	now       time.Time
+	sqlStore  *db.SQLiteStore
+	authStore *auth.Store
+	hub       *hub.Hub
+	creds     *fakeCredentialResolver
+	profile   db.ProfileRecord
+	srv       *httptest.Server
+	wsURL     string
+}
 
-	sqlStore, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
+func newChatTestEnv(t *testing.T, dbPath, profileID, apiKey, geminiBaseURL string, policy db.CapabilityPolicy) *chatTestEnv {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	sqlStore, err := db.OpenSQLite(ctx, dbPath, db.SQLiteOptions{})
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
-	defer func() { _ = sqlStore.Close() }()
+	t.Cleanup(func() { _ = sqlStore.Close() })
 
 	authStore, err := auth.OpenWithBackend(sqlStore)
 	if err != nil {
 		t.Fatalf("OpenWithBackend: %v", err)
 	}
 	h := hub.New()
-	defer h.Close()
+	t.Cleanup(h.Close)
 
-	// Mock official Gemini SSE endpoint.
-	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("x-goog-api-key") != "AIza-family-key-123" {
-			http.Error(w, "invalid api key", http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"Hydrogen "}]}}]}`)
-		_, _ = fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"ready!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3,"totalTokenCount":11}}`)
-	}))
-	defer geminiSrv.Close()
-
-	// Seed SA profile in Core DB + inject fake CredentialResolver (zero ext/credentials import!).
 	prof := db.ProfileRecord{
-		ID:        "prof_home",
-		UserID:    db.DefaultAdminUserID,
-		Name:      "Home Gemini",
-		IsDefault: true,
-		CapabilityPolicy: db.CapabilityPolicy{
-			AllowedProviders: []string{"gemini"},
-			AllowedModels:    []string{"gemini-4-hydrogen"},
-			AllowShell:       true,
-			AllowFileWrite:   true,
-			AllowNetwork:     true,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:               profileID,
+		UserID:           db.DefaultAdminUserID,
+		Name:             "Test Profile",
+		IsDefault:        true,
+		CapabilityPolicy: policy,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 	if err := sqlStore.UpsertProfile(ctx, prof); err != nil {
 		t.Fatalf("UpsertProfile: %v", err)
 	}
 
-	credsFake := &fakeCredentialResolver{
+	creds := &fakeCredentialResolver{
 		entries: []fakeCredEntry{{
 			binding: CredentialBinding{
-				ID:         "cred_gemini",
+				ID:         "cred_" + profileID,
 				ProfileID:  prof.ID,
 				ProviderID: "gemini",
 				Mode:       db.CredentialModeAPIKey,
-				BaseURL:    geminiSrv.URL,
-				Ref:        "profiles/prof_home/credentials/gemini",
+				BaseURL:    geminiBaseURL,
+				Ref:        "profiles/" + profileID + "/credentials/gemini",
 			},
-			apiKey: "AIza-family-key-123",
+			apiKey: apiKey,
 		}},
 	}
 
-	var hydrateMu sync.Mutex
-	var hydratedEnv *protocol.Envelope
-	hydrateDone := make(chan struct{}, 1)
-
-	var srvURL string
-	_, workerToken, err := authStore.MintWorkerToken(auth.WorkerTokenOptions{
-		UserID: db.DefaultAdminUserID,
-		NodeID: "worker-upgrade-1",
-	})
-	if err != nil {
-		t.Fatalf("MintWorkerToken: %v", err)
+	return &chatTestEnv{
+		t:         t,
+		ctx:       ctx,
+		now:       now,
+		sqlStore:  sqlStore,
+		authStore: authStore,
+		hub:       h,
+		creds:     creds,
+		profile:   prof,
 	}
-
-	workerFake := &fakeWorkerRunner{
-		enabled: true,
-		ensure: func(ctx context.Context, in WorkerEnsureInput) (WorkerLease, error) {
-			// Simulate worker node registering on Hub WS with its ephemeral worker token.
-			wsURL := "ws" + strings.TrimPrefix(srvURL, "http") + "/v1/ws"
-			dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			ws, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-				HTTPHeader: http.Header{"Authorization": []string{"Bearer " + workerToken}},
-			})
-			if err != nil {
-				return WorkerLease{}, err
-			}
-			t.Cleanup(func() { _ = ws.CloseNow() })
-
-			reg, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
-				NodeID: "worker-upgrade-1",
-				Name:   "Upgraded Worker",
-			})
-			rawReg, _ := json.Marshal(reg)
-			_ = ws.Write(dialCtx, websocket.MessageText, rawReg)
-
-			go func() {
-				for {
-					_, msg, err := ws.Read(context.Background())
-					if err != nil {
-						return
-					}
-					var env protocol.Envelope
-					if json.Unmarshal(msg, &env) == nil && env.Type == protocol.TypeSessionHydrate {
-						hydrateMu.Lock()
-						cp := env
-						hydratedEnv = &cp
-						hydrateMu.Unlock()
-						select {
-						case hydrateDone <- struct{}{}:
-						default:
-						}
-					}
-				}
-			}()
-
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				if _, online := h.FindNode("worker-upgrade-1"); online {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			return WorkerLease{WorkerID: "wrk_upgrade_1", NodeID: "worker-upgrade-1"}, nil
-		},
-	}
-
-	reg := direct.NewDefaultRegistry(geminiSrv.Client())
-	chatMgr, err := NewManager(Deps{
-		SQLDB:   sqlStore.SQLDB(),
-		Creds:   credsFake,
-		Direct:  reg,
-		Workers: workerFake,
-		Hub:     h,
-	})
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-
-	mux := http.NewServeMux()
-	NewHandler(chatMgr, authStore).RegisterRoutes(mux, auth.RequireBearer(authStore))
-	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeWS)))
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	srvURL = srv.URL
-
-	// Mint SA device Bearer token.
-	code, err := authStore.GeneratePairingCodeForUser(5*time.Minute, "test", db.DefaultAdminUserID)
-	if err != nil {
-		t.Fatalf("GeneratePairingCodeForUser: %v", err)
-	}
-	_, saToken, err := authStore.RedeemPairingCode(code.Code, "SA Web", auth.RoleClient)
-	if err != nil {
-		t.Fatalf("RedeemPairingCode: %v", err)
-	}
-
-	// 1. Create cloud session in mode=auto -> automatically chooses sandbox-free "direct" track.
-	createReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/cloud-sessions",
-		strings.NewReader(`{"profileId":"prof_home","title":"Family Chat","mode":"auto","providerId":"gemini","enableGoogleSearch":true}`))
-	createReq.Header.Set("Authorization", "Bearer "+saToken)
-	createResp, err := http.DefaultClient.Do(createReq)
-	if err != nil {
-		t.Fatalf("POST /v1/cloud-sessions: %v", err)
-	}
-	var createOut struct {
-		OK      bool          `json:"ok"`
-		Session SessionRecord `json:"session"`
-	}
-	_ = json.NewDecoder(createResp.Body).Decode(&createOut)
-	_ = createResp.Body.Close()
-	if createResp.StatusCode != http.StatusCreated || createOut.Session.Track != TrackDirect || createOut.Session.Model != direct.DefaultGeminiModel {
-		t.Fatalf("create session failed: status=%d out=%+v", createResp.StatusCode, createOut)
-	}
-
-	// 2. Execute direct turn with Accept: text/event-stream SSE.
-	turnReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/cloud-sessions/"+createOut.Session.ID+"/turns",
-		strings.NewReader(`{"prompt":"Hello Hydrogen!"}`))
-	turnReq.Header.Set("Authorization", "Bearer "+saToken)
-	turnReq.Header.Set("Accept", "text/event-stream")
-	turnResp, err := http.DefaultClient.Do(turnReq)
-	if err != nil {
-		t.Fatalf("POST turn SSE: %v", err)
-	}
-	sseBytes, _ := io.ReadAll(turnResp.Body)
-	_ = turnResp.Body.Close()
-	sseText := string(sseBytes)
-	if turnResp.StatusCode != http.StatusOK || !strings.Contains(sseText, "event: delta") || !strings.Contains(sseText, "Hydrogen ready!") || !strings.Contains(sseText, "event: done") {
-		t.Fatalf("unexpected SSE output (status=%d): %s", turnResp.StatusCode, sseText)
-	}
-
-	// 3. Upgrade session direct -> worker; verify session.hydrate carried history + GEMINI_API_KEY.
-	switchReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/cloud-sessions/"+createOut.Session.ID+"/switch",
-		strings.NewReader(`{"targetTrack":"worker","workspacePath":"/workspace","requirements":{"needShell":true}}`))
-	switchReq.Header.Set("Authorization", "Bearer "+saToken)
-	switchResp, err := http.DefaultClient.Do(switchReq)
-	if err != nil {
-		t.Fatalf("POST switch to worker: %v", err)
-	}
-	var switchOut struct {
-		OK      bool          `json:"ok"`
-		Session SessionRecord `json:"session"`
-	}
-	_ = json.NewDecoder(switchResp.Body).Decode(&switchOut)
-	_ = switchResp.Body.Close()
-	if switchResp.StatusCode != http.StatusOK || switchOut.Session.Track != TrackWorker || switchOut.Session.UpgradedFrom != TrackDirect || switchOut.Session.WorkerID != "wrk_upgrade_1" || !switchOut.Session.Hydrated {
-		t.Fatalf("switch to worker failed: status=%d out=%+v", switchResp.StatusCode, switchOut)
-	}
-	if len(switchOut.Session.Transcript) != 2 {
-		t.Fatalf("expected 2 transcript messages preserved on upgrade, got %d", len(switchOut.Session.Transcript))
-	}
-
-	select {
-	case <-hydrateDone:
-		hydrateMu.Lock()
-		rawPayload := string(hydratedEnv.Payload)
-		hydrateMu.Unlock()
-		if !strings.Contains(rawPayload, "Hello Hydrogen!") || !strings.Contains(rawPayload, "AIza-family-key-123") {
-			t.Fatalf("hydrate payload missing transcript or envOverrides: %s", rawPayload)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for session.hydrate on worker")
-	}
-
-	// Calling direct turn while on worker track must return 409 Conflict (ErrTrackMismatch).
-	mismatchReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/cloud-sessions/"+createOut.Session.ID+"/turns",
-		strings.NewReader(`{"prompt":"Should fail on worker track"}`))
-	mismatchReq.Header.Set("Authorization", "Bearer "+saToken)
-	mismatchResp, err := http.DefaultClient.Do(mismatchReq)
-	if err != nil {
-		t.Fatalf("mismatch turn: %v", err)
-	}
-	_ = mismatchResp.Body.Close()
-	if mismatchResp.StatusCode != http.StatusConflict {
-		t.Fatalf("direct turn on worker session status = %d, want 409", mismatchResp.StatusCode)
-	}
-
-	// 4. Downgrade worker -> direct: must stop the worker immediately and keep transcript intact.
-	downReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/cloud-sessions/"+createOut.Session.ID+"/switch",
-		strings.NewReader(`{"targetTrack":"direct"}`))
-	downReq.Header.Set("Authorization", "Bearer "+saToken)
-	downResp, err := http.DefaultClient.Do(downReq)
-	if err != nil {
-		t.Fatalf("POST downgrade to direct: %v", err)
-	}
-	var downOut struct {
-		OK      bool          `json:"ok"`
-		Session SessionRecord `json:"session"`
-	}
-	_ = json.NewDecoder(downResp.Body).Decode(&downOut)
-	_ = downResp.Body.Close()
-	if downResp.StatusCode != http.StatusOK || downOut.Session.Track != TrackDirect || downOut.Session.WorkerID != "" || downOut.Session.UpgradedFrom != TrackWorker {
-		t.Fatalf("downgrade to direct failed: status=%d out=%+v", downResp.StatusCode, downOut)
-	}
-	workerFake.mu.Lock()
-	if len(workerFake.stopped) != 1 || workerFake.stopped[0] != "wrk_upgrade_1" {
-		t.Fatalf("expected wrk_upgrade_1 stopped on downgrade, got %+v", workerFake.stopped)
-	}
-	workerFake.mu.Unlock()
 }
 
-func TestDirectToC2CDesktopHandoffDeliversSessionHydrate(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC)
-
-	sqlStore, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
-	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
-	}
-	defer func() { _ = sqlStore.Close() }()
-
-	authStore, err := auth.OpenWithBackend(sqlStore)
-	if err != nil {
-		t.Fatalf("OpenWithBackend: %v", err)
-	}
-	h := hub.New()
-	defer h.Close()
-
-	prof := db.ProfileRecord{
-		ID:        "prof_c2c",
-		UserID:    db.DefaultAdminUserID,
-		Name:      "Default",
-		IsDefault: true,
-		CapabilityPolicy: db.CapabilityPolicy{
-			AllowShell:     true,
-			AllowFileWrite: true,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	_ = sqlStore.UpsertProfile(ctx, prof)
-
-	credsFake := &fakeCredentialResolver{
-		entries: []fakeCredEntry{{
-			binding: CredentialBinding{
-				ID:         "cred_c2c",
-				ProfileID:  prof.ID,
-				ProviderID: "gemini",
-				Mode:       db.CredentialModeAPIKey,
-				Ref:        "profiles/prof_c2c/credentials/gemini",
-			},
-			apiKey: "AIza-desktop-key",
-		}},
-	}
-
-	chatMgr, err := NewManager(Deps{
-		SQLDB:  sqlStore.SQLDB(),
-		Creds:  credsFake,
-		Direct: direct.NewDefaultRegistry(nil),
-		Hub:    h,
-	})
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-
+func (e *chatTestEnv) startServer(mgr *Manager) {
+	e.t.Helper()
 	mux := http.NewServeMux()
-	NewHandler(chatMgr, authStore).RegisterRoutes(mux, auth.RequireBearer(authStore))
-	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeWS)))
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
+	if mgr != nil {
+		NewHandler(mgr, e.authStore).RegisterRoutes(mux, auth.RequireBearer(e.authStore))
+	}
+	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(e.authStore)(http.HandlerFunc(e.hub.ServeWS)))
+	e.srv = httptest.NewServer(mux)
+	e.wsURL = "ws" + strings.TrimPrefix(e.srv.URL, "http") + "/v1/ws"
+	e.t.Cleanup(e.srv.Close)
+}
 
-	code, _ := authStore.GeneratePairingCodeForUser(5*time.Minute, "desktop", db.DefaultAdminUserID)
-	_, devToken, _ := authStore.RedeemPairingCode(code.Code, "My Desktop", auth.RoleDual)
+func (e *chatTestEnv) mintClientToken(deviceName, role string) string {
+	e.t.Helper()
+	code, err := e.authStore.GeneratePairingCodeForUser(5*time.Minute, "test", db.DefaultAdminUserID)
+	if err != nil {
+		e.t.Fatalf("GeneratePairingCodeForUser: %v", err)
+	}
+	_, tok, err := e.authStore.RedeemPairingCode(code.Code, deviceName, role)
+	if err != nil {
+		e.t.Fatalf("RedeemPairingCode: %v", err)
+	}
+	return tok
+}
 
-	// Connect an online C2C Desktop Node to Hub /v1/ws.
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
-	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+// dialAndRegisterNode connects a real WebSocket node and blocks deterministically on the Hub's
+// node.register ack envelope (zero time.Sleep polling).
+func (e *chatTestEnv) dialAndRegisterNode(nodeID, bearerToken string) *websocket.Conn {
+	e.t.Helper()
+	if bearerToken == "" {
+		_, tok, err := e.authStore.MintWorkerToken(auth.WorkerTokenOptions{
+			UserID: db.DefaultAdminUserID,
+			NodeID: nodeID,
+		})
+		if err != nil {
+			e.t.Fatalf("MintWorkerToken(%s): %v", nodeID, err)
+		}
+		bearerToken = tok
+	}
+
+	dialCtx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + devToken}},
+	ws, _, err := websocket.Dial(dialCtx, e.wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + bearerToken}},
 	})
 	if err != nil {
-		t.Fatalf("dial desktop node: %v", err)
+		e.t.Fatalf("dial %s: %v", nodeID, err)
 	}
-	defer func() { _ = ws.CloseNow() }()
+	e.t.Cleanup(func() { _ = ws.CloseNow() })
 
-	reg, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
-		NodeID: "desktop-home-1",
-		Name:   "Home PC",
-	})
-	rawReg, _ := json.Marshal(reg)
-	_ = ws.Write(dialCtx, websocket.MessageText, rawReg)
-
-	// Wait for node registration.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, online := h.FindNode("desktop-home-1"); online {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	// Create a direct session, seed a message in its transcript, and hand it off to desktop-home-1.
-	sess, err := chatMgr.CreateSession(ctx, CreateSessionInput{
-		UserID:          db.DefaultAdminUserID,
-		ProfileID:       prof.ID,
-		Title:           "Hand Me Off",
-		ModePreference:  ModeDirect,
-		ProviderID:      "gemini",
-		EffectivePolicy: prof.CapabilityPolicy,
-	})
-	if err != nil {
-		t.Fatalf("CreateSession: %v", err)
-	}
-	chatMgr.mu.Lock()
-	chatMgr.sessions[sess.ID].Transcript = []direct.Message{
-		{Role: "user", Text: "Draft a Rust CLI"},
-		{Role: "assistant", Text: "Sure, here is the plan."},
-	}
-	chatMgr.mu.Unlock()
-
-	hydrateCh := make(chan protocol.Envelope, 1)
-	go func() {
-		for {
-			_, msg, err := ws.Read(dialCtx)
-			if err != nil {
-				return
-			}
-			var env protocol.Envelope
-			if json.Unmarshal(msg, &env) == nil && env.Type == protocol.TypeSessionHydrate {
-				hydrateCh <- env
-				return
-			}
-		}
-	}()
-
-	switched, err := chatMgr.SwitchTrack(ctx, SwitchTrackInput{
-		SessionID:       sess.ID,
-		TargetTrack:     TrackC2C,
-		TargetNodeID:    "desktop-home-1",
-		WorkspacePath:   "/Users/dev/polyglot",
-		EffectivePolicy: prof.CapabilityPolicy,
-	})
-	if err != nil {
-		t.Fatalf("SwitchTrack to c2c: %v", err)
-	}
-	if switched.Track != TrackC2C || !switched.Hydrated || switched.NodeID != "desktop-home-1" {
-		t.Fatalf("unexpected c2c switched session: %+v", switched)
-	}
-
-	select {
-	case env := <-hydrateCh:
-		payloadStr := string(env.Payload)
-		if !strings.Contains(payloadStr, "Draft a Rust CLI") || !strings.Contains(payloadStr, "GEMINI_API_KEY") || !strings.Contains(payloadStr, "/Users/dev/polyglot") || !strings.Contains(payloadStr, `"entries"`) {
-			t.Fatalf("unexpected hydrate payload: %s", payloadStr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for session.hydrate envelope on C2C Desktop Node")
-	}
-}
-
-func TestCreateWorkerSessionHydratesWithCanonicalAgentAndWorkspace(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 12, 19, 17, 30, 0, 0, time.UTC)
-
-	sqlStore, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
-	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
-	}
-	defer func() { _ = sqlStore.Close() }()
-
-	authStore, err := auth.OpenWithBackend(sqlStore)
-	if err != nil {
-		t.Fatalf("OpenWithBackend: %v", err)
-	}
-	h := hub.New()
-	defer h.Close()
-
-	prof := db.ProfileRecord{
-		ID:        "prof_worker_create",
-		UserID:    db.DefaultAdminUserID,
-		Name:      "Worker Direct Profile",
-		IsDefault: true,
-		CapabilityPolicy: db.CapabilityPolicy{
-			AllowShell:     true,
-			AllowFileWrite: true,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	_ = sqlStore.UpsertProfile(ctx, prof)
-
-	credsFake := &fakeCredentialResolver{
-		entries: []fakeCredEntry{{
-			binding: CredentialBinding{
-				ID:         "cred_worker_gemini",
-				ProfileID:  prof.ID,
-				ProviderID: "gemini",
-				Mode:       db.CredentialModeAPIKey,
-				Ref:        "profiles/prof_worker_create/credentials/gemini",
-			},
-			apiKey: "AIza-sandbox-key-999",
-		}},
-	}
-
-	mux := http.NewServeMux()
-	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeWS)))
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	_, workerToken, err := authStore.MintWorkerToken(auth.WorkerTokenOptions{
-		UserID: db.DefaultAdminUserID,
-		NodeID: "worker-create-1",
-	})
-	if err != nil {
-		t.Fatalf("MintWorkerToken: %v", err)
-	}
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
-	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer dialCancel()
-	ws, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + workerToken}},
-	})
-	if err != nil {
-		t.Fatalf("dial worker ws: %v", err)
-	}
-	defer func() { _ = ws.CloseNow() }()
-
-	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
-		NodeID:          "worker-create-1",
-		Name:            "Polyglot Cloud Sandbox",
+	regEnv, err := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+		NodeID:          nodeID,
+		Name:            nodeID,
 		Kind:            "acpd_daemon",
 		Platform:        "linux",
 		AppVersion:      "0.1.0",
 		ProtocolVersion: protocol.ProtocolVersion,
 	})
+	if err != nil {
+		e.t.Fatalf("new node.register: %v", err)
+	}
 	rawReg, _ := json.Marshal(regEnv)
 	if err := ws.Write(dialCtx, websocket.MessageText, rawReg); err != nil {
-		t.Fatalf("write node.register: %v", err)
+		e.t.Fatalf("write node.register(%s): %v", nodeID, err)
 	}
-	for i := 0; i < 40; i++ {
-		if _, ok := h.FindNode("worker-create-1"); ok {
-			break
+	for {
+		_, msg, err := ws.Read(dialCtx)
+		if err != nil {
+			e.t.Fatalf("wait register ack(%s): %v", nodeID, err)
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
-
-	hydrateCh := make(chan protocol.Envelope, 1)
-	go func() {
-		for {
-			_, msg, err := ws.Read(dialCtx)
-			if err != nil {
-				return
-			}
-			var env protocol.Envelope
-			if json.Unmarshal(msg, &env) == nil && env.Type == protocol.TypeSessionHydrate {
-				hydrateCh <- env
-				return
-			}
+		var env protocol.Envelope
+		if json.Unmarshal(msg, &env) == nil && env.Type == protocol.TypeAck && env.CorrelationID == regEnv.ID {
+			return ws
 		}
-	}()
-
-	workerFake := &fakeWorkerRunner{
-		enabled: true,
-		ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
-			return WorkerLease{
-				WorkerID: "wrk_create_1",
-				NodeID:   "worker-create-1",
-			}, nil
-		},
-	}
-
-	chatMgr, err := NewManager(Deps{
-		SQLDB:   sqlStore.SQLDB(),
-		Creds:   credsFake,
-		Direct:  direct.NewDefaultRegistry(nil),
-		Workers: workerFake,
-		Hub:     h,
-		Now:     func() time.Time { return now },
-	})
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-
-	sess, err := chatMgr.CreateSession(ctx, CreateSessionInput{
-		UserID:          db.DefaultAdminUserID,
-		ProfileID:       prof.ID,
-		Title:           "Sandbox Direct Create",
-		ModePreference:  ModeWorker,
-		ProviderID:      "google",
-		EffectivePolicy: prof.CapabilityPolicy,
-	})
-	if err != nil {
-		t.Fatalf("CreateSession(worker): %v", err)
-	}
-	if sess.Track != TrackWorker || !sess.Hydrated || sess.NodeID != "worker-create-1" {
-		t.Fatalf("unexpected worker session: %+v", sess)
-	}
-
-	select {
-	case env := <-hydrateCh:
-		var payload struct {
-			SessionID     string            `json:"sessionId"`
-			AgentID       string            `json:"agentId"`
-			WorkspacePath string            `json:"workspacePath"`
-			Entries       []json.RawMessage `json:"entries"`
-			EnvOverrides  map[string]string `json:"envOverrides"`
-		}
-		if err := json.Unmarshal(env.Payload, &payload); err != nil {
-			t.Fatalf("unmarshal hydrate payload: %v", err)
-		}
-		if payload.SessionID != sess.ID || payload.AgentID != "gemini" || payload.WorkspacePath != "/workspace" || payload.EnvOverrides["GEMINI_API_KEY"] != "AIza-sandbox-key-999" {
-			t.Fatalf("unexpected hydrate payload: %+v", payload)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for session.hydrate on newly created worker")
 	}
 }
 
-func TestSwitchTrackWorkerToDirectSyncsCanonicalEntries(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-
-	sqlStore, err := db.OpenSQLite(ctx, filepath.Join(t.TempDir(), "polyglot.db"), db.SQLiteOptions{})
+func (e *chatTestEnv) doJSON(method, path, token, body string) (*http.Response, []byte) {
+	e.t.Helper()
+	req, err := http.NewRequest(method, e.srv.URL+path, strings.NewReader(body))
 	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
+		e.t.Fatalf("NewRequest: %v", err)
 	}
-	defer func() { _ = sqlStore.Close() }()
-
-	authStore, err := auth.OpenWithBackend(sqlStore)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("OpenWithBackend: %v", err)
+		e.t.Fatalf("%s %s: %v", method, path, err)
 	}
-	h := hub.New()
-	defer h.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp, raw
+}
 
-	prof := db.ProfileRecord{
-		ID:        "prof_worker_return",
-		UserID:    db.DefaultAdminUserID,
-		Name:      "Worker Return Profile",
-		IsDefault: true,
-		CapabilityPolicy: db.CapabilityPolicy{
-			AllowShell:     true,
-			AllowFileWrite: true,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
+func TestDecideTrackComplianceAndPolicyGuardrails(t *testing.T) {
+	familyPolicy := db.CapabilityPolicy{
+		AllowedProviders: []string{"gemini"},
+		AllowedModels:    []string{"gemini-4-hydrogen", "gemini-3.5-flash-lite"},
 	}
-	_ = sqlStore.UpsertProfile(ctx, prof)
+	devPolicy := db.CapabilityPolicy{AllowShell: true, AllowFileWrite: true, AllowNetwork: true}
 
-	credsFake := &fakeCredentialResolver{
-		entries: []fakeCredEntry{{
-			binding: CredentialBinding{
-				ID:         "cred_return_gemini",
-				ProfileID:  prof.ID,
-				ProviderID: "gemini",
-				Mode:       db.CredentialModeAPIKey,
-				Ref:        "profiles/prof_worker_return/credentials/gemini",
+	cases := []struct {
+		name      string
+		in        DecisionInput
+		wantTrack string
+		wantErr   string
+	}{
+		{
+			name: "api_key auto without OS needs selects direct",
+			in: DecisionInput{
+				ModePreference: ModeAuto,
+				ProviderID:     "gemini",
+				Model:          "gemini-4-hydrogen",
+				CredentialMode: db.CredentialModeAPIKey,
+				Policy:         familyPolicy,
+				DirectSupports: true,
 			},
-			apiKey: "AIza-return-key-123",
-		}},
+			wantTrack: TrackDirect,
+		},
+		{
+			name: "oauth_home rejected on direct track",
+			in: DecisionInput{
+				ModePreference: ModeDirect,
+				ProviderID:     "gemini",
+				Model:          "gemini-4-hydrogen",
+				CredentialMode: db.CredentialModeOAuthHome,
+				Policy:         familyPolicy,
+				DirectSupports: true,
+			},
+			wantErr: "oauth_home",
+		},
+		{
+			name: "disallowed model rejected",
+			in: DecisionInput{
+				ModePreference: ModeDirect,
+				ProviderID:     "gemini",
+				Model:          "gemini-4-carbon",
+				CredentialMode: db.CredentialModeAPIKey,
+				Policy:         familyPolicy,
+				DirectSupports: true,
+			},
+			wantErr: ErrPolicyForbidden.Error(),
+		},
+		{
+			name: "restricted profile cannot escalate to shell on worker",
+			in: DecisionInput{
+				ModePreference: ModeWorker,
+				ProviderID:     "gemini",
+				Model:          "gemini-4-hydrogen",
+				CredentialMode: db.CredentialModeAPIKey,
+				Policy:         familyPolicy,
+				Requirements:   CapabilityRequirements{NeedShell: true},
+				DirectSupports: true,
+				WorkerEnabled:  true,
+			},
+			wantErr: ErrPolicyForbidden.Error(),
+		},
+		{
+			name: "developer profile needing shell routes to worker in auto mode",
+			in: DecisionInput{
+				ModePreference: ModeAuto,
+				ProviderID:     "gemini",
+				Model:          "gemini-4-hydrogen",
+				CredentialMode: db.CredentialModeAPIKey,
+				Policy:         devPolicy,
+				Requirements:   CapabilityRequirements{NeedShell: true},
+				DirectSupports: true,
+				WorkerEnabled:  true,
+			},
+			wantTrack: TrackWorker,
+		},
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeWS)))
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec, err := DecideTrack(tc.in)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("DecideTrack error = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || dec.Track != tc.wantTrack {
+				t.Fatalf("DecideTrack = (%+v, %v), want track %q", dec, err, tc.wantTrack)
+			}
+		})
+	}
+}
 
-	_, workerToken, err := authStore.MintWorkerToken(auth.WorkerTokenOptions{
-		UserID: db.DefaultAdminUserID,
-		NodeID: "worker-return-1",
-	})
-	if err != nil {
-		t.Fatalf("MintWorkerToken: %v", err)
+// TestDirectWorkerDirectRoundTripContinuityAndPersistence verifies the full symmetric lifecycle:
+// Direct SSE Turn 1 -> Upgrade to Worker (typed session.hydrate) -> 409 guard ->
+// Worker snapshot pull BEFORE StopWorker (dedup + mainline-only filtering + IsStreaming normalization) ->
+// Downgrade to Direct -> SQLite reload -> Follow-up Direct Turn 2 actually receives BOTH pre-upgrade
+// direct turns and synced worker turns (excluding detached & side-branch entries).
+func TestDirectWorkerDirectRoundTripContinuityAndPersistence(t *testing.T) {
+	type geminiTurnReq struct {
+		Contents []struct {
+			Role  string `json:"role"`
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"contents"`
 	}
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
-	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer dialCancel()
-	ws, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + workerToken}},
-	})
-	if err != nil {
-		t.Fatalf("dial worker ws: %v", err)
-	}
-	defer func() { _ = ws.CloseNow() }()
 
-	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
-		NodeID:          "worker-return-1",
-		Name:            "Polyglot Cloud Sandbox",
-		Kind:            "acpd_daemon",
-		Platform:        "linux",
-		AppVersion:      "0.1.0",
-		ProtocolVersion: protocol.ProtocolVersion,
-	})
-	rawReg, _ := json.Marshal(regEnv)
-	if err := ws.Write(dialCtx, websocket.MessageText, rawReg); err != nil {
-		t.Fatalf("write node.register: %v", err)
-	}
-	for i := 0; i < 40; i++ {
-		if _, ok := h.FindNode("worker-return-1"); ok {
-			break
+	var reqMu sync.Mutex
+	var capturedRequests []geminiTurnReq
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") != "CUSTOM_API_KEY" {
+			http.Error(w, "invalid api key", http.StatusUnauthorized)
+			return
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		var body geminiTurnReq
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		reqMu.Lock()
+		turnNo := len(capturedRequests) + 1
+		capturedRequests = append(capturedRequests, body)
+		reqMu.Unlock()
 
-	// Track ordering: snapshot pull must happen BEFORE StopWorker is invoked.
-	var order []string
-	var orderMu sync.Mutex
+		w.Header().Set("Content-Type", "text/event-stream")
+		if turnNo == 1 {
+			_, _ = fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"Hydrogen "}]}}]}`)
+			_, _ = fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"ready!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3,"totalTokenCount":11}}`)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"Verified sandbox continuity."}]},"finishReason":"STOP"}]}`)
+	}))
+	defer geminiSrv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "polyglot.db")
+	policy := db.CapabilityPolicy{
+		AllowedProviders: []string{"gemini"},
+		AllowedModels:    []string{"gemini-4-hydrogen"},
+		AllowShell:       true,
+		AllowFileWrite:   true,
+		AllowNetwork:     true,
+	}
+	env := newChatTestEnv(t, dbPath, "prof_roundtrip", "CUSTOM_API_KEY", geminiSrv.URL, policy)
+
+	var (
+		orderMu     sync.Mutex
+		order       []string
+		sessionIDMu sync.Mutex
+		sessionID   string
+	)
 	recordOrder := func(step string) {
 		orderMu.Lock()
 		order = append(order, step)
 		orderMu.Unlock()
 	}
 
-	var createdSessionID string
-	go func() {
-		for {
-			_, msg, err := ws.Read(dialCtx)
-			if err != nil {
-				return
-			}
-			var env protocol.Envelope
-			if json.Unmarshal(msg, &env) != nil {
-				continue
-			}
-			if env.Type == protocol.TypeSessionSubscribe {
-				recordOrder("snapshot_fetched")
-				streamingTrue := true
-				sideBranchID := "br_side_1"
-				snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
-					"header": map[string]any{
-						"id":     createdSessionID,
-						"nodeId": "worker-return-1",
-					},
-					"seq": 5,
-					"entries": []protocol.TranscriptEntry{
-						{
-							ID:        "wrk_u_1",
-							Timestamp: now.Add(time.Second),
-							Type:      protocol.EntryTypeUserPrompt,
-							Text:      "Create /tmp/test.txt inside sandbox",
-						},
-						{
-							ID:          "wrk_a_1",
-							Timestamp:   now.Add(2 * time.Second),
-							Type:        protocol.EntryTypeAssistantMessage,
-							Text:        "Created /tmp/test.txt successfully.",
-							IsStreaming: &streamingTrue,
-						},
-						{
-							ID:        "wrk_detached_1",
-							Timestamp: now.Add(3 * time.Second),
-							Type:      protocol.EntryTypeAssistantMessage,
-							Text:      "Detached turn should be excluded",
-							Detached:  true,
-						},
-						{
-							ID:        "wrk_branch_1",
-							Timestamp: now.Add(4 * time.Second),
-							Type:      protocol.EntryTypeAssistantMessage,
-							Text:      "Side-branch turn should be excluded",
-							BranchID:  &sideBranchID,
-						},
-					},
-				})
-				rawSnap, _ := json.Marshal(snapEnv)
-				_ = ws.Write(dialCtx, websocket.MessageText, rawSnap)
-			}
-		}
-	}()
+	hydrateCh := make(chan protocol.SessionHydratePayload, 1)
+	readCtx, readCancel := context.WithCancel(env.ctx)
+	defer readCancel()
 
 	workerFake := &fakeWorkerRunner{
 		enabled: true,
 		ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
-			return WorkerLease{
-				WorkerID: "wrk_return_1",
-				NodeID:   "worker-return-1",
-			}, nil
+			ws := env.dialAndRegisterNode("worker-roundtrip-1", "")
+			go func() {
+				for {
+					_, msg, err := ws.Read(readCtx)
+					if err != nil {
+						return
+					}
+					var frame protocol.Envelope
+					if json.Unmarshal(msg, &frame) != nil {
+						continue
+					}
+					switch frame.Type {
+					case protocol.TypeSessionHydrate:
+						payload, err := protocol.DecodePayload[protocol.SessionHydratePayload](frame)
+						if err == nil {
+							select {
+							case hydrateCh <- payload:
+							default:
+							}
+						}
+					case protocol.TypeSessionSubscribe:
+						recordOrder("snapshot_fetched")
+						sessionIDMu.Lock()
+						sid := sessionID
+						sessionIDMu.Unlock()
+						streamingTrue := true
+						sideBranchID := "br_side_1"
+						snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
+							Header: protocol.SessionSummary{ID: sid, NodeID: "worker-roundtrip-1"},
+							Seq:    5,
+							Entries: []protocol.TranscriptEntry{
+								{ID: "wrk_u_1", Timestamp: env.now.Add(time.Second), Type: protocol.EntryTypeUserPrompt, Text: "Create /tmp/test.txt inside sandbox"},
+								{ID: "wrk_a_1", Timestamp: env.now.Add(2 * time.Second), Type: protocol.EntryTypeAssistantMessage, Text: "Created /tmp/test.txt successfully.", IsStreaming: &streamingTrue},
+								{ID: "wrk_detached_1", Timestamp: env.now.Add(3 * time.Second), Type: protocol.EntryTypeAssistantMessage, Text: "Detached turn should be excluded", Detached: true},
+								{ID: "wrk_branch_1", Timestamp: env.now.Add(4 * time.Second), Type: protocol.EntryTypeAssistantMessage, Text: "Side-branch turn should be excluded", BranchID: &sideBranchID},
+							},
+						})
+						rawSnap, _ := json.Marshal(snapEnv)
+						_ = ws.Write(readCtx, websocket.MessageText, rawSnap)
+					}
+				}
+			}()
+			return WorkerLease{WorkerID: "wrk_roundtrip_1", NodeID: "worker-roundtrip-1"}, nil
 		},
-		onStop: func(_ string, _ string) {
+		onStop: func(_, _ string) {
 			recordOrder("worker_stopped")
 		},
 	}
 
 	chatMgr, err := NewManager(Deps{
-		SQLDB:   sqlStore.SQLDB(),
-		Creds:   credsFake,
-		Direct:  direct.NewDefaultRegistry(nil),
+		SQLDB:   env.sqlStore.SQLDB(),
+		Creds:   env.creds,
+		Direct:  direct.NewDefaultRegistry(geminiSrv.Client()),
 		Workers: workerFake,
-		Hub:     h,
-		Now:     func() time.Time { return now },
+		Hub:     env.hub,
+		Now:     func() time.Time { return env.now },
 	})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
+	env.startServer(chatMgr)
+	saToken := env.mintClientToken("SA Web", auth.RoleClient)
 
-	sess, err := chatMgr.CreateSession(ctx, CreateSessionInput{
-		UserID:          db.DefaultAdminUserID,
-		ProfileID:       prof.ID,
-		Title:           "Worker Return Sync",
-		ModePreference:  ModeWorker,
-		ProviderID:      "gemini",
-		EffectivePolicy: prof.CapabilityPolicy,
-	})
-	if err != nil {
-		t.Fatalf("CreateSession(worker): %v", err)
+	// 1. Create cloud session in mode=auto -> direct track.
+	resp, raw := env.doJSON(http.MethodPost, "/v1/cloud-sessions", saToken,
+		`{"profileId":"prof_roundtrip","title":"Roundtrip Chat","mode":"auto","providerId":"gemini","enableGoogleSearch":true}`)
+	var createOut struct {
+		OK      bool          `json:"ok"`
+		Session SessionRecord `json:"session"`
 	}
-	createdSessionID = sess.ID
+	_ = json.Unmarshal(raw, &createOut)
+	if resp.StatusCode != http.StatusCreated || createOut.Session.Track != TrackDirect || createOut.Session.Model != direct.DefaultGeminiModel {
+		t.Fatalf("create session failed: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sessionIDMu.Lock()
+	sessionID = createOut.Session.ID
+	sessionIDMu.Unlock()
 
-	// Seed an existing entry with the same ID as wrk_u_1 to verify deduplication.
-	if err := chatMgr.store.appendEntries(ctx, sess.ID, 0, []protocol.TranscriptEntry{{
+	// 2. Direct Turn 1 via SSE.
+	turnReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/v1/cloud-sessions/"+createOut.Session.ID+"/turns",
+		strings.NewReader(`{"prompt":"Hello Hydrogen!"}`))
+	turnReq.Header.Set("Authorization", "Bearer "+saToken)
+	turnReq.Header.Set("Accept", "text/event-stream")
+	turnResp, err := http.DefaultClient.Do(turnReq)
+	if err != nil {
+		t.Fatalf("POST turn 1 SSE: %v", err)
+	}
+	sseBytes, _ := io.ReadAll(turnResp.Body)
+	_ = turnResp.Body.Close()
+	if turnResp.StatusCode != http.StatusOK || !strings.Contains(string(sseBytes), "event: delta") || !strings.Contains(string(sseBytes), "Hydrogen ready!") || !strings.Contains(string(sseBytes), "event: done") {
+		t.Fatalf("unexpected Turn 1 SSE (status=%d): %s", turnResp.StatusCode, string(sseBytes))
+	}
+
+	// 3. Upgrade direct -> worker and verify typed session.hydrate carries history + API key.
+	resp, raw = env.doJSON(http.MethodPost, "/v1/cloud-sessions/"+createOut.Session.ID+"/switch", saToken,
+		`{"targetTrack":"worker","workspacePath":"/workspace","requirements":{"needShell":true}}`)
+	var switchOut struct {
+		OK      bool          `json:"ok"`
+		Session SessionRecord `json:"session"`
+	}
+	_ = json.Unmarshal(raw, &switchOut)
+	if resp.StatusCode != http.StatusOK || switchOut.Session.Track != TrackWorker || switchOut.Session.UpgradedFrom != TrackDirect || switchOut.Session.WorkerID != "wrk_roundtrip_1" || !switchOut.Session.Hydrated {
+		t.Fatalf("switch to worker failed: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	select {
+	case hp := <-hydrateCh:
+		if hp.SessionID != createOut.Session.ID || hp.AgentID != "gemini" || hp.WorkspacePath != "/workspace" || hp.EnvOverrides["GEMINI_API_KEY"] != "CUSTOM_API_KEY" {
+			t.Fatalf("unexpected hydrate payload metadata: %+v", hp)
+		}
+		if len(hp.History) != 2 || hp.History[0].Text != "Hello Hydrogen!" || hp.History[1].Text != "Hydrogen ready!" {
+			t.Fatalf("expected 2 direct history messages in hydrate payload, got %+v", hp.History)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for session.hydrate on worker")
+	}
+
+	// Direct turn on worker session must fail with 409 Conflict.
+	mismatchResp, _ := env.doJSON(http.MethodPost, "/v1/cloud-sessions/"+createOut.Session.ID+"/turns", saToken,
+		`{"prompt":"Should fail on worker track"}`)
+	if mismatchResp.StatusCode != http.StatusConflict {
+		t.Fatalf("direct turn on worker session status = %d, want 409", mismatchResp.StatusCode)
+	}
+
+	// Seed one overlapping worker entry ID to verify deduplication during downgrade sync.
+	dupEntry := protocol.TranscriptEntry{
 		ID:        "wrk_u_1",
-		Timestamp: now.Add(time.Second),
+		Timestamp: env.now.Add(time.Second),
 		Type:      protocol.EntryTypeUserPrompt,
 		Text:      "Create /tmp/test.txt inside sandbox",
-	}}, "", now); err != nil {
-		t.Fatalf("seed existing entry: %v", err)
+	}
+	if err := chatMgr.store.appendEntries(env.ctx, createOut.Session.ID, 2, []protocol.TranscriptEntry{dupEntry}, "", env.now); err != nil {
+		t.Fatalf("seed duplicate entry: %v", err)
 	}
 	chatMgr.mu.Lock()
-	chatMgr.sessions[sess.ID].Entries = []protocol.TranscriptEntry{{
-		ID:        "wrk_u_1",
-		Timestamp: now.Add(time.Second),
-		Type:      protocol.EntryTypeUserPrompt,
-		Text:      "Create /tmp/test.txt inside sandbox",
-	}}
-	chatMgr.sessions[sess.ID].EntryCount = 1
-	chatMgr.sessions[sess.ID].entriesLoaded = true
+	chatMgr.sessions[createOut.Session.ID].Entries = append(chatMgr.sessions[createOut.Session.ID].Entries, dupEntry)
+	chatMgr.sessions[createOut.Session.ID].EntryCount = len(chatMgr.sessions[createOut.Session.ID].Entries)
+	chatMgr.sessions[createOut.Session.ID].entriesLoaded = true
 	chatMgr.mu.Unlock()
 
-	downgraded, err := chatMgr.SwitchTrack(ctx, SwitchTrackInput{
-		SessionID:       sess.ID,
-		TargetTrack:     TrackDirect,
-		EffectivePolicy: prof.CapabilityPolicy,
-	})
-	if err != nil {
-		t.Fatalf("SwitchTrack(direct): %v", err)
+	// 4. Downgrade worker -> direct: must fetch snapshot BEFORE StopWorker, deduplicate,
+	// filter out detached & side-branch entries, and normalize assistant IsStreaming=false.
+	resp, raw = env.doJSON(http.MethodPost, "/v1/cloud-sessions/"+createOut.Session.ID+"/switch", saToken,
+		`{"targetTrack":"direct"}`)
+	var downOut struct {
+		OK      bool          `json:"ok"`
+		Session SessionRecord `json:"session"`
 	}
-	if downgraded.Track != TrackDirect || downgraded.WorkerID != "" || downgraded.NodeID != "" {
-		t.Fatalf("unexpected downgraded state: %+v", downgraded)
+	_ = json.Unmarshal(raw, &downOut)
+	if resp.StatusCode != http.StatusOK || downOut.Session.Track != TrackDirect || downOut.Session.WorkerID != "" || downOut.Session.UpgradedFrom != TrackWorker {
+		t.Fatalf("downgrade to direct failed: status=%d body=%s", resp.StatusCode, string(raw))
 	}
-	if len(downgraded.Entries) != 2 || len(downgraded.Transcript) != 2 {
-		t.Fatalf("expected 2 deduplicated active mainline entries after downgrade, got entries=%d transcript=%d", len(downgraded.Entries), len(downgraded.Transcript))
+	if len(downOut.Session.Entries) != 4 || len(downOut.Session.Transcript) != 4 {
+		t.Fatalf("expected 4 active mainline entries (2 direct + 2 synced worker), got entries=%d transcript=%d", len(downOut.Session.Entries), len(downOut.Session.Transcript))
 	}
-	if downgraded.Entries[0].IsStreaming != nil {
-		t.Fatalf("expected user_prompt IsStreaming to be nil, got %v", *downgraded.Entries[0].IsStreaming)
+	if downOut.Session.Entries[2].IsStreaming != nil {
+		t.Fatalf("expected synced user_prompt IsStreaming nil, got %v", *downOut.Session.Entries[2].IsStreaming)
 	}
-	if downgraded.Entries[1].IsStreaming == nil || *downgraded.Entries[1].IsStreaming {
-		t.Fatalf("expected synced assistant_message IsStreaming to be explicit false (required by hub-protocol-v1 schema), got %v", downgraded.Entries[1].IsStreaming)
+	if downOut.Session.Entries[3].IsStreaming == nil || *downOut.Session.Entries[3].IsStreaming {
+		t.Fatalf("expected synced assistant_message IsStreaming=false, got %v", downOut.Session.Entries[3].IsStreaming)
 	}
-	if downgraded.Transcript[0].Text != "Create /tmp/test.txt inside sandbox" || downgraded.Transcript[1].Text != "Created /tmp/test.txt successfully." {
-		t.Fatalf("unexpected synced transcript: %+v", downgraded.Transcript)
-	}
-
-	// Verify snapshot pull happened BEFORE worker stop.
 	orderMu.Lock()
 	gotOrder := append([]string(nil), order...)
 	orderMu.Unlock()
 	if len(gotOrder) != 2 || gotOrder[0] != "snapshot_fetched" || gotOrder[1] != "worker_stopped" {
 		t.Fatalf("unexpected teardown order: %v, want [snapshot_fetched worker_stopped]", gotOrder)
 	}
+	if stopped := workerFake.stoppedIDs(); len(stopped) != 1 || stopped[0] != "wrk_roundtrip_1" {
+		t.Fatalf("expected wrk_roundtrip_1 stopped once, got %+v", stopped)
+	}
 
-	// Verify persistence across Manager restart (SQLite reload).
+	// 5. Reload Manager from SQLite and execute follow-up Direct Turn 2 to prove end-to-end
+	// direct <-> worker <-> direct LLM context continuity.
 	reloadedMgr, err := NewManager(Deps{
-		SQLDB:   sqlStore.SQLDB(),
-		Creds:   credsFake,
-		Direct:  direct.NewDefaultRegistry(nil),
+		SQLDB:   env.sqlStore.SQLDB(),
+		Creds:   env.creds,
+		Direct:  direct.NewDefaultRegistry(geminiSrv.Client()),
 		Workers: workerFake,
-		Hub:     h,
-		Now:     func() time.Time { return now },
+		Hub:     env.hub,
+		Now:     func() time.Time { return env.now },
 	})
 	if err != nil {
 		t.Fatalf("NewManager(reload): %v", err)
 	}
-	reloaded, ok := reloadedMgr.GetSession(sess.ID)
-	if !ok || len(reloaded.Entries) != 2 || len(reloaded.Transcript) != 2 {
-		t.Fatalf("expected synced entries persisted in SQLite, got ok=%v entries=%d", ok, len(reloaded.Entries))
+	reloaded, ok := reloadedMgr.GetSession(createOut.Session.ID)
+	if !ok || len(reloaded.Entries) != 4 || len(reloaded.Transcript) != 4 {
+		t.Fatalf("expected 4 persisted entries after SQLite reload, got ok=%v entries=%d", ok, len(reloaded.Entries))
+	}
+
+	turn2Res, _, err := reloadedMgr.ExecuteDirectTurn(env.ctx, DirectTurnInput{
+		SessionID:       createOut.Session.ID,
+		UserID:          db.DefaultAdminUserID,
+		Prompt:          "Summarize what happened in the sandbox.",
+		EffectivePolicy: policy,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ExecuteDirectTurn(post-downgrade): %v", err)
+	}
+	if turn2Res.Text != "Verified sandbox continuity." {
+		t.Fatalf("unexpected Turn 2 reply: %q", turn2Res.Text)
+	}
+
+	reqMu.Lock()
+	defer reqMu.Unlock()
+	if len(capturedRequests) != 2 {
+		t.Fatalf("expected 2 direct LLM requests, got %d", len(capturedRequests))
+	}
+	turn2Contents := capturedRequests[1].Contents
+	wantMsgs := []struct {
+		role string
+		text string
+	}{
+		{"user", "Hello Hydrogen!"},
+		{"model", "Hydrogen ready!"},
+		{"user", "Create /tmp/test.txt inside sandbox"},
+		{"model", "Created /tmp/test.txt successfully."},
+		{"user", "Summarize what happened in the sandbox."},
+	}
+	if len(turn2Contents) != len(wantMsgs) {
+		t.Fatalf("Turn 2 LLM contents count = %d, want %d (got %+v)", len(turn2Contents), len(wantMsgs), turn2Contents)
+	}
+	for i, want := range wantMsgs {
+		gotRole := turn2Contents[i].Role
+		gotText := ""
+		if len(turn2Contents[i].Parts) > 0 {
+			gotText = turn2Contents[i].Parts[0].Text
+		}
+		if gotRole != want.role || gotText != want.text {
+			t.Fatalf("Turn 2 contents[%d] = (%q, %q), want (%q, %q)", i, gotRole, gotText, want.role, want.text)
+		}
 	}
 }
 
-func TestSwitchTrackWorkerToC2CSyncsEntriesAndOfflineWorkerStillStops(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 12, 20, 12, 30, 0, 0, time.UTC)
+func TestWorkerCreateC2CHandoffAndOfflineFallback(t *testing.T) {
+	policy := db.CapabilityPolicy{AllowShell: true, AllowFileWrite: true}
+	env := newChatTestEnv(t, ":memory:", "prof_handoff", "CUSTOM_API_KEY", "", policy)
+	env.startServer(nil)
 
-	sqlStore, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
-	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
-	}
-	defer func() { _ = sqlStore.Close() }()
+	workerWS := env.dialAndRegisterNode("worker-handoff-1", "")
+	desktopToken := env.mintClientToken("My Desktop", auth.RoleDual)
+	desktopWS := env.dialAndRegisterNode("desktop-handoff-1", desktopToken)
 
-	authStore, err := auth.OpenWithBackend(sqlStore)
-	if err != nil {
-		t.Fatalf("OpenWithBackend: %v", err)
-	}
-	h := hub.New()
-	defer h.Close()
-
-	prof := db.ProfileRecord{
-		ID:        "prof_worker_c2c",
-		UserID:    db.DefaultAdminUserID,
-		Name:      "Worker C2C Profile",
-		IsDefault: true,
-		CapabilityPolicy: db.CapabilityPolicy{
-			AllowShell:     true,
-			AllowFileWrite: true,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	_ = sqlStore.UpsertProfile(ctx, prof)
-
-	credsFake := &fakeCredentialResolver{
-		entries: []fakeCredEntry{{
-			binding: CredentialBinding{
-				ID:         "cred_c2c_gemini",
-				ProfileID:  prof.ID,
-				ProviderID: "gemini",
-				Mode:       db.CredentialModeAPIKey,
-				Ref:        "profiles/prof_worker_c2c/credentials/gemini",
-			},
-			apiKey: "AIza-c2c-key-456",
-		}},
-	}
-
-	mux := http.NewServeMux()
-	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeWS)))
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
-
-	dialNode := func(nodeID string) *websocket.Conn {
-		t.Helper()
-		_, tok, err := authStore.MintWorkerToken(auth.WorkerTokenOptions{
-			UserID: db.DefaultAdminUserID,
-			NodeID: nodeID,
-		})
-		if err != nil {
-			t.Fatalf("MintWorkerToken(%s): %v", nodeID, err)
-		}
-		dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
-		defer dcancel()
-		ws, _, err := websocket.Dial(dctx, wsURL, &websocket.DialOptions{
-			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok}},
-		})
-		if err != nil {
-			t.Fatalf("dial %s: %v", nodeID, err)
-		}
-		reg, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
-			NodeID:          nodeID,
-			Name:            nodeID,
-			Kind:            "acpd_daemon",
-			Platform:        "linux",
-			AppVersion:      "0.1.0",
-			ProtocolVersion: protocol.ProtocolVersion,
-		})
-		raw, _ := json.Marshal(reg)
-		if err := ws.Write(dctx, websocket.MessageText, raw); err != nil {
-			t.Fatalf("register %s: %v", nodeID, err)
-		}
-		for i := 0; i < 40; i++ {
-			if _, ok := h.FindNode(nodeID); ok {
-				return ws
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		t.Fatalf("node %s did not come online", nodeID)
-		return nil
-	}
-
-	workerWS := dialNode("worker-c2c-src")
-	defer func() { _ = workerWS.CloseNow() }()
-	desktopWS := dialNode("desktop-c2c-dst")
-	defer func() { _ = desktopWS.CloseNow() }()
-
-	readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
+	readCtx, readCancel := context.WithCancel(env.ctx)
 	defer readCancel()
 
-	var sessID string
+	workerHydrateCh := make(chan protocol.SessionHydratePayload, 2)
+	var activeSessMu sync.Mutex
+	var activeSessID string
 	go func() {
 		for {
 			_, msg, err := workerWS.Read(readCtx)
 			if err != nil {
 				return
 			}
-			var env protocol.Envelope
-			if json.Unmarshal(msg, &env) == nil && env.Type == protocol.TypeSessionSubscribe {
-				snap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
-					"header": map[string]any{"id": sessID, "nodeId": "worker-c2c-src"},
-					"seq":    2,
-					"entries": []protocol.TranscriptEntry{
-						{ID: "c2c_u_1", Timestamp: now, Type: protocol.EntryTypeUserPrompt, Text: "sandbox prompt"},
-						{ID: "c2c_a_1", Timestamp: now, Type: protocol.EntryTypeAssistantMessage, Text: "sandbox answer"},
+			var frame protocol.Envelope
+			if json.Unmarshal(msg, &frame) != nil {
+				continue
+			}
+			switch frame.Type {
+			case protocol.TypeSessionHydrate:
+				if p, err := protocol.DecodePayload[protocol.SessionHydratePayload](frame); err == nil {
+					workerHydrateCh <- p
+				}
+			case protocol.TypeSessionSubscribe:
+				activeSessMu.Lock()
+				sid := activeSessID
+				activeSessMu.Unlock()
+				snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
+					Header: protocol.SessionSummary{ID: sid, NodeID: "worker-handoff-1"},
+					Seq:    2,
+					Entries: []protocol.TranscriptEntry{
+						{ID: "c2c_u_1", Timestamp: env.now, Type: protocol.EntryTypeUserPrompt, Text: "sandbox prompt"},
+						{ID: "c2c_a_1", Timestamp: env.now, Type: protocol.EntryTypeAssistantMessage, Text: "sandbox answer"},
 					},
 				})
-				raw, _ := json.Marshal(snap)
+				raw, _ := json.Marshal(snapEnv)
 				_ = workerWS.Write(readCtx, websocket.MessageText, raw)
 			}
 		}
 	}()
 
-	c2cHydrateCh := make(chan protocol.Envelope, 1)
+	desktopHydrateCh := make(chan protocol.SessionHydratePayload, 2)
 	go func() {
 		for {
 			_, msg, err := desktopWS.Read(readCtx)
 			if err != nil {
 				return
 			}
-			var env protocol.Envelope
-			if json.Unmarshal(msg, &env) == nil && env.Type == protocol.TypeSessionHydrate {
-				c2cHydrateCh <- env
-				return
+			var frame protocol.Envelope
+			if json.Unmarshal(msg, &frame) == nil && frame.Type == protocol.TypeSessionHydrate {
+				if p, err := protocol.DecodePayload[protocol.SessionHydratePayload](frame); err == nil {
+					desktopHydrateCh <- p
+				}
 			}
 		}
 	}()
@@ -1152,108 +741,151 @@ func TestSwitchTrackWorkerToC2CSyncsEntriesAndOfflineWorkerStillStops(t *testing
 	workerFake := &fakeWorkerRunner{
 		enabled: true,
 		ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
-			return WorkerLease{WorkerID: "wrk_c2c_1", NodeID: "worker-c2c-src"}, nil
+			return WorkerLease{WorkerID: "wrk_handoff_1", NodeID: "worker-handoff-1"}, nil
 		},
 	}
-
 	chatMgr, err := NewManager(Deps{
-		SQLDB:   sqlStore.SQLDB(),
-		Creds:   credsFake,
+		SQLDB:   env.sqlStore.SQLDB(),
+		Creds:   env.creds,
 		Direct:  direct.NewDefaultRegistry(nil),
 		Workers: workerFake,
-		Hub:     h,
-		Now:     func() time.Time { return now },
+		Hub:     env.hub,
+		Now:     func() time.Time { return env.now },
 	})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	// 1. Worker -> C2C carries synced worker turns into C2C session.hydrate before StopWorker.
-	sess, err := chatMgr.CreateSession(ctx, CreateSessionInput{
+	// 1. Direct CreateSession(ModeWorker, providerId="google") normalizes agentId="gemini" and /workspace.
+	sess, err := chatMgr.CreateSession(env.ctx, CreateSessionInput{
 		UserID:          db.DefaultAdminUserID,
-		ProfileID:       prof.ID,
-		Title:           "Worker to C2C",
+		ProfileID:       env.profile.ID,
+		Title:           "Sandbox Direct Create",
 		ModePreference:  ModeWorker,
-		ProviderID:      "gemini",
-		EffectivePolicy: prof.CapabilityPolicy,
+		ProviderID:      "google",
+		EffectivePolicy: policy,
 	})
 	if err != nil {
-		t.Fatalf("CreateSession: %v", err)
+		t.Fatalf("CreateSession(worker): %v", err)
 	}
-	sessID = sess.ID
+	if sess.Track != TrackWorker || !sess.Hydrated || sess.NodeID != "worker-handoff-1" {
+		t.Fatalf("unexpected worker session: %+v", sess)
+	}
+	activeSessMu.Lock()
+	activeSessID = sess.ID
+	activeSessMu.Unlock()
 
-	switched, err := chatMgr.SwitchTrack(ctx, SwitchTrackInput{
-		SessionID:       sess.ID,
-		TargetTrack:     TrackC2C,
-		TargetNodeID:    "desktop-c2c-dst",
-		WorkspacePath:   "/repo",
-		EffectivePolicy: prof.CapabilityPolicy,
-	})
-	if err != nil {
-		t.Fatalf("SwitchTrack(c2c): %v", err)
-	}
-	if switched.Track != TrackC2C || !switched.Hydrated || len(switched.Entries) != 2 {
-		t.Fatalf("unexpected C2C switched session: track=%s hydrated=%v entries=%d", switched.Track, switched.Hydrated, len(switched.Entries))
-	}
 	select {
-	case env := <-c2cHydrateCh:
-		var payload struct {
-			Entries []protocol.TranscriptEntry `json:"entries"`
-		}
-		if err := json.Unmarshal(env.Payload, &payload); err != nil {
-			t.Fatalf("unmarshal c2c hydrate: %v", err)
-		}
-		if len(payload.Entries) != 2 || payload.Entries[1].Text != "sandbox answer" {
-			t.Fatalf("expected 2 synced worker entries in C2C hydrate, got %+v", payload.Entries)
+	case hp := <-workerHydrateCh:
+		if hp.SessionID != sess.ID || hp.AgentID != "gemini" || hp.WorkspacePath != "/workspace" || hp.EnvOverrides["GEMINI_API_KEY"] != "CUSTOM_API_KEY" {
+			t.Fatalf("unexpected worker create hydrate payload: %+v", hp)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for C2C session.hydrate")
+		t.Fatalf("timed out waiting for worker create session.hydrate")
 	}
 
-	// 2. Offline worker fallback: StopWorker still executes and SwitchTrack(direct) succeeds cleanly.
-	offlineWorkerFake := &fakeWorkerRunner{
+	// 2. Worker -> C2C handoff pulls worker snapshot and hydrates desktop node before StopWorker.
+	switched, err := chatMgr.SwitchTrack(env.ctx, SwitchTrackInput{
+		SessionID:       sess.ID,
+		TargetTrack:     TrackC2C,
+		TargetNodeID:    "desktop-handoff-1",
+		WorkspacePath:   "/repo",
+		EffectivePolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("SwitchTrack(worker->c2c): %v", err)
+	}
+	if switched.Track != TrackC2C || !switched.Hydrated || switched.NodeID != "desktop-handoff-1" || len(switched.Entries) != 2 {
+		t.Fatalf("unexpected worker->c2c session: %+v", switched)
+	}
+	select {
+	case hp := <-desktopHydrateCh:
+		if hp.WorkspacePath != "/repo" || hp.EnvOverrides["GEMINI_API_KEY"] != "CUSTOM_API_KEY" || len(hp.Entries) != 2 || hp.Entries[1].Text != "sandbox answer" {
+			t.Fatalf("unexpected worker->c2c hydrate payload: %+v", hp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for worker->c2c session.hydrate")
+	}
+
+	// 3. Direct -> C2C handoff delivers existing direct transcript + entries + workspacePath.
+	directSess, err := chatMgr.CreateSession(env.ctx, CreateSessionInput{
+		UserID:          db.DefaultAdminUserID,
+		ProfileID:       env.profile.ID,
+		Title:           "Direct to C2C",
+		ModePreference:  ModeDirect,
+		ProviderID:      "gemini",
+		EffectivePolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(direct): %v", err)
+	}
+	chatMgr.mu.Lock()
+	chatMgr.sessions[directSess.ID].Transcript = []direct.Message{
+		{Role: "user", Text: "Draft a Rust CLI"},
+		{Role: "assistant", Text: "Sure, here is the plan."},
+	}
+	chatMgr.mu.Unlock()
+
+	c2cSess, err := chatMgr.SwitchTrack(env.ctx, SwitchTrackInput{
+		SessionID:       directSess.ID,
+		TargetTrack:     TrackC2C,
+		TargetNodeID:    "desktop-handoff-1",
+		WorkspacePath:   "/Users/dev/polyglot",
+		EffectivePolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("SwitchTrack(direct->c2c): %v", err)
+	}
+	if c2cSess.Track != TrackC2C || !c2cSess.Hydrated {
+		t.Fatalf("unexpected direct->c2c session: %+v", c2cSess)
+	}
+	select {
+	case hp := <-desktopHydrateCh:
+		if hp.WorkspacePath != "/Users/dev/polyglot" || len(hp.History) != 2 || hp.History[0].Text != "Draft a Rust CLI" || len(hp.Entries) == 0 {
+			t.Fatalf("unexpected direct->c2c hydrate payload: %+v", hp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for direct->c2c session.hydrate")
+	}
+
+	// 4. Offline worker fallback: downgrade still calls StopWorker and transitions cleanly to direct.
+	offlineFake := &fakeWorkerRunner{
 		enabled: true,
 		ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
 			return WorkerLease{WorkerID: "wrk_offline_1", NodeID: "worker-already-gone"}, nil
 		},
 	}
 	offlineMgr, err := NewManager(Deps{
-		SQLDB:   sqlStore.SQLDB(),
-		Creds:   credsFake,
+		SQLDB:   env.sqlStore.SQLDB(),
+		Creds:   env.creds,
 		Direct:  direct.NewDefaultRegistry(nil),
-		Workers: offlineWorkerFake,
-		Hub:     h,
-		Now:     func() time.Time { return now },
+		Workers: offlineFake,
+		Hub:     env.hub,
+		Now:     func() time.Time { return env.now },
 	})
 	if err != nil {
 		t.Fatalf("NewManager(offline): %v", err)
 	}
-	offSess, err := offlineMgr.CreateSession(ctx, CreateSessionInput{
+	offSess, err := offlineMgr.CreateSession(env.ctx, CreateSessionInput{
 		UserID:          db.DefaultAdminUserID,
-		ProfileID:       prof.ID,
-		Title:           "Offline Worker Fallback",
+		ProfileID:       env.profile.ID,
+		Title:           "Offline Fallback",
 		ModePreference:  ModeWorker,
 		ProviderID:      "gemini",
-		EffectivePolicy: prof.CapabilityPolicy,
+		EffectivePolicy: policy,
 	})
 	if err != nil {
 		t.Fatalf("CreateSession(offline): %v", err)
 	}
-	offDowngraded, err := offlineMgr.SwitchTrack(ctx, SwitchTrackInput{
+	offDown, err := offlineMgr.SwitchTrack(env.ctx, SwitchTrackInput{
 		SessionID:       offSess.ID,
 		TargetTrack:     TrackDirect,
-		EffectivePolicy: prof.CapabilityPolicy,
+		EffectivePolicy: policy,
 	})
-	if err != nil {
-		t.Fatalf("SwitchTrack(direct) with offline worker should still succeed: %v", err)
+	if err != nil || offDown.Track != TrackDirect {
+		t.Fatalf("SwitchTrack(offline->direct) = (%+v, %v), want TrackDirect", offDown, err)
 	}
-	if offDowngraded.Track != TrackDirect {
-		t.Fatalf("expected TrackDirect, got %s", offDowngraded.Track)
-	}
-	offlineWorkerFake.mu.Lock()
-	stoppedCount := len(offlineWorkerFake.stopped)
-	offlineWorkerFake.mu.Unlock()
-	if stoppedCount != 1 {
-		t.Fatalf("expected StopWorker called once even when node offline, got %d", stoppedCount)
+	if stopped := offlineFake.stoppedIDs(); len(stopped) != 1 || stopped[0] != "wrk_offline_1" {
+		t.Fatalf("expected StopWorker called once for offline worker, got %+v", stopped)
 	}
 }

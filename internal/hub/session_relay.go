@@ -222,16 +222,8 @@ func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
 }
 
 func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
-	var snap struct {
-		Header struct {
-			ID     string `json:"id"`
-			NodeID string `json:"nodeId"`
-		} `json:"header"`
-		SessionID        string                            `json:"sessionId"`
-		PendingApproval  *protocol.ApprovalRequestPayload  `json:"pendingApproval,omitempty"`
-		PendingApprovals []protocol.ApprovalRequestPayload `json:"pendingApprovals"`
-	}
-	if err := json.Unmarshal(env.Payload, &snap); err != nil {
+	snap, err := protocol.DecodePayload[protocol.SessionSnapshotPayload](env)
+	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
 		return
 	}

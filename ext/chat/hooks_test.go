@@ -63,39 +63,74 @@ type captureNodeTransport struct {
 	once     sync.Once
 }
 
-func newCaptureNodeTransport() *captureNodeTransport {
-	return &captureNodeTransport{
+func attachCaptureNode(t *testing.T, h *hub.Hub, deviceID, nodeID string) *captureNodeTransport {
+	t.Helper()
+	tr := &captureNodeTransport{
 		inbound:  make(chan protocol.Envelope, 16),
 		outbound: make(chan protocol.Envelope, 16),
 		closed:   make(chan struct{}),
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go h.ServeTransport(ctx, tr, auth.DeviceRecord{ID: deviceID, Name: "Worker", Role: auth.RoleNode})
+
+	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+		NodeID: nodeID,
+		Name:   "Worker Hook Node",
+		Kind:   "acpd_daemon",
+	})
+	tr.inbound <- regEnv
+	select {
+	case <-tr.outbound: // node.register ack
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for node.register ack on %s", nodeID)
+	}
+	return tr
 }
 
-func (t *captureNodeTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, error) {
+func (tr *captureNodeTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, error) {
 	select {
-	case env := <-t.inbound:
+	case env := <-tr.inbound:
 		return env, nil
-	case <-t.closed:
+	case <-tr.closed:
 		return protocol.Envelope{}, context.Canceled
 	case <-ctx.Done():
 		return protocol.Envelope{}, ctx.Err()
 	}
 }
 
-func (t *captureNodeTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
+func (tr *captureNodeTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
 	select {
-	case t.outbound <- env:
+	case tr.outbound <- env:
 		return nil
-	case <-t.closed:
+	case <-tr.closed:
 		return context.Canceled
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func (t *captureNodeTransport) Close(string) error {
-	t.once.Do(func() { close(t.closed) })
+func (tr *captureNodeTransport) Close(string) error {
+	tr.once.Do(func() { close(tr.closed) })
 	return nil
+}
+
+func (tr *captureNodeTransport) expectHydrate(t *testing.T) protocol.SessionHydratePayload {
+	t.Helper()
+	select {
+	case env := <-tr.outbound:
+		if env.Type != protocol.TypeSessionHydrate {
+			t.Fatalf("expected session.hydrate envelope, got %q", env.Type)
+		}
+		payload, err := protocol.DecodePayload[protocol.SessionHydratePayload](env)
+		if err != nil {
+			t.Fatalf("decode session.hydrate payload: %v", err)
+		}
+		return payload
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for session.hydrate envelope")
+		return protocol.SessionHydratePayload{}
+	}
 }
 
 func TestChatManagerDirectTrackExecutesSessionStartAfterTurnAndSessionEndHooks(t *testing.T) {
@@ -119,14 +154,10 @@ func TestChatManagerDirectTrackExecutesSessionStartAfterTurnAndSessionEndHooks(t
 	}))
 	defer mockLLM.Close()
 
-	runner := &recordingChatHookRunner{
-		promptText: "[Hook Context] Recent summary attached.",
-	}
-	pipeline := hub.NewHookPipeline(runner)
-
-	creds := &fakeCredentialResolver{
-		entries: []fakeCredEntry{
-			{
+	runner := &recordingChatHookRunner{promptText: "[Hook Context] Recent summary attached."}
+	mgr, err := NewManager(Deps{
+		Creds: &fakeCredentialResolver{
+			entries: []fakeCredEntry{{
 				binding: CredentialBinding{
 					ID:         "cred-1",
 					ProfileID:  "prof-1",
@@ -135,21 +166,16 @@ func TestChatManagerDirectTrackExecutesSessionStartAfterTurnAndSessionEndHooks(t
 					BaseURL:    mockLLM.URL,
 				},
 				apiKey: "CUSTOM_API_KEY",
-			},
+			}},
 		},
-	}
-
-	mgr, err := NewManager(Deps{
-		Creds:  creds,
 		Direct: direct.NewDefaultRegistry(mockLLM.Client()),
-		Hooks:  pipeline,
+		Hooks:  hub.NewHookPipeline(runner),
 	})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
 	policy := db.CapabilityPolicy{AllowShell: true, AllowFileWrite: true, AllowNetwork: true}
-
 	sess, err := mgr.CreateSession(context.Background(), CreateSessionInput{
 		UserID:          "user-1",
 		ProfileID:       "prof-1",
@@ -175,11 +201,8 @@ func TestChatManagerDirectTrackExecutesSessionStartAfterTurnAndSessionEndHooks(t
 	if err != nil {
 		t.Fatalf("ExecuteDirectTurn: %v", err)
 	}
-	if turnRes.Text != "hook-ack" {
-		t.Fatalf("unexpected assistant text: %q", turnRes.Text)
-	}
-	if !strings.Contains(capturedSystem, "[Hook Context] Recent summary attached.") {
-		t.Fatalf("expected direct LLM request systemInstruction to carry hook context, got %q", capturedSystem)
+	if turnRes.Text != "hook-ack" || !strings.Contains(capturedSystem, "[Hook Context] Recent summary attached.") {
+		t.Fatalf("unexpected direct turn result text=%q capturedSystem=%q", turnRes.Text, capturedSystem)
 	}
 
 	if err := mgr.DeleteSession(context.Background(), sess.ID); err != nil {
@@ -192,260 +215,140 @@ func TestChatManagerDirectTrackExecutesSessionStartAfterTurnAndSessionEndHooks(t
 		t.Fatalf("expected 1 start / 1 afterTurn / 1 end, got starts=%d afterTurns=%d ends=%d",
 			len(runner.starts), len(runner.afterTurns), len(runner.ends))
 	}
-	if runner.afterTurns[0].UserPrompt != "hello hooks" || runner.afterTurns[0].AssistantText != "hook-ack" {
-		t.Fatalf("unexpected afterTurn payload: %+v", runner.afterTurns[0])
-	}
-	if runner.ends[0].Reason != "session_deleted" {
-		t.Fatalf("unexpected session end reason: %+v", runner.ends[0])
+	if runner.afterTurns[0].UserPrompt != "hello hooks" || runner.afterTurns[0].AssistantText != "hook-ack" || runner.ends[0].Reason != "session_deleted" {
+		t.Fatalf("unexpected hook payloads: afterTurn=%+v end=%+v", runner.afterTurns[0], runner.ends[0])
 	}
 }
 
-func TestChatManagerWorkerHydrateCarriesHookSubscriptionsAndSafeEnvOverrides(t *testing.T) {
+func TestChatManagerWorkerAndSwitchTrackHydrateHooks(t *testing.T) {
 	t.Parallel()
 
-	timeoutMs := 1500
-	runner := &recordingChatHookRunner{
-		promptText: "[Worker Hook Context]",
-		env: map[string]string{
-			"HOOK_FLAG":      "enabled",
-			"GEMINI_API_KEY": "should-not-override-secret",
+	cases := []struct {
+		name         string
+		startDirect  bool
+		workspace    string
+		wantStarts   int
+		wantPromptCt int
+	}{
+		{
+			name:         "worker create carries hook subscriptions and safe env overrides",
+			startDirect:  false,
+			workspace:    "/workspace",
+			wantStarts:   1,
+			wantPromptCt: 1,
 		},
-		subs: []protocol.HookSubscription{
-			{
-				Event:         protocol.HookEventBeforePrompt,
-				TimeoutMs:     &timeoutMs,
-				FailurePolicy: protocol.HookFailurePolicyFailClosed,
-			},
+		{
+			name:         "switch direct to worker hydrates hooks without duplicating systemPrompt",
+			startDirect:  true,
+			workspace:    "/workspace/repo",
+			wantStarts:   2,
+			wantPromptCt: 1,
 		},
 	}
-	pipeline := hub.NewHookPipeline(runner)
-	h := hub.New(hub.WithHookHandler(pipeline))
-	defer h.Close()
 
-	nodeTransport := newCaptureNodeTransport()
-	nodeCtx, nodeCancel := context.WithCancel(context.Background())
-	defer nodeCancel()
-	go h.ServeTransport(nodeCtx, nodeTransport, auth.DeviceRecord{ID: "dev-node", Name: "Worker", Role: auth.RoleNode})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
-		NodeID: "worker-node-hook-1",
-		Name:   "Worker Hook Node",
-		Kind:   "acpd_daemon",
-	})
-	nodeTransport.inbound <- regEnv
-	select {
-	case <-nodeTransport.outbound: // ack
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for node.register ack")
-	}
-
-	creds := &fakeCredentialResolver{
-		entries: []fakeCredEntry{
-			{
-				binding: CredentialBinding{
-					ID:         "cred-2",
-					ProfileID:  "prof-2",
-					ProviderID: direct.ProviderGemini,
-					Mode:       db.CredentialModeAPIKey,
+			timeoutMs := 1500
+			runner := &recordingChatHookRunner{
+				promptText: "[Worker Hook Context]",
+				env: map[string]string{
+					"HOOK_FLAG":      "enabled",
+					"GEMINI_API_KEY": "should-not-override-secret",
 				},
-				apiKey: "REAL_GEMINI_KEY",
-			},
-		},
-	}
-	workers := &fakeWorkerRunner{
-		enabled: true,
-		ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
-			return WorkerLease{WorkerID: "wrk-1", NodeID: "worker-node-hook-1"}, nil
-		},
-	}
+				subs: []protocol.HookSubscription{{
+					Event:         protocol.HookEventBeforePrompt,
+					TimeoutMs:     &timeoutMs,
+					FailurePolicy: protocol.HookFailurePolicyFailClosed,
+				}},
+			}
+			pipeline := hub.NewHookPipeline(runner)
+			h := hub.New(hub.WithHookHandler(pipeline))
+			defer h.Close()
 
-	mgr, err := NewManager(Deps{
-		Creds:   creds,
-		Workers: workers,
-		Hub:     h,
-		Hooks:   pipeline,
-	})
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
+			nodeID := "worker-hook-node"
+			tr := attachCaptureNode(t, h, "dev-node", nodeID)
 
-	_, err = mgr.CreateSession(context.Background(), CreateSessionInput{
-		UserID:          "user-2",
-		ProfileID:       "prof-2",
-		Title:           "Worker Hook Test",
-		ModePreference:  ModeWorker,
-		ProviderID:      direct.ProviderGemini,
-		EffectivePolicy: db.CapabilityPolicy{AllowShell: true, AllowFileWrite: true, AllowNetwork: true},
-	})
-	if err != nil {
-		t.Fatalf("CreateSession worker: %v", err)
-	}
-
-	select {
-	case env := <-nodeTransport.outbound:
-		if env.Type != protocol.TypeSessionHydrate {
-			t.Fatalf("expected session.hydrate envelope, got %q", env.Type)
-		}
-		var payload struct {
-			SystemPrompt      string                      `json:"systemPrompt"`
-			EnvOverrides      map[string]string           `json:"envOverrides"`
-			HookSubscriptions []protocol.HookSubscription `json:"hookSubscriptions"`
-		}
-		if err := json.Unmarshal(env.Payload, &payload); err != nil {
-			t.Fatalf("unmarshal session.hydrate payload: %v", err)
-		}
-		if !strings.Contains(payload.SystemPrompt, "[Worker Hook Context]") {
-			t.Fatalf("expected systemPrompt in session.hydrate, got %q", payload.SystemPrompt)
-		}
-		if payload.EnvOverrides["HOOK_FLAG"] != "enabled" {
-			t.Fatalf("expected HOOK_FLAG env override, got %+v", payload.EnvOverrides)
-		}
-		if payload.EnvOverrides["GEMINI_API_KEY"] != "REAL_GEMINI_KEY" {
-			t.Fatalf("hook env override must not clobber decrypted credential; got %q", payload.EnvOverrides["GEMINI_API_KEY"])
-		}
-		if len(payload.HookSubscriptions) != 1 || payload.HookSubscriptions[0].Event != protocol.HookEventBeforePrompt {
-			t.Fatalf("expected hookSubscriptions in session.hydrate, got %+v", payload.HookSubscriptions)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for session.hydrate envelope")
-	}
-}
-
-func TestChatManagerSwitchTrackRunsHydrateHooksWithoutDuplicatingSystemPrompt(t *testing.T) {
-	t.Parallel()
-
-	timeoutMs := 1200
-	runner := &recordingChatHookRunner{
-		promptText: "[SwitchTrack Hook Context]",
-		env: map[string]string{
-			"HYDRATE_FLAG":   "yes",
-			"GEMINI_API_KEY": "must-not-clobber",
-		},
-		subs: []protocol.HookSubscription{
-			{
-				Event:         protocol.HookEventBeforePrompt,
-				TimeoutMs:     &timeoutMs,
-				FailurePolicy: protocol.HookFailurePolicyFailClosed,
-			},
-		},
-	}
-	pipeline := hub.NewHookPipeline(runner)
-	h := hub.New(hub.WithHookHandler(pipeline))
-	defer h.Close()
-
-	nodeTransport := newCaptureNodeTransport()
-	nodeCtx, nodeCancel := context.WithCancel(context.Background())
-	defer nodeCancel()
-	go h.ServeTransport(nodeCtx, nodeTransport, auth.DeviceRecord{ID: "dev-node-sw", Name: "Worker", Role: auth.RoleNode})
-
-	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
-		NodeID: "worker-node-switch-1",
-		Name:   "Worker Switch Node",
-		Kind:   "acpd_daemon",
-	})
-	nodeTransport.inbound <- regEnv
-	select {
-	case <-nodeTransport.outbound: // ack
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for node.register ack")
-	}
-
-	creds := &fakeCredentialResolver{
-		entries: []fakeCredEntry{
-			{
-				binding: CredentialBinding{
-					ID:         "cred-sw",
-					ProfileID:  "prof-sw",
-					ProviderID: direct.ProviderGemini,
-					Mode:       db.CredentialModeAPIKey,
+			mgr, err := NewManager(Deps{
+				Creds: &fakeCredentialResolver{
+					entries: []fakeCredEntry{{
+						binding: CredentialBinding{
+							ID:         "cred-hook",
+							ProfileID:  "prof-hook",
+							ProviderID: direct.ProviderGemini,
+							Mode:       db.CredentialModeAPIKey,
+						},
+						apiKey: "CUSTOM_API_KEY",
+					}},
 				},
-				apiKey: "REAL_SWITCH_KEY",
-			},
-		},
-	}
-	workers := &fakeWorkerRunner{
-		enabled: true,
-		ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
-			return WorkerLease{WorkerID: "wrk-sw-1", NodeID: "worker-node-switch-1"}, nil
-		},
-	}
+				Direct: direct.NewDefaultRegistry(nil),
+				Workers: &fakeWorkerRunner{
+					enabled: true,
+					ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
+						return WorkerLease{WorkerID: "wrk-hook-1", NodeID: nodeID}, nil
+					},
+				},
+				Hub:   h,
+				Hooks: pipeline,
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
 
-	policy := db.CapabilityPolicy{AllowShell: true, AllowFileWrite: true, AllowNetwork: true}
-	mgr, err := NewManager(Deps{
-		Creds:   creds,
-		Direct:  direct.NewDefaultRegistry(nil),
-		Workers: workers,
-		Hub:     h,
-		Hooks:   pipeline,
-	})
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
+			policy := db.CapabilityPolicy{AllowShell: true, AllowFileWrite: true, AllowNetwork: true}
+			mode := ModeWorker
+			if tc.startDirect {
+				mode = ModeDirect
+			}
+			sess, err := mgr.CreateSession(context.Background(), CreateSessionInput{
+				UserID:          "user-hook",
+				ProfileID:       "prof-hook",
+				Title:           tc.name,
+				ModePreference:  mode,
+				ProviderID:      direct.ProviderGemini,
+				SystemPrompt:    "User base prompt.",
+				EffectivePolicy: policy,
+			})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
 
-	sess, err := mgr.CreateSession(context.Background(), CreateSessionInput{
-		UserID:          "user-sw",
-		ProfileID:       "prof-sw",
-		Title:           "Switch Track Hook Test",
-		ModePreference:  ModeDirect,
-		ProviderID:      direct.ProviderGemini,
-		SystemPrompt:    "User base prompt.",
-		EffectivePolicy: policy,
-	})
-	if err != nil {
-		t.Fatalf("CreateSession direct: %v", err)
-	}
+			if tc.startDirect {
+				if _, err := mgr.SwitchTrack(context.Background(), SwitchTrackInput{
+					SessionID:       sess.ID,
+					TargetTrack:     TrackWorker,
+					WorkspacePath:   tc.workspace,
+					EffectivePolicy: policy,
+				}); err != nil {
+					t.Fatalf("SwitchTrack: %v", err)
+				}
+			}
 
-	_, err = mgr.SwitchTrack(context.Background(), SwitchTrackInput{
-		SessionID:       sess.ID,
-		TargetTrack:     TrackWorker,
-		WorkspacePath:   "/workspace/repo",
-		EffectivePolicy: policy,
-	})
-	if err != nil {
-		t.Fatalf("SwitchTrack direct -> worker: %v", err)
-	}
+			payload := tr.expectHydrate(t)
+			if count := strings.Count(payload.SystemPrompt, "[Worker Hook Context]"); count != tc.wantPromptCt {
+				t.Fatalf("expected [Worker Hook Context] count=%d, got %d (%q)", tc.wantPromptCt, count, payload.SystemPrompt)
+			}
+			if payload.EnvOverrides["HOOK_FLAG"] != "enabled" || payload.EnvOverrides["GEMINI_API_KEY"] != "CUSTOM_API_KEY" {
+				t.Fatalf("unexpected envOverrides (credentials must take precedence): %+v", payload.EnvOverrides)
+			}
+			if len(payload.HookSubscriptions) != 1 || payload.HookSubscriptions[0].Event != protocol.HookEventBeforePrompt {
+				t.Fatalf("unexpected hookSubscriptions: %+v", payload.HookSubscriptions)
+			}
 
-	select {
-	case env := <-nodeTransport.outbound:
-		if env.Type != protocol.TypeSessionHydrate {
-			t.Fatalf("expected session.hydrate envelope after SwitchTrack, got %q", env.Type)
-		}
-		var payload struct {
-			SystemPrompt      string                      `json:"systemPrompt"`
-			EnvOverrides      map[string]string           `json:"envOverrides"`
-			HookSubscriptions []protocol.HookSubscription `json:"hookSubscriptions"`
-		}
-		if err := json.Unmarshal(env.Payload, &payload); err != nil {
-			t.Fatalf("unmarshal session.hydrate payload: %v", err)
-		}
-		if count := strings.Count(payload.SystemPrompt, "[SwitchTrack Hook Context]"); count != 1 {
-			t.Fatalf("expected [SwitchTrack Hook Context] exactly once in hydrated systemPrompt, got count=%d (%q)", count, payload.SystemPrompt)
-		}
-		if payload.EnvOverrides["HYDRATE_FLAG"] != "yes" {
-			t.Fatalf("expected HYDRATE_FLAG in hydrated envOverrides, got %+v", payload.EnvOverrides)
-		}
-		if payload.EnvOverrides["GEMINI_API_KEY"] != "REAL_SWITCH_KEY" {
-			t.Fatalf("expected credential to take precedence over hook env override, got %q", payload.EnvOverrides["GEMINI_API_KEY"])
-		}
-		if len(payload.HookSubscriptions) != 1 || payload.HookSubscriptions[0].Event != protocol.HookEventBeforePrompt {
-			t.Fatalf("expected hookSubscriptions on SwitchTrack hydrate, got %+v", payload.HookSubscriptions)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for SwitchTrack session.hydrate envelope")
-	}
-
-	runner.mu.Lock()
-	defer runner.mu.Unlock()
-	if len(runner.starts) != 2 {
-		t.Fatalf("expected 2 OnSessionStart calls (initial create + hydrate), got %d", len(runner.starts))
-	}
-	if runner.starts[0].IsHydrate || !runner.starts[1].IsHydrate {
-		t.Fatalf("expected first start IsHydrate=false and second start IsHydrate=true, got %+v", runner.starts)
-	}
-	if runner.starts[1].Track != TrackWorker || runner.starts[1].ProviderID != direct.ProviderGemini {
-		t.Fatalf("expected hydrate hook context to carry target track=%q provider=%q, got %+v", TrackWorker, direct.ProviderGemini, runner.starts[1])
-	}
-	if runner.starts[1].WorkspacePath != "/workspace/repo" {
-		t.Fatalf("expected hydrate workspace path /workspace/repo, got %q", runner.starts[1].WorkspacePath)
+			runner.mu.Lock()
+			defer runner.mu.Unlock()
+			if len(runner.starts) != tc.wantStarts {
+				t.Fatalf("expected %d OnSessionStart calls, got %d", tc.wantStarts, len(runner.starts))
+			}
+			if tc.startDirect {
+				if runner.starts[0].IsHydrate || !runner.starts[1].IsHydrate {
+					t.Fatalf("expected create IsHydrate=false then switch IsHydrate=true, got %+v", runner.starts)
+				}
+				if runner.starts[1].Track != TrackWorker || runner.starts[1].ProviderID != direct.ProviderGemini || runner.starts[1].WorkspacePath != tc.workspace {
+					t.Fatalf("unexpected hydrate hook context: %+v", runner.starts[1])
+				}
+			}
+		})
 	}
 }

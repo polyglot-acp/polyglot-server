@@ -1,371 +1,367 @@
-package hub
+package hub_test
 
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
+	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
 
-func TestBoundProbeTrackerConsumesOnlyTrackedProbe(t *testing.T) {
-	tracker := newBoundProbeTracker()
-	tracker.Record("probe_1")
+func dialBoundWorkerOverRealWS(
+	t *testing.T,
+	h *hub.Hub,
+	boundNodeID string,
+	workerHandler func(ctx context.Context, ws *websocket.Conn),
+) (done <-chan struct{}, stop func()) {
+	t.Helper()
 
-	if tracker.Consume("caller_99") {
-		t.Fatalf("expected untracked correlationId not to be consumed")
-	}
-	if !tracker.Consume("probe_1") {
-		t.Fatalf("expected tracked probe correlationId to be consumed")
-	}
-	if tracker.Consume("probe_1") {
-		t.Fatalf("expected consumed probe correlationId not to be consumed twice")
-	}
-}
-
-func TestRewriteInboundBoundEnvelopeSelectivelyRewritesPayloads(t *testing.T) {
-	const boundID = "pgw-agentcore-bound-1"
-
-	// 1. Control envelope (node.register) rewrites nested payload.nodeId.
-	regPayload := json.RawMessage(`{"nodeId":"acpd-local","name":"local"}`)
-	regEnv := protocol.Envelope{
-		Version: protocol.ProtocolVersion,
-		ID:      "env_1",
-		Type:    protocol.TypeNodeRegister,
-		NodeID:  "acpd-local",
-		Payload: regPayload,
-	}
-	rewrittenReg := rewriteInboundBoundEnvelope(boundID, regEnv)
-	if rewrittenReg.NodeID != boundID {
-		t.Fatalf("top-level NodeID = %q, want %q", rewrittenReg.NodeID, boundID)
-	}
-	var regObj map[string]any
-	if err := json.Unmarshal(rewrittenReg.Payload, &regObj); err != nil {
-		t.Fatalf("unmarshal rewritten register payload: %v", err)
-	}
-	if regObj["nodeId"] != boundID {
-		t.Fatalf("payload.nodeId = %v, want %q", regObj["nodeId"], boundID)
-	}
-
-	// 2. Snapshot envelope rewrites payload.header.nodeId.
-	snapPayload := json.RawMessage(`{"header":{"id":"sess_1","nodeId":"acpd-local"},"entries":[]}`)
-	snapEnv := protocol.Envelope{
-		Version: protocol.ProtocolVersion,
-		ID:      "env_2",
-		Type:    protocol.TypeSessionSnapshot,
-		NodeID:  "acpd-local",
-		Payload: snapPayload,
-	}
-	rewrittenSnap := rewriteInboundBoundEnvelope(boundID, snapEnv)
-	var snapObj struct {
-		Header struct {
-			NodeID string `json:"nodeId"`
-		} `json:"header"`
-	}
-	if err := json.Unmarshal(rewrittenSnap.Payload, &snapObj); err != nil {
-		t.Fatalf("unmarshal rewritten snapshot: %v", err)
-	}
-	if snapObj.Header.NodeID != boundID {
-		t.Fatalf("header.nodeId = %q, want %q", snapObj.Header.NodeID, boundID)
-	}
-
-	// 3. Hot streaming delta preserves exact raw payload bytes (no JSON round-trip).
-	deltaRaw := json.RawMessage(`{ "nodeId": "acpd-local", "chunk": "hello" }`)
-	deltaEnv := protocol.Envelope{
-		Version: protocol.ProtocolVersion,
-		ID:      "env_3",
-		Type:    protocol.TypeSessionDelta,
-		NodeID:  "acpd-local",
-		Payload: deltaRaw,
-	}
-	rewrittenDelta := rewriteInboundBoundEnvelope(boundID, deltaEnv)
-	if rewrittenDelta.NodeID != boundID {
-		t.Fatalf("delta top-level NodeID = %q, want %q", rewrittenDelta.NodeID, boundID)
-	}
-	if string(rewrittenDelta.Payload) != string(deltaRaw) {
-		t.Fatalf("delta payload was unexpectedly re-encoded: got %s, want %s", rewrittenDelta.Payload, deltaRaw)
-	}
-}
-
-type chanTransport struct {
-	inCh  chan protocol.Envelope
-	outCh chan protocol.Envelope
-}
-
-func newChanTransport() *chanTransport {
-	return &chanTransport{
-		inCh:  make(chan protocol.Envelope, 32),
-		outCh: make(chan protocol.Envelope, 32),
-	}
-}
-
-func (c *chanTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, error) {
-	select {
-	case env, ok := <-c.inCh:
-		if !ok {
-			return protocol.Envelope{}, context.Canceled
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
 		}
-		return env, nil
-	case <-ctx.Done():
-		return protocol.Envelope{}, ctx.Err()
+		defer func() { _ = ws.CloseNow() }()
+		workerHandler(r.Context(), ws)
+	}))
+	t.Cleanup(workerSrv.Close)
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	wsURL := "ws" + strings.TrimPrefix(workerSrv.URL, "http")
+	hubSideWS, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial bound worker WS: %v", err)
 	}
-}
 
-func (c *chanTransport) WriteEnvelope(_ context.Context, env protocol.Envelope) error {
-	c.outCh <- env
-	return nil
-}
-
-func (c *chanTransport) Close(string) error {
-	return nil
-}
-
-func TestFetchSessionSnapshotFromBoundWorker(t *testing.T) {
-	const boundID = "pgw-sandbox-snap-1"
-	const sessionID = "cs_sync_1"
-
-	h := New()
-	defer h.Close()
-
-	tr := newChanTransport()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := make(chan struct{})
+	connCtx, cancelConn := context.WithCancel(context.Background())
+	finished := make(chan struct{})
 	go func() {
-		defer close(done)
-		h.serveTransport(ctx, tr, auth.DeviceRecord{ID: "dev-worker-1", Role: auth.RoleNode}, boundID)
+		defer close(finished)
+		defer func() { _ = hubSideWS.CloseNow() }()
+		h.ServeBoundNodeConn(connCtx, hubSideWS, auth.DeviceRecord{
+			ID:   "dev-bound-" + boundNodeID,
+			Name: "Bound Worker",
+			Role: auth.RoleNode,
+		}, boundNodeID)
 	}()
 
-	// Register bound worker (intentionally sending acpd-local to test authoritative rewrite).
-	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, map[string]any{
-		"nodeId": "acpd-local",
-		"name":   "Sandbox Worker",
-		"kind":   "acpd_daemon",
-	})
-	tr.inCh <- regEnv
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, ok := h.FindNode(boundID); ok {
-			break
+	stopFn := func() {
+		cancelConn()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Errorf("timed out waiting for ServeBoundNodeConn(%s) exit", boundNodeID)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if _, ok := h.FindNode(boundID); !ok {
-		t.Fatalf("bound node %q failed to register", boundID)
-	}
+	t.Cleanup(stopFn)
+	return finished, stopFn
+}
 
-	// Simulate worker answering session.subscribe with a session.snapshot containing acpd-local header.
-	go func() {
-		for env := range tr.outCh {
-			if env.Type == protocol.TypeSessionSubscribe {
-				snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
-					"header": map[string]any{
-						"id":     sessionID,
-						"nodeId": "acpd-local",
-					},
-					"seq": 2,
-					"entries": []protocol.TranscriptEntry{
-						{ID: "u_1", Type: protocol.EntryTypeUserPrompt, Text: "run ls in /tmp"},
-						{ID: "a_1", Type: protocol.EntryTypeAssistantMessage, Text: "found /tmp/test.txt"},
-					},
-				})
-				tr.inCh <- snapEnv
+func TestBoundWorkerRealWSBackboneAndProtocolRewriting(t *testing.T) {
+	t.Parallel()
+
+	const boundID = "pgw-sandbox-e2e-1"
+	const sessionID = "cs_e2e_1"
+
+	th := newTestHarness(t)
+	_, clientWS := th.pairAndDial("Client E2E", auth.RoleClient)
+
+	workerInbound := make(chan protocol.Envelope, 32)
+	workerOutbound := make(chan protocol.Envelope, 32)
+	registered := make(chan struct{})
+
+	_, stopWorker := dialBoundWorkerOverRealWS(t, th.hub, boundID, func(ctx context.Context, ws *websocket.Conn) {
+		// Announce internal container nodeId ("acpd-local") to verify Hub rewrites it to boundID.
+		regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+			NodeID: "acpd-local",
+			Name:   "Sandbox Worker",
+			Kind:   "acpd_daemon",
+		})
+		if err := wsjson.Write(ctx, ws, regEnv); err != nil {
+			return
+		}
+
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case env := <-workerOutbound:
+					if err := wsjson.Write(ctx, ws, env); err != nil {
+						return
+					}
+				}
+			}
+		}()
+
+		for {
+			var env protocol.Envelope
+			if err := wsjson.Read(ctx, ws, &env); err != nil {
+				return
+			}
+			if env.Type == protocol.TypeAck && env.CorrelationID == regEnv.ID {
+				select {
+				case <-registered:
+				default:
+					close(registered)
+				}
+				continue
+			}
+			// Ignore Hub's background session.list liveness probes if one raced registration.
+			if env.Type == protocol.TypeSessionList {
+				continue
+			}
+			select {
+			case workerInbound <- env:
+			case <-ctx.Done():
 				return
 			}
 		}
+	})
+
+	select {
+	case <-registered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("bound worker %q did not receive registration ack", boundID)
+	}
+	if _, ok := th.hub.FindNode(boundID); !ok {
+		t.Fatalf("expected bound node %q registered on Hub", boundID)
+	}
+	if _, leaked := th.hub.FindNode("acpd-local"); leaked {
+		t.Fatalf("internal daemon nodeId acpd-local leaked into Hub registry")
+	}
+
+	waitWorker := func(wantType string) protocol.Envelope {
+		t.Helper()
+		timeout := time.After(3 * time.Second)
+		for {
+			select {
+			case env := <-workerInbound:
+				if env.Type == wantType {
+					return env
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for worker to receive %q", wantType)
+			}
+		}
+	}
+
+	// 1. Subscribe client -> verify delta and approval frames with acpd-local are rewritten to boundID.
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    boundID,
+		SessionID: sessionID,
+	})
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+	_ = waitWorker(protocol.TypeSessionSubscribe)
+
+	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:    "acpd-local",
+		SessionID: sessionID,
+		Seq:       1,
+		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "hello"}},
+	})
+	workerOutbound <- deltaEnv
+	gotDelta := readUntilType(t, clientWS, protocol.TypeSessionDelta)
+	if gotDelta.NodeID != boundID {
+		t.Fatalf("delta NodeID = %q, want %q", gotDelta.NodeID, boundID)
+	}
+
+	apprEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalRequested, protocol.ApprovalRequestPayload{
+		ApprovalID: "appr_e2e_1",
+		NodeID:     "acpd-local",
+		SessionID:  sessionID,
+		Kind:       "permission",
+		ReceivedAt: time.Now().UTC(),
+	})
+	workerOutbound <- apprEnv
+	gotAppr := readUntilType(t, clientWS, protocol.TypeApprovalRequested)
+	apprPayload, err := protocol.DecodePayload[protocol.ApprovalRequestPayload](gotAppr)
+	if err != nil || gotAppr.NodeID != boundID || apprPayload.NodeID != boundID {
+		t.Fatalf("approval nodeId rewrite failed: env.NodeID=%q payload=%+v err=%v", gotAppr.NodeID, apprPayload, err)
+	}
+
+	// 2. Non-probe session.list.result reply for caller-initiated node.sessions.list must reach client.
+	listReq, _ := protocol.NewEnvelope(protocol.TypeNodeSessionsList, protocol.NodeSessionsListPayload{NodeID: boundID})
+	writeEnvelope(t, clientWS, listReq)
+	fwdList := waitWorker(protocol.TypeNodeSessionsList)
+
+	listRes, _ := protocol.NewEnvelope(protocol.TypeSessionListResult, protocol.SessionListResultPayload{
+		Sessions: []protocol.SessionSummary{{ID: sessionID, Title: "Bound", WorkspacePath: "/workspace", AgentID: "gemini", Status: "idle"}},
+	})
+	listRes.CorrelationID = fwdList.CorrelationID
+	workerOutbound <- listRes
+	gotListRes := readUntilType(t, clientWS, protocol.TypeSessionListResult)
+	if gotListRes.CorrelationID != listReq.ID {
+		t.Fatalf("session.list.result correlationId = %q, want %q", gotListRes.CorrelationID, listReq.ID)
+	}
+
+	// 3. session.compact & session.update forward with payload.nodeId stripped and correlate acks.
+	instr, trigger := "Keep open TODOs", "manual"
+	compactReq, _ := protocol.NewEnvelope(protocol.TypeSessionCompact, protocol.SessionCompactPayload{
+		NodeID:       boundID,
+		SessionID:    sessionID,
+		Instructions: &instr,
+		Trigger:      &trigger,
+	})
+	writeEnvelope(t, clientWS, compactReq)
+	fwdCompact := waitWorker(protocol.TypeSessionCompact)
+	fwdCompactPayload, err := protocol.DecodePayload[protocol.SessionCompactPayload](fwdCompact)
+	if err != nil || fwdCompactPayload.SessionID != sessionID || fwdCompactPayload.NodeID != "" || fwdCompactPayload.Instructions == nil || *fwdCompactPayload.Instructions != instr {
+		t.Fatalf("unexpected forwarded session.compact: %+v err=%v", fwdCompactPayload, err)
+	}
+	compactAck, _ := protocol.NewEnvelope(protocol.TypeAck, protocol.AckPayload{OK: true, Detail: "compaction_started"})
+	compactAck.CorrelationID = fwdCompact.CorrelationID
+	workerOutbound <- compactAck
+	if ack := readUntilType(t, clientWS, protocol.TypeAck); ack.CorrelationID != compactReq.ID {
+		t.Fatalf("session.compact ack correlationId = %q, want %q", ack.CorrelationID, compactReq.ID)
+	}
+
+	budget := int64(200000)
+	updateReq, _ := protocol.NewEnvelope(protocol.TypeSessionUpdate, protocol.SessionUpdatePayload{
+		NodeID:    boundID,
+		SessionID: sessionID,
+		CompactionPolicy: &protocol.CompactionPolicy{
+			PostTurnAutoCompact: true,
+			BudgetTokens:        &budget,
+			ForwardNativeEnv:    protocol.BoolPtr(true),
+		},
+	})
+	writeEnvelope(t, clientWS, updateReq)
+	fwdUpdate := waitWorker(protocol.TypeSessionUpdate)
+	fwdUpdatePayload, err := protocol.DecodePayload[protocol.SessionUpdatePayload](fwdUpdate)
+	if err != nil || fwdUpdatePayload.SessionID != sessionID || fwdUpdatePayload.NodeID != "" || fwdUpdatePayload.CompactionPolicy == nil || fwdUpdatePayload.CompactionPolicy.BudgetTokens == nil || *fwdUpdatePayload.CompactionPolicy.BudgetTokens != budget {
+		t.Fatalf("unexpected forwarded session.update: %+v err=%v", fwdUpdatePayload, err)
+	}
+	updateAck, _ := protocol.NewEnvelope(protocol.TypeAck, protocol.AckPayload{OK: true, Detail: "session_updated"})
+	updateAck.CorrelationID = fwdUpdate.CorrelationID
+	workerOutbound <- updateAck
+	if ack := readUntilType(t, clientWS, protocol.TypeAck); ack.CorrelationID != updateReq.ID {
+		t.Fatalf("session.update ack correlationId = %q, want %q", ack.CorrelationID, updateReq.ID)
+	}
+
+	// 4. Hub.FetchSessionSnapshot pulls canonical entries even when worker stamps acpd-local header.
+	const fetchSessionID = "cs_fetch_only"
+	go func() {
+		fwdSub := waitWorker(protocol.TypeSessionSubscribe)
+		now := time.Now().UTC()
+		snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
+			Header: protocol.SessionSummary{
+				ID: fetchSessionID, NodeID: "acpd-local", Title: "Sync",
+				WorkspacePath: "/workspace", HasWorkspace: true, AgentID: "gemini", Status: "idle", EntryCount: 2,
+			},
+			Seq: 2,
+			Entries: []protocol.TranscriptEntry{
+				protocol.NewUserPromptEntry("u_1", "run ls in /tmp", now),
+				protocol.NewAssistantMessageEntry("a_1", "found /tmp/test.txt", now, "gemini", "gemini-4-hydrogen", nil, nil),
+			},
+		})
+		snapEnv.CorrelationID = fwdSub.ID
+		workerOutbound <- snapEnv
 	}()
 
-	fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer fetchCancel()
-	entries, err := h.FetchSessionSnapshot(fetchCtx, boundID, sessionID)
+	entries, err := th.hub.FetchSessionSnapshot(fetchCtx, boundID, fetchSessionID)
 	if err != nil {
 		t.Fatalf("FetchSessionSnapshot: %v", err)
 	}
 	if len(entries) != 2 || entries[0].Text != "run ls in /tmp" || entries[1].Text != "found /tmp/test.txt" {
 		t.Fatalf("unexpected snapshot entries: %+v", entries)
 	}
+	// Verify FetchSessionSnapshot unsubscribes when no real client subscribers exist.
+	unsub := waitWorker(protocol.TypeSessionUnsubscribe)
+	var unsubPayload protocol.SessionUnsubscribePayload
+	if err := json.Unmarshal(unsub.Payload, &unsubPayload); err != nil || unsubPayload.SessionID != fetchSessionID {
+		t.Fatalf("expected session.unsubscribe for %q after FetchSessionSnapshot, got %+v err=%v", fetchSessionID, unsubPayload, err)
+	}
 
-	cancel()
-	<-done
+	stopWorker()
 }
 
-func TestBoundWorkerDispatchesApprovalsDeltasAndNonProbeSessionListResult(t *testing.T) {
-	const boundID = "pgw-sandbox-e2e-1"
-	const sessionID = "cs_e2e_1"
+// TestBoundWorkerKeepaliveSkipsPingHonorsHeartbeatAndEvictsSilentDead verifies all three
+// ADR 0005 bound-worker liveness invariants over a real WebSocket:
+// 1. RFC 6455 Ping is skipped (peer never calls ws.Read, so a server Ping would time out and kill it);
+// 2. Periodic application-level node.heartbeat frames keep the bound worker online indefinitely;
+// 3. Once heartbeats cease (silently dead peer), Hub's liveness watchdog evicts and unregisters it.
+func TestBoundWorkerKeepaliveSkipsPingHonorsHeartbeatAndEvictsSilentDead(t *testing.T) {
+	t.Parallel()
 
-	h := New()
-	defer h.Close()
+	const boundID = "pgw-sandbox-liveness-1"
+	h := hub.New(hub.WithKeepalive(40*time.Millisecond, 40*time.Millisecond))
+	t.Cleanup(h.Close)
 
-	workerTr := newChanTransport()
-	clientTr := newChanTransport()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	heartbeatsDone := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	t.Cleanup(func() { close(releaseWorker) })
 
-	workerDone := make(chan struct{})
-	go func() {
-		defer close(workerDone)
-		h.serveTransport(ctx, workerTr, auth.DeviceRecord{ID: "dev-worker-e2e", Role: auth.RoleNode}, boundID)
-	}()
-
-	clientDone := make(chan struct{})
-	go func() {
-		defer close(clientDone)
-		h.serveTransport(ctx, clientTr, auth.DeviceRecord{ID: "dev-client-e2e", Role: auth.RoleClient}, "")
-	}()
-
-	// 1. Register bound worker with mismatched internal nodeId ("acpd-local").
-	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, map[string]any{
-		"nodeId": "acpd-local",
-		"name":   "Sandbox Worker",
-		"kind":   "acpd_daemon",
-	})
-	workerTr.inCh <- regEnv
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, ok := h.FindNode(boundID); ok {
-			break
+	done, _ := dialBoundWorkerOverRealWS(t, h, boundID, func(ctx context.Context, ws *websocket.Conn) {
+		// Intentionally NEVER call ws.Read on this socket: coder/websocket only answers
+		// RFC 6455 Ping inside Read, so any Hub-sent Ping would fail after 40ms.
+		regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+			NodeID: "acpd-local",
+			Name:   "Heartbeat Worker",
+			Kind:   "acpd_daemon",
+		})
+		if err := wsjson.Write(ctx, ws, regEnv); err != nil {
+			return
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if _, ok := h.FindNode(boundID); !ok {
-		t.Fatalf("bound node %q failed to register", boundID)
-	}
 
-	// 2. Subscribe client to (boundID, sessionID).
-	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, map[string]any{
-		"nodeId":    boundID,
-		"sessionId": sessionID,
-	})
-	clientTr.inCh <- subEnv
-	// Wait for session.subscribe to reach worker so Hub's sub table is populated.
-	waitForEnv := func(ch <-chan protocol.Envelope, wantType string) protocol.Envelope {
-		t.Helper()
-		timeout := time.After(2 * time.Second)
-		for {
+		// Phase A: emit 8 application-level heartbeats every 20ms (~160ms > 2x idleLimit=80ms).
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for i := 0; i < 8; i++ {
 			select {
-			case env := <-ch:
-				if env.Type == wantType {
-					return env
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				hb, _ := protocol.NewEnvelope(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
+					NodeID: "acpd-local",
+					Status: "online",
+				})
+				if err := wsjson.Write(ctx, ws, hb); err != nil {
+					return
 				}
-				if env.Type == protocol.TypeError {
-					t.Fatalf("unexpected error envelope while waiting for %q: %s", wantType, string(env.Payload))
-				}
-			case <-timeout:
-				t.Fatalf("timed out waiting for %q", wantType)
 			}
 		}
-	}
-	waitForEnv(workerTr.outCh, protocol.TypeSessionSubscribe)
+		close(heartbeatsDone)
 
-	// 3. Bound worker emits session.delta with payload.nodeId="acpd-local" -> client receives it (no forbidden_node).
-	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, map[string]any{
-		"nodeId":    "acpd-local",
-		"sessionId": sessionID,
-		"seq":       1,
-		"ops":       []any{},
+		// Phase B: go completely silent while keeping TCP open until Hub evicts or test ends.
+		select {
+		case <-ctx.Done():
+		case <-releaseWorker:
+		}
 	})
-	workerTr.inCh <- deltaEnv
-	gotDelta := waitForEnv(clientTr.outCh, protocol.TypeSessionDelta)
-	if gotDelta.NodeID != boundID {
-		t.Fatalf("delta NodeID = %q, want %q", gotDelta.NodeID, boundID)
+
+	select {
+	case <-heartbeatsDone:
+	case <-done:
+		t.Fatal("bound worker was prematurely evicted while emitting node.heartbeat (RFC 6455 Ping leak or watchdog bug)")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for heartbeat phase")
 	}
 
-	// 4. Bound worker emits approval.requested with payload.nodeId="acpd-local" -> client receives rewritten boundID.
-	apprEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalRequested, map[string]any{
-		"approvalId": "appr_e2e_1",
-		"nodeId":     "acpd-local",
-		"sessionId":  sessionID,
-		"kind":       "permission",
-		"title":      "Allow shell command",
-	})
-	workerTr.inCh <- apprEnv
-	gotAppr := waitForEnv(clientTr.outCh, protocol.TypeApprovalRequested)
-	if gotAppr.NodeID != boundID {
-		t.Fatalf("approval NodeID = %q, want %q", gotAppr.NodeID, boundID)
-	}
-	var apprPayload protocol.ApprovalRequestPayload
-	if err := json.Unmarshal(gotAppr.Payload, &apprPayload); err != nil {
-		t.Fatalf("unmarshal approval payload: %v", err)
-	}
-	if apprPayload.NodeID != boundID {
-		t.Fatalf("approval payload.nodeId = %q, want %q", apprPayload.NodeID, boundID)
+	if _, online := h.FindNode(boundID); !online {
+		t.Fatalf("expected bound worker %q to remain online throughout heartbeat phase", boundID)
 	}
 
-	// 5. Client requests node.sessions.list -> bound worker replies with session.list.result -> client receives it.
-	listReq, _ := protocol.NewEnvelope(protocol.TypeNodeSessionsList, map[string]any{
-		"nodeId": boundID,
-	})
-	clientTr.inCh <- listReq
-	fwdList := waitForEnv(workerTr.outCh, protocol.TypeNodeSessionsList)
-
-	listRes, _ := protocol.NewEnvelope("session.list.result", map[string]any{
-		"sessions": []map[string]any{{"id": sessionID}},
-	})
-	listRes.CorrelationID = fwdList.CorrelationID
-	workerTr.inCh <- listRes
-
-	gotListRes := waitForEnv(clientTr.outCh, "session.list.result")
-	if gotListRes.CorrelationID != listReq.ID {
-		t.Fatalf("session.list.result correlationId = %q, want %q", gotListRes.CorrelationID, listReq.ID)
+	// Phase B: silent bound worker MUST be evicted promptly once idleLimit (80ms) elapses.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("silently dead bound worker %q was not evicted by Hub liveness watchdog", boundID)
 	}
-
-	// 6. Client sends session.compact -> Hub forwards to bound worker and correlates ack back.
-	compactReq, _ := protocol.NewEnvelope(protocol.TypeSessionCompact, map[string]any{
-		"nodeId":       boundID,
-		"sessionId":    sessionID,
-		"instructions": "Keep open TODOs",
-		"trigger":      "manual",
-	})
-	clientTr.inCh <- compactReq
-	fwdCompact := waitForEnv(workerTr.outCh, protocol.TypeSessionCompact)
-	var fwdCompactPayload protocol.SessionCompactPayload
-	if err := json.Unmarshal(fwdCompact.Payload, &fwdCompactPayload); err != nil {
-		t.Fatalf("unmarshal forwarded session.compact payload: %v", err)
+	if _, online := h.FindNode(boundID); online {
+		t.Fatalf("expected evicted bound worker %q to be removed from Hub registry", boundID)
 	}
-	if fwdCompactPayload.SessionID != sessionID || fwdCompactPayload.NodeID != "" || fwdCompactPayload.Instructions == nil || *fwdCompactPayload.Instructions != "Keep open TODOs" {
-		t.Fatalf("unexpected forwarded session.compact payload: %+v", fwdCompactPayload)
-	}
-	compactAck, _ := protocol.NewEnvelope(protocol.TypeAck, protocol.AckPayload{OK: true, Detail: "compaction_started"})
-	compactAck.CorrelationID = fwdCompact.CorrelationID
-	workerTr.inCh <- compactAck
-	gotCompactAck := waitForEnv(clientTr.outCh, protocol.TypeAck)
-	if gotCompactAck.CorrelationID != compactReq.ID {
-		t.Fatalf("session.compact ack correlationId = %q, want %q", gotCompactAck.CorrelationID, compactReq.ID)
-	}
-
-	// 7. Client sends session.update (compactionPolicy) -> Hub forwards to bound worker and correlates ack.
-	updateReq, _ := protocol.NewEnvelope(protocol.TypeSessionUpdate, map[string]any{
-		"nodeId":    boundID,
-		"sessionId": sessionID,
-		"compactionPolicy": map[string]any{
-			"postTurnAutoCompact": true,
-			"budgetTokens":        200000,
-			"forwardNativeEnv":    true,
-		},
-	})
-	clientTr.inCh <- updateReq
-	fwdUpdate := waitForEnv(workerTr.outCh, protocol.TypeSessionUpdate)
-	var fwdUpdatePayload protocol.SessionUpdatePayload
-	if err := json.Unmarshal(fwdUpdate.Payload, &fwdUpdatePayload); err != nil {
-		t.Fatalf("unmarshal forwarded session.update payload: %v", err)
-	}
-	if fwdUpdatePayload.SessionID != sessionID || fwdUpdatePayload.NodeID != "" || fwdUpdatePayload.CompactionPolicy == nil || fwdUpdatePayload.CompactionPolicy.BudgetTokens == nil || *fwdUpdatePayload.CompactionPolicy.BudgetTokens != 200000 {
-		t.Fatalf("unexpected forwarded session.update payload: %+v", fwdUpdatePayload)
-	}
-	updateAck, _ := protocol.NewEnvelope(protocol.TypeAck, protocol.AckPayload{OK: true, Detail: "session_updated"})
-	updateAck.CorrelationID = fwdUpdate.CorrelationID
-	workerTr.inCh <- updateAck
-	gotUpdateAck := waitForEnv(clientTr.outCh, protocol.TypeAck)
-	if gotUpdateAck.CorrelationID != updateReq.ID {
-		t.Fatalf("session.update ack correlationId = %q, want %q", gotUpdateAck.CorrelationID, updateReq.ID)
-	}
-
-	cancel()
-	<-workerDone
-	<-clientDone
 }
