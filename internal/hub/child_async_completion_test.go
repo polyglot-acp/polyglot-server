@@ -464,3 +464,151 @@ func TestChildCompletedNormalizesWhitespaceParentNodeID(t *testing.T) {
 		t.Fatalf("whitespace parentNodeId should be normalized to nil, got %q", *p.ParentNodeID)
 	}
 }
+
+func TestBoundWorkerInboundSelfNodeIDNormalizedForSameNodeChildFlows(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, clientWS := th.pairAndDial("Client", auth.RoleClient)
+
+	const boundID = "pgw-worker-self-norm"
+	registered := make(chan struct{})
+	received := make(chan protocol.Envelope, 8)
+
+	_, stopWorker := dialBoundWorkerOverRealWS(t, th.hub, boundID, func(ctx context.Context, ws *websocket.Conn) {
+		regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+			NodeID: "acpd-local",
+			Name:   "Bound Norm Worker",
+			Kind:   "acpd_daemon",
+		})
+		if err := wsjson.Write(ctx, ws, regEnv); err != nil {
+			return
+		}
+		for {
+			var env protocol.Envelope
+			if err := wsjson.Read(ctx, ws, &env); err != nil {
+				return
+			}
+			if env.Type == protocol.TypeAck && env.CorrelationID == regEnv.ID {
+				close(registered)
+				break
+			}
+		}
+		for {
+			var env protocol.Envelope
+			if err := wsjson.Read(ctx, ws, &env); err != nil {
+				return
+			}
+			select {
+			case received <- env:
+			case <-ctx.Done():
+				return
+			}
+		}
+	})
+	defer stopWorker()
+
+	select {
+	case <-registered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("bound worker %q did not register", boundID)
+	}
+
+	readBound := func(wantType string) protocol.Envelope {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case env := <-received:
+				if env.Type == wantType {
+					return env
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for bound worker %s", wantType)
+			}
+		}
+	}
+
+	selfID := boundID
+	remoteID := "node-desktop-remote"
+
+	// 1. session.create: self parentNodeId -> nil, remote parentNodeId preserved.
+	titleSelf := "Same-node child"
+	createSelf, _ := protocol.NewEnvelope(protocol.TypeSessionCreate, protocol.SessionCreatePayload{
+		NodeID:       boundID,
+		Title:        &titleSelf,
+		ParentNodeID: &selfID,
+	})
+	createSelf.NodeID = boundID
+	writeEnvelope(t, clientWS, createSelf)
+	gotCreateSelf, _ := protocol.DecodePayload[protocol.SessionCreatePayload](readBound(protocol.TypeSessionCreate))
+	if gotCreateSelf.ParentNodeID != nil {
+		t.Fatalf("session.create self parentNodeId = %q, want nil", *gotCreateSelf.ParentNodeID)
+	}
+
+	titleRemote := "Remote-parent child"
+	createRemote, _ := protocol.NewEnvelope(protocol.TypeSessionCreate, protocol.SessionCreatePayload{
+		NodeID:       boundID,
+		Title:        &titleRemote,
+		ParentNodeID: &remoteID,
+	})
+	createRemote.NodeID = boundID
+	writeEnvelope(t, clientWS, createRemote)
+	gotCreateRemote, _ := protocol.DecodePayload[protocol.SessionCreatePayload](readBound(protocol.TypeSessionCreate))
+	if gotCreateRemote.ParentNodeID == nil || *gotCreateRemote.ParentNodeID != remoteID {
+		t.Fatalf("session.create remote parentNodeId = %v, want %q", gotCreateRemote.ParentNodeID, remoteID)
+	}
+
+	// 2. orchestration.send_to_session: self callerNodeId -> nil, remote callerNodeId preserved.
+	target := boundID
+	dispSelf, _ := protocol.NewEnvelope(protocol.TypeSendToSession, protocol.SessionDispatchPayload{
+		CallerNodeID: &selfID,
+		TargetNodeID: &target,
+		Prompt:       "Run same-node delegated task",
+	})
+	dispSelf.NodeID = boundID
+	writeEnvelope(t, clientWS, dispSelf)
+	gotDispSelf, _ := protocol.DecodePayload[protocol.SessionDispatchPayload](readBound(protocol.TypeSendToSession))
+	if gotDispSelf.CallerNodeID != nil {
+		t.Fatalf("send_to_session self callerNodeId = %q, want nil", *gotDispSelf.CallerNodeID)
+	}
+
+	dispRemote, _ := protocol.NewEnvelope(protocol.TypeSendToSession, protocol.SessionDispatchPayload{
+		CallerNodeID: &remoteID,
+		TargetNodeID: &target,
+		Prompt:       "Run remote delegated task",
+	})
+	dispRemote.NodeID = boundID
+	writeEnvelope(t, clientWS, dispRemote)
+	gotDispRemote, _ := protocol.DecodePayload[protocol.SessionDispatchPayload](readBound(protocol.TypeSendToSession))
+	if gotDispRemote.CallerNodeID == nil || *gotDispRemote.CallerNodeID != remoteID {
+		t.Fatalf("send_to_session remote callerNodeId = %v, want %q", gotDispRemote.CallerNodeID, remoteID)
+	}
+
+	// 3. session.prompt: self sourceNodeId -> nil, remote sourceNodeId preserved.
+	promptSelf, _ := protocol.NewEnvelope(protocol.TypeSessionPrompt, protocol.SessionPromptPayload{
+		NodeID:       boundID,
+		SessionID:    "sess-1",
+		Prompt:       "Same-node prompt",
+		SourceNodeID: &selfID,
+	})
+	promptSelf.NodeID = boundID
+	writeEnvelope(t, clientWS, promptSelf)
+	gotPromptSelf, _ := protocol.DecodePayload[protocol.SessionPromptPayload](readBound(protocol.TypeSessionPrompt))
+	if gotPromptSelf.SourceNodeID != nil {
+		t.Fatalf("session.prompt self sourceNodeId = %q, want nil", *gotPromptSelf.SourceNodeID)
+	}
+
+	promptRemote, _ := protocol.NewEnvelope(protocol.TypeSessionPrompt, protocol.SessionPromptPayload{
+		NodeID:       boundID,
+		SessionID:    "sess-1",
+		Prompt:       "Remote prompt",
+		SourceNodeID: &remoteID,
+	})
+	promptRemote.NodeID = boundID
+	writeEnvelope(t, clientWS, promptRemote)
+	gotPromptRemote, _ := protocol.DecodePayload[protocol.SessionPromptPayload](readBound(protocol.TypeSessionPrompt))
+	if gotPromptRemote.SourceNodeID == nil || *gotPromptRemote.SourceNodeID != remoteID {
+		t.Fatalf("session.prompt remote sourceNodeId = %v, want %q", gotPromptRemote.SourceNodeID, remoteID)
+	}
+}

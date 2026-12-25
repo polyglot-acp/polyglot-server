@@ -35,6 +35,9 @@ func (h *Hub) handleSessionCreate(peer *Peer, env protocol.Envelope) {
 	h.mu.Unlock()
 
 	payload.NodeID = targetNodeID
+	if boundID := nodePeer.BoundNodeID(); boundID != "" && payload.ParentNodeID != nil && strings.TrimSpace(*payload.ParentNodeID) == boundID {
+		payload.ParentNodeID = nil
+	}
 	fwd, err := protocol.NewEnvelope(protocol.TypeSessionCreate, payload)
 	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
@@ -706,6 +709,9 @@ func (h *Hub) handleSessionDispatch(peer *Peer, env protocol.Envelope) {
 
 	if callerNode := peer.NodeID(); callerNode != "" && derefString(payload.CallerNodeID) == "" {
 		payload.CallerNodeID = &callerNode
+	}
+	if boundID := entry.peer.BoundNodeID(); boundID != "" && payload.CallerNodeID != nil && strings.TrimSpace(*payload.CallerNodeID) == boundID {
+		payload.CallerNodeID = nil
 	}
 	payload.TargetNodeID = &targetNodeID
 
