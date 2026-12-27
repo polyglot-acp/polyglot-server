@@ -49,9 +49,14 @@ func newTestHarness(t *testing.T, opts ...hub.Option) *testHarness {
 
 func (th *testHarness) pairAndDial(name, role string) (auth.DeviceRecord, *websocket.Conn) {
 	th.t.Helper()
-	code, err := th.store.GeneratePairingCode(5*time.Minute, name)
+	return th.pairAndDialForUser(name, role, "")
+}
+
+func (th *testHarness) pairAndDialForUser(name, role, userID string) (auth.DeviceRecord, *websocket.Conn) {
+	th.t.Helper()
+	code, err := th.store.GeneratePairingCodeForUser(5*time.Minute, name, userID)
 	if err != nil {
-		th.t.Fatalf("GeneratePairingCode(%s) error = %v", name, err)
+		th.t.Fatalf("GeneratePairingCodeForUser(%s, %s) error = %v", name, userID, err)
 	}
 	dev, token, err := th.store.RedeemPairingCode(code.Code, name, role)
 	if err != nil {

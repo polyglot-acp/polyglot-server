@@ -8,6 +8,17 @@ import (
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
 
+// pendingKnowledgeRequest binds an in-flight ADR 0016 knowledge.* RPC to its
+// exact requester, target authority peer, and expected response type under a
+// Hub-generated relay correlation ID. Access is guarded by Hub.mu.
+type pendingKnowledgeRequest struct {
+	requester       *Peer
+	requesterReqID  string
+	targetPeer      *Peer
+	targetNodeID    string
+	expectedResType string
+}
+
 // sameKnowledgeTenant enforces fail-closed UserID tenant isolation for ADR 0016
 // knowledge.* C2C relay envelopes:
 //   - Owned multi-user devices (UserID != "") may ONLY reach peers with the exact
@@ -18,39 +29,61 @@ func sameKnowledgeTenant(a, b auth.DeviceRecord) bool {
 	return strings.TrimSpace(a.UserID) == strings.TrimSpace(b.UserID)
 }
 
-func (h *Hub) handleKnowledgeRequest(peer *Peer, env protocol.Envelope) {
-	var route protocol.KnowledgeRouteTargetPayload
-	if len(env.Payload) > 0 {
-		decoded, err := protocol.DecodePayload[protocol.KnowledgeRouteTargetPayload](env)
-		if err != nil {
-			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
-			return
-		}
-		route = decoded
+func expectedKnowledgeResponseType(reqType string) string {
+	switch reqType {
+	case protocol.TypeKnowledgeSnapshotReq:
+		return protocol.TypeKnowledgeSnapshotRes
+	case protocol.TypeKnowledgePatchesReq:
+		return protocol.TypeKnowledgePatchesRes
+	case protocol.TypeKnowledgePatchCommitReq:
+		return protocol.TypeKnowledgePatchCommitRes
+	default:
+		return ""
 	}
+}
 
-	targetNodeID := firstNonEmpty(env.NodeID, route.NodeID)
-	if targetNodeID == "" {
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", fmt.Sprintf("%s requires target nodeId", env.Type)))
+func (h *Hub) handleKnowledgeRequest(peer *Peer, env protocol.Envelope) {
+	reqID := strings.TrimSpace(env.ID)
+	if reqID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", fmt.Sprintf("%s requires non-empty id", env.Type)))
 		return
 	}
 
+	targetNodeID := strings.TrimSpace(env.NodeID)
+	if targetNodeID == "" && len(env.Payload) > 0 {
+		route, err := protocol.DecodePayload[protocol.KnowledgeRouteTargetPayload](env)
+		if err != nil {
+			peer.SendPriority(protocol.NewErrorEnvelope(reqID, "invalid_payload", err.Error()))
+			return
+		}
+		targetNodeID = strings.TrimSpace(route.NodeID)
+	}
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(reqID, "invalid_payload", fmt.Sprintf("%s requires target nodeId", env.Type)))
+		return
+	}
+
+	relayCorrID := protocol.NewMessageID()
 	h.mu.Lock()
 	entry, ok := h.nodes[targetNodeID]
 	if !ok {
 		h.mu.Unlock()
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
+		peer.SendPriority(protocol.NewErrorEnvelope(reqID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
 		return
 	}
 	if !sameKnowledgeTenant(peer.device, entry.peer.device) {
 		h.mu.Unlock()
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", fmt.Sprintf("cross-tenant knowledge relay to node %q is forbidden", targetNodeID)))
+		peer.SendPriority(protocol.NewErrorEnvelope(reqID, "forbidden", fmt.Sprintf("cross-tenant knowledge relay to node %q is forbidden", targetNodeID)))
 		return
 	}
-	if env.ID != "" {
-		h.pendingRequests[env.ID] = peer
-	}
 	nodePeer := entry.peer
+	h.pendingKnowledge[relayCorrID] = &pendingKnowledgeRequest{
+		requester:       peer,
+		requesterReqID:  reqID,
+		targetPeer:      nodePeer,
+		targetNodeID:    targetNodeID,
+		expectedResType: expectedKnowledgeResponseType(env.Type),
+	}
 	h.mu.Unlock()
 
 	// Stateless opaque forwarding: zero bytes persisted, zero schema coupling to Stage 2 cards/edges.
@@ -60,7 +93,7 @@ func (h *Hub) handleKnowledgeRequest(peer *Peer, env protocol.Envelope) {
 		Type:          env.Type,
 		Timestamp:     h.now().UTC(),
 		NodeID:        targetNodeID,
-		CorrelationID: env.ID,
+		CorrelationID: relayCorrID,
 		Payload:       env.Payload,
 	}
 	if len(fwd.Payload) == 0 {
@@ -76,29 +109,33 @@ func (h *Hub) handleKnowledgeResponse(peer *Peer, env protocol.Envelope) {
 	}
 
 	h.mu.Lock()
-	target, ok := h.pendingRequests[corr]
-	if !ok || target == nil {
+	pending, ok := h.pendingKnowledge[corr]
+	if !ok || pending == nil {
 		h.mu.Unlock()
 		return
 	}
-	if !sameKnowledgeTenant(peer.device, target.device) {
+	if pending.targetPeer != peer || !sameKnowledgeTenant(peer.device, pending.requester.device) {
 		h.mu.Unlock()
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", "cross-tenant knowledge response is forbidden"))
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", "unauthorized knowledge response is forbidden"))
 		return
 	}
-	delete(h.pendingRequests, corr)
+	if env.Type != pending.expectedResType {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", fmt.Sprintf("expected %s response, got %s", pending.expectedResType, env.Type)))
+		return
+	}
+	delete(h.pendingKnowledge, corr)
 	h.mu.Unlock()
 
-	if target == peer {
+	if pending.requester == nil || pending.requester == peer {
 		return
 	}
 
 	out := env
 	out.Version = protocol.ProtocolVersion
-	if out.NodeID == "" {
-		out.NodeID = peer.NodeID()
-	}
-	target.SendPriority(out)
+	out.CorrelationID = pending.requesterReqID
+	out.NodeID = pending.targetNodeID
+	pending.requester.SendPriority(out)
 }
 
 func (h *Hub) handleKnowledgeChanged(peer *Peer, env protocol.Envelope) {
@@ -108,7 +145,7 @@ func (h *Hub) handleKnowledgeChanged(peer *Peer, env protocol.Envelope) {
 		return
 	}
 	authorityNodeID := strings.TrimSpace(payload.AuthorityNodeID)
-	if authorityNodeID == "" || payload.Rev < 0 {
+	if authorityNodeID == "" || payload.Rev == nil || *payload.Rev < 0 {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "knowledge.changed requires non-empty authorityNodeId and non-negative rev"))
 		return
 	}

@@ -130,6 +130,7 @@ type Hub struct {
 	approvals         map[string]*pendingApproval
 	resolvedApprovals *idempotencyWindow
 	pendingRequests   map[string]*Peer
+	pendingKnowledge  map[string]*pendingKnowledgeRequest
 	pendingSnapshots  map[string]*Peer
 	pendingHTTPRPC    map[string]*pendingHTTPRPCWaiter
 	snapshotWaiters   map[sessionKey][]chan protocol.Envelope
@@ -156,6 +157,7 @@ func New(opts ...Option) *Hub {
 		approvals:          make(map[string]*pendingApproval),
 		resolvedApprovals:  newIdempotencyWindow(defaultIdempotencyCap),
 		pendingRequests:    make(map[string]*Peer),
+		pendingKnowledge:   make(map[string]*pendingKnowledgeRequest),
 		pendingSnapshots:   make(map[string]*Peer),
 		pendingHTTPRPC:     make(map[string]*pendingHTTPRPCWaiter),
 		snapshotWaiters:    make(map[sessionKey][]chan protocol.Envelope),
@@ -556,6 +558,10 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 			env     protocol.Envelope
 			targets []*Peer
 		}
+		knowledgeOfflineNotifies []struct {
+			requester *Peer
+			env       protocol.Envelope
+		}
 		presenceEnv     *protocol.Envelope
 		presenceTargets []*Peer
 	)
@@ -567,6 +573,21 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 	for reqID, waiter := range h.pendingRequests {
 		if waiter == peer {
 			delete(h.pendingRequests, reqID)
+		}
+	}
+	for corrID, pending := range h.pendingKnowledge {
+		if pending.requester == peer {
+			delete(h.pendingKnowledge, corrID)
+			continue
+		}
+		if pending.targetPeer == peer {
+			delete(h.pendingKnowledge, corrID)
+			errEnv := protocol.NewErrorEnvelope(pending.requesterReqID, "node_offline", fmt.Sprintf("node %q disconnected", pending.targetNodeID))
+			errEnv.NodeID = pending.targetNodeID
+			knowledgeOfflineNotifies = append(knowledgeOfflineNotifies, struct {
+				requester *Peer
+				env       protocol.Envelope
+			}{requester: pending.requester, env: errEnv})
 		}
 	}
 	for reqID, waiter := range h.pendingSnapshots {
@@ -723,6 +744,10 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 		for _, target := range b.targets {
 			target.SendPriority(b.env)
 		}
+	}
+
+	for _, n := range knowledgeOfflineNotifies {
+		n.requester.SendPriority(n.env)
 	}
 
 	if presenceEnv != nil {

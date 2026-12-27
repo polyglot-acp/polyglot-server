@@ -11,5 +11,5 @@ type KnowledgeRouteTargetPayload struct {
 // Primary Knowledge Authority to same-tenant peers after advancing rev (ADR 0016).
 type KnowledgeChangedPayload struct {
 	AuthorityNodeID string `json:"authorityNodeId"`
-	Rev             int64  `json:"rev"`
+	Rev             *int64 `json:"rev"`
 }

@@ -626,6 +626,27 @@ func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {
 		return
 	}
 	h.mu.Lock()
+	if kp, kOk := h.pendingKnowledge[corr]; kOk {
+		if kp.targetPeer != peer || !sameKnowledgeTenant(peer.device, kp.requester.device) {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", "unauthorized knowledge reply is forbidden"))
+			return
+		}
+		if env.Type == protocol.TypeError {
+			delete(h.pendingKnowledge, corr)
+			h.mu.Unlock()
+			if kp.requester != nil && kp.requester != peer {
+				out := env
+				out.Version = protocol.ProtocolVersion
+				out.CorrelationID = kp.requesterReqID
+				out.NodeID = kp.targetNodeID
+				kp.requester.SendPriority(out)
+			}
+			return
+		}
+		h.mu.Unlock()
+		return
+	}
 	target, ok := h.pendingRequests[corr]
 	if ok {
 		delete(h.pendingRequests, corr)

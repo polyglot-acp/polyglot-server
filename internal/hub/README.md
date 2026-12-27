@@ -19,6 +19,7 @@ Real-time WebSocket data plane (`/v1/ws`) powering pure C2C Desktop relay, Node 
 - `presence.go`: Node registration, heartbeat, inventory fanout, delta status updates, and presence/inventory envelope builders.
 - `rpc_routing.go`: Correlated session/branch/host RPC forwarding (`session.*`, `branch.*`, `node.*`, `shell.*`, `session.dispatch`) and correlated reply routing.
 - `session_relay.go`: Session subscription/unsubscription, `session.snapshot` / `session.delta` streaming relay, and prompt send/cancel/queue forwarding.
+- `knowledge_relay.go`: Stateless, tenant-isolated C2C forwarding for `knowledge.*` RPCs and `knowledge.changed` invalidation fan-out (ADR 0016).
 - `approval.go`: Single-winner `approval.request` / `approval.decide` / `approval.resolved` arbitration.
 - `bound_worker.go`: Inbound bound-worker handshake, liveness probing, provisional registration, and `FetchSessionSnapshot` (ADR 0005).
 - `conn.go`: `FrameTransport`, WebSocket transport (`wsTransport`), `Peer`, and keepalive loop.
