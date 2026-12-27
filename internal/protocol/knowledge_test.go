@@ -61,11 +61,13 @@ func TestKnowledgeProtocolMatchesSoTSchemaAndGoldenFixtures(t *testing.T) {
 	if err := json.Unmarshal(fixtureRaw, &bundle); err != nil {
 		t.Fatalf("parse knowledge_v1_golden.json: %v", err)
 	}
-	if len(bundle.Envelopes) != len(gotTypes) {
-		t.Fatalf("golden envelope count = %d, want %d", len(bundle.Envelopes), len(gotTypes))
+	if len(bundle.Envelopes) < len(gotTypes) {
+		t.Fatalf("golden envelope count = %d, want at least %d", len(bundle.Envelopes), len(gotTypes))
 	}
 
+	seenTypes := make(map[string]bool, len(gotTypes))
 	for _, env := range bundle.Envelopes {
+		seenTypes[env.Type] = true
 		if err := env.Validate(); err != nil {
 			t.Fatalf("golden envelope %s (%s) Validate() error = %v", env.ID, env.Type, err)
 		}
@@ -80,6 +82,11 @@ func TestKnowledgeProtocolMatchesSoTSchemaAndGoldenFixtures(t *testing.T) {
 			if err != nil || changed.AuthorityNodeID != env.NodeID || changed.Rev == nil || *changed.Rev < 0 {
 				t.Fatalf("knowledge.changed payload = %+v (err=%v), want authorityNodeId=%q and non-negative rev", changed, err, env.NodeID)
 			}
+		}
+	}
+	for _, wantType := range gotTypes {
+		if !seenTypes[wantType] {
+			t.Fatalf("golden envelopes missing message type %q", wantType)
 		}
 	}
 
