@@ -521,6 +521,16 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleHostHookInvoke(peer, env)
 	case protocol.TypeHostHookResult:
 		h.handleHostHookResult(peer, env)
+	case protocol.TypeKnowledgeSnapshotReq,
+		protocol.TypeKnowledgePatchesReq,
+		protocol.TypeKnowledgePatchCommitReq:
+		h.handleKnowledgeRequest(peer, env)
+	case protocol.TypeKnowledgeSnapshotRes,
+		protocol.TypeKnowledgePatchesRes,
+		protocol.TypeKnowledgePatchCommitRes:
+		h.handleKnowledgeResponse(peer, env)
+	case protocol.TypeKnowledgeChanged:
+		h.handleKnowledgeChanged(peer, env)
 	case protocol.TypeAck, protocol.TypeError:
 		h.handleCorrelatedReply(peer, env)
 	default:

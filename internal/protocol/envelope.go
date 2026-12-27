@@ -91,6 +91,15 @@ const (
 	// Lifecycle hook Host RPC (ADR 0008): blocking protocol-boundary callbacks between acpd-core and Host.
 	TypeHostHookInvoke = "host.hook.invoke"
 	TypeHostHookResult = "host.hook.result"
+
+	// Unified Knowledge & Session Taxonomy C2C Relay (ADR 0016): stateless tenant-isolated forwarding.
+	TypeKnowledgeSnapshotReq    = "knowledge.snapshot.req"
+	TypeKnowledgeSnapshotRes    = "knowledge.snapshot.res"
+	TypeKnowledgePatchesReq     = "knowledge.patches.req"
+	TypeKnowledgePatchesRes     = "knowledge.patches.res"
+	TypeKnowledgePatchCommitReq = "knowledge.patch.commit.req"
+	TypeKnowledgePatchCommitRes = "knowledge.patch.commit.res"
+	TypeKnowledgeChanged        = "knowledge.changed"
 )
 
 var (
