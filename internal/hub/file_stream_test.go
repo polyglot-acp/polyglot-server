@@ -496,3 +496,80 @@ func TestFileStreamCrossTenantIsolation(t *testing.T) {
 		t.Logf("close ws: %v", err)
 	}
 }
+
+func TestFileStreamIfNoneMatchNotModified(t *testing.T) {
+	store, h, srv := newFileStreamTestServer(t)
+
+	nodeToken := pairTokenForUser(t, store, "usr_alice", "desktop-etag", auth.RoleNode)
+	clientToken := pairTokenForUser(t, store, "usr_alice", "mobile-etag", auth.RoleClient)
+
+	nodeWS := dialWithToken(t, srv, nodeToken)
+	registerNode(t, nodeWS, "node-etag", "Desktop ETag", nil)
+
+	const wantETag = `"1024-1700000000000-w720"`
+
+	nodeErrCh := make(chan error, 1)
+	go func() {
+		env := readUntilType(t, nodeWS, protocol.TypeNodeFileStreamPull)
+		pull, err := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](env)
+		if err != nil {
+			nodeErrCh <- err
+			return
+		}
+		if pull.IfNoneMatch != wantETag {
+			nodeErrCh <- fmt.Errorf("pull.IfNoneMatch = %q, want %q", pull.IfNoneMatch, wantETag)
+			return
+		}
+		notModEnv, err := protocol.NewEnvelope(protocol.TypeNodeFileStreamError, protocol.NodeFileStreamErrorPayload{
+			NodeID:     "node-etag",
+			StreamID:   pull.StreamID,
+			Code:       "not_modified",
+			Message:    "Not Modified",
+			StatusCode: http.StatusNotModified,
+			ETag:       wantETag,
+		})
+		if err != nil {
+			nodeErrCh <- err
+			return
+		}
+		notModEnv.NodeID = "node-etag"
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		nodeErrCh <- wsjson.Write(ctx, nodeWS, notModEnv)
+	}()
+
+	req, err := http.NewRequest(
+		http.MethodGet,
+		srv.URL+"/v1/nodes/node-etag/files/raw?path=chibi.gif",
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("new GET: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+clientToken)
+	req.Header.Set("If-None-Match", wantETag)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("GET status = %d, want 304 (body=%s)", resp.StatusCode, string(body))
+	}
+	if len(body) != 0 {
+		t.Fatalf("304 body length = %d, want 0", len(body))
+	}
+	if gotETag := resp.Header.Get("ETag"); gotETag != wantETag {
+		t.Fatalf("ETag = %q, want %q", gotETag, wantETag)
+	}
+	if err := <-nodeErrCh; err != nil {
+		t.Fatalf("node goroutine error: %v", err)
+	}
+	waitForActiveStreams(t, h, 0)
+}

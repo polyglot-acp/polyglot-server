@@ -62,10 +62,15 @@ func (s *pendingFileStream) claim() bool {
 }
 
 func (s *pendingFileStream) failHandshake(status int, code, msg string) bool {
+	return s.failHandshakeWithETag(status, code, msg, "")
+}
+
+func (s *pendingFileStream) failHandshakeWithETag(status int, code, msg, etag string) bool {
 	if !s.claim() {
 		return false
 	}
 	s.readyCh <- fileStreamHandshake{
+		etag:      strings.TrimSpace(etag),
 		errStatus: status,
 		errCode:   code,
 		errMsg:    msg,
@@ -227,12 +232,15 @@ func (h *Hub) ServeNodeFileRawDownload(w http.ResponseWriter, r *http.Request) {
 
 	defer h.releaseFileStream(stream)
 
+	ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
+
 	pullEnv, err := protocol.NewEnvelope(protocol.TypeNodeFileStreamPull, protocol.NodeFileStreamPullPayload{
 		NodeID:        nodeID,
 		StreamID:      streamID,
 		Path:          rawPath,
 		WorkspacePath: workspacePath,
 		MaxWidth:      maxWidth,
+		IfNoneMatch:   ifNoneMatch,
 	})
 	if err != nil {
 		writeHubJSON(w, http.StatusInternalServerError, map[string]any{
@@ -270,6 +278,19 @@ func (h *Hub) ServeNodeFileRawDownload(w http.ResponseWriter, r *http.Request) {
 			"code":  "stream_timeout",
 			"error": "timed out waiting for node to start file stream",
 		})
+		return
+	}
+
+	if hs.errStatus == http.StatusNotModified {
+		etag := strings.TrimSpace(hs.etag)
+		if etag == "" {
+			etag = ifNoneMatch
+		}
+		if etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
@@ -455,10 +476,13 @@ func (h *Hub) handleNodeFileStreamError(peer *Peer, env protocol.Envelope) {
 		msg = "node failed to stream requested file"
 	}
 	status := mapFileStreamErrorStatus(code, payload.StatusCode)
-	stream.failHandshake(status, code, msg)
+	stream.failHandshakeWithETag(status, code, msg, payload.ETag)
 }
 
 func mapFileStreamErrorStatus(code string, explicitStatus int) int {
+	if explicitStatus == http.StatusNotModified || code == "not_modified" {
+		return http.StatusNotModified
+	}
 	if explicitStatus >= 400 && explicitStatus <= 599 {
 		return explicitStatus
 	}

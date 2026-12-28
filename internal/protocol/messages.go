@@ -784,21 +784,25 @@ type NodeFileStreamPullPayload struct {
 	WorkspacePath *string `json:"workspacePath,omitempty"`
 	// MaxWidth requests optional static-image downscaling to at most MaxWidth pixels wide.
 	MaxWidth *int `json:"maxWidth,omitempty"`
+	// IfNoneMatch forwards the consumer's conditional ETag header so the Node can short-circuit with 304 Not Modified.
+	IfNoneMatch string `json:"ifNoneMatch,omitempty"`
 }
 
 // NodeFileStreamErrorPayload notifies the Hub that a Node cannot serve a pending
-// `node.file.stream.pull` request.
+// `node.file.stream.pull` request or short-circuited with 304 Not Modified.
 type NodeFileStreamErrorPayload struct {
 	// NodeID identifies the reporting Node.
 	NodeID string `json:"nodeId,omitempty"`
-	// StreamID identifies the pending HTTP file stream that failed.
+	// StreamID identifies the pending HTTP file stream that failed or short-circuited.
 	StreamID string `json:"streamId"`
-	// Code conveys a machine-readable failure code such as `file_not_found` or `file_too_large`.
+	// Code conveys a machine-readable status code such as `not_modified`, `file_not_found`, or `file_too_large`.
 	Code string `json:"code"`
 	// Message describes the failure reason for HTTP error responses.
 	Message string `json:"message"`
-	// StatusCode overrides the mapped HTTP status code when set to a valid 4xx/5xx value.
+	// StatusCode overrides the mapped HTTP status code when set to 304 or a valid 4xx/5xx value.
 	StatusCode int `json:"statusCode,omitempty"`
+	// ETag carries the matching entity tag when StatusCode is 304 Not Modified.
+	ETag string `json:"etag,omitempty"`
 }
 
 // NodeFileTransferInitPayload mirrors NodeFileTransferInitRequest in hub-protocol-v1.schema.json.
