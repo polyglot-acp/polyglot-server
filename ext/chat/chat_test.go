@@ -889,3 +889,106 @@ func TestWorkerCreateC2CHandoffAndOfflineFallback(t *testing.T) {
 		t.Fatalf("expected StopWorker called once for offline worker, got %+v", stopped)
 	}
 }
+
+func TestProviderAliasPolicyAndCodexWorkerHydrateEnvInjection(t *testing.T) {
+	policy := db.CapabilityPolicy{
+		AllowedProviders: []string{"gemini", "openai"},
+		AllowShell:       true,
+		AllowNetwork:     true,
+	}
+	env := newChatTestEnv(t, filepath.Join(t.TempDir(), "chat_alias.db"), "prof_alias", "AIza-gemini-secret", "", policy)
+	env.creds.entries = append(env.creds.entries, fakeCredEntry{
+		binding: CredentialBinding{
+			ID:         "cred_openai",
+			ProfileID:  env.profile.ID,
+			ProviderID: "openai",
+			Mode:       db.CredentialModeAPIKey,
+			BaseURL:    "https://proxy.openai.example/v1",
+			Ref:        "profiles/prof_alias/credentials/openai",
+		},
+		apiKey: "sk-codex-secret-123",
+	})
+	env.startServer(nil)
+
+	const workerNodeID = "worker-codex-hydrate-1"
+	workerWS := env.dialAndRegisterNode(workerNodeID, "")
+	hydrateCh := make(chan protocol.SessionHydratePayload, 1)
+	go func() {
+		for {
+			_, raw, err := workerWS.Read(env.ctx)
+			if err != nil {
+				return
+			}
+			var msg protocol.Envelope
+			if json.Unmarshal(raw, &msg) != nil {
+				continue
+			}
+			if msg.Type == protocol.TypeSessionHydrate {
+				hp, err := protocol.DecodePayload[protocol.SessionHydratePayload](msg)
+				if err == nil {
+					hydrateCh <- hp
+				}
+				ack := protocol.NewAckEnvelope(msg.CorrelationID, workerNodeID, "hydrated")
+				out, _ := json.Marshal(ack)
+				_ = workerWS.Write(env.ctx, websocket.MessageText, out)
+			}
+		}
+	}()
+
+	fakeWorkers := &fakeWorkerRunner{
+		enabled: true,
+		ensure: func(_ context.Context, _ WorkerEnsureInput) (WorkerLease, error) {
+			return WorkerLease{WorkerID: "wrk_codex_1", NodeID: workerNodeID}, nil
+		},
+	}
+	mgr, err := NewManager(Deps{
+		SQLDB:   env.sqlStore.SQLDB(),
+		Creds:   env.creds,
+		Direct:  direct.NewDefaultRegistry(nil),
+		Workers: fakeWorkers,
+		Hub:     env.hub,
+		Now:     func() time.Time { return env.now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	googleSess, err := mgr.CreateSession(env.ctx, CreateSessionInput{
+		UserID:          db.DefaultAdminUserID,
+		ProfileID:       env.profile.ID,
+		ModePreference:  ModeDirect,
+		ProviderID:      "google",
+		EffectivePolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(provider=google under gemini allowlist): %v", err)
+	}
+	if googleSess.ProviderID != db.ProviderGemini {
+		t.Fatalf("expected canonical ProviderID gemini, got %q", googleSess.ProviderID)
+	}
+
+	codexSess, err := mgr.CreateSession(env.ctx, CreateSessionInput{
+		UserID:          db.DefaultAdminUserID,
+		ProfileID:       env.profile.ID,
+		ModePreference:  ModeWorker,
+		ProviderID:      "codex",
+		EffectivePolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(provider=codex under openai allowlist): %v", err)
+	}
+	if codexSess.ProviderID != db.ProviderOpenAI {
+		t.Fatalf("expected canonical ProviderID openai, got %q", codexSess.ProviderID)
+	}
+
+	select {
+	case hp := <-hydrateCh:
+		if hp.EnvOverrides["OPENAI_API_KEY"] != "sk-codex-secret-123" ||
+			hp.EnvOverrides["CODEX_API_KEY"] != "sk-codex-secret-123" ||
+			hp.EnvOverrides["OPENAI_BASE_URL"] != "https://proxy.openai.example/v1" {
+			t.Fatalf("missing expected openai/codex env overrides: %+v", hp.EnvOverrides)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for codex worker session.hydrate")
+	}
+}

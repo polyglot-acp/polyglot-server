@@ -96,8 +96,9 @@ func DecideTrack(in DecisionInput) (Decision, error) {
 		return Decision{}, fmt.Errorf("invalid mode %q (expected auto, direct, worker, or c2c)", mode)
 	}
 
-	if in.ProviderID != "" && !in.Policy.AllowsProvider(in.ProviderID) {
-		return Decision{}, fmt.Errorf("%w: provider %q is not permitted", ErrPolicyForbidden, in.ProviderID)
+	providerID := db.CanonicalProviderID(in.ProviderID)
+	if providerID != "" && !in.Policy.AllowsProvider(providerID) {
+		return Decision{}, fmt.Errorf("%w: provider %q is not permitted", ErrPolicyForbidden, providerID)
 	}
 	if in.Model != "" && !in.Policy.AllowsModel(in.Model) {
 		return Decision{}, fmt.Errorf("%w: model %q is not permitted", ErrPolicyForbidden, in.Model)
@@ -313,9 +314,9 @@ func (m *Manager) CreateSession(ctx context.Context, in CreateSessionInput) (cre
 		span.End()
 	}()
 
-	providerID := strings.TrimSpace(in.ProviderID)
+	providerID := db.CanonicalProviderID(in.ProviderID)
 	if providerID == "" {
-		providerID = direct.ProviderGemini
+		providerID = db.ProviderGemini
 	}
 	model := strings.TrimSpace(in.Model)
 	if model == "" {
@@ -944,8 +945,8 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 	snap := cloneSession(rec)
 	m.mu.RUnlock()
 
-	providerID := snap.ProviderID
-	if p := strings.TrimSpace(in.TargetProvider); p != "" {
+	providerID := db.CanonicalProviderID(snap.ProviderID)
+	if p := db.CanonicalProviderID(in.TargetProvider); p != "" {
 		providerID = p
 	}
 	model := snap.Model
@@ -1237,7 +1238,7 @@ func (m *Manager) dispatchSessionHydrate(
 		return false
 	}
 
-	canonicalProvider := m.directRegistry.CanonicalID(providerID)
+	canonicalProvider := db.CanonicalProviderID(providerID)
 	if canonicalProvider == "" {
 		canonicalProvider = strings.TrimSpace(providerID)
 	}
@@ -1248,23 +1249,13 @@ func (m *Manager) dispatchSessionHydrate(
 			envOverrides[k] = v
 		}
 	}
-	if apiKey, baseURL, err := m.decryptDirectAPIKey(ctx, sess.ProfileID, providerID); err == nil && apiKey != "" {
-		if envKey := direct.EnvVarForProvider(providerID); envKey != "" {
-			envOverrides[envKey] = apiKey
-		}
-		switch canonicalProvider {
-		case direct.ProviderOpenAI:
-			envOverrides["CODEX_API_KEY"] = apiKey
-			if baseURL != "" {
-				envOverrides["OPENAI_BASE_URL"] = baseURL
+	if apiKey, baseURL, err := m.decryptDirectAPIKey(ctx, sess.ProfileID, canonicalProvider); err == nil && apiKey != "" {
+		if spec, ok := db.LookupProviderSpec(canonicalProvider); ok {
+			for _, envKey := range spec.APIKeyEnvVars {
+				envOverrides[envKey] = apiKey
 			}
-		case direct.ProviderGemini:
-			if baseURL != "" {
-				envOverrides["GOOGLE_GEMINI_BASE_URL"] = baseURL
-			}
-		case direct.ProviderAnthropic:
-			if baseURL != "" {
-				envOverrides["ANTHROPIC_BASE_URL"] = baseURL
+			if baseURL != "" && spec.BaseURLEnvVar != "" {
+				envOverrides[spec.BaseURLEnvVar] = baseURL
 			}
 		}
 	}

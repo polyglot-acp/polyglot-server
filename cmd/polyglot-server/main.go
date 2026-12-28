@@ -392,6 +392,11 @@ type httpHandlerOptions struct {
 	allowedOrigins  map[string]struct{}
 }
 
+type routeMux interface {
+	Handle(pattern string, handler http.Handler)
+	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
+}
+
 func newHTTPHandler(
 	authStore *auth.Store,
 	h *hub.Hub,
@@ -405,6 +410,24 @@ func newHTTPHandler(
 		cfg = opts[0]
 	}
 	mux := http.NewServeMux()
+	registerHTTPRoutes(mux, authStore, h, serverVersion, acpdBridge, pairLimiter, cfg)
+
+	var root http.Handler = mux
+	if cfg.telemetry != nil {
+		root = cfg.telemetry.HTTPMiddleware(root)
+	}
+	return withCORS(root, cfg.allowedOrigins)
+}
+
+func registerHTTPRoutes(
+	mux routeMux,
+	authStore *auth.Store,
+	h *hub.Hub,
+	serverVersion string,
+	acpdBridge *acpdsidecar.Bridge,
+	pairLimiter *auth.IPRateLimiter,
+	cfg httpHandlerOptions,
+) {
 	requireAuth := auth.RequireBearer(authStore)
 	if pairLimiter == nil {
 		pairLimiter = auth.NewIPRateLimiter(auth.DefaultPairRateLimiterConfig())
@@ -640,12 +663,6 @@ func newHTTPHandler(
 			"error": fmt.Sprintf("Unknown route: %s", r.URL.Path),
 		})
 	})
-
-	var root http.Handler = mux
-	if cfg.telemetry != nil {
-		root = cfg.telemetry.HTTPMiddleware(root)
-	}
-	return withCORS(root, cfg.allowedOrigins)
 }
 
 func shouldMintStartupPairingCode(authStore *auth.Store, pair, pairIfEmpty bool) bool {

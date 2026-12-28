@@ -140,33 +140,41 @@ func (h *Hub) registerProvisionalBoundNode(peer *Peer, boundNodeID string) {
 	}
 }
 
-// shouldRewriteBoundPayload restricts payload JSON rewriting strictly to node-identity
-// control and approval envelopes so high-frequency streaming frames (session.delta) pay
-// zero JSON unmarshal/marshal overhead.
-func shouldRewriteBoundPayload(msgType string) bool {
-	switch msgType {
-	case protocol.TypeNodeRegister,
-		protocol.TypeNodeInventory,
-		protocol.TypeNodeHeartbeat,
-		protocol.TypeNodePresence,
-		protocol.TypeSessionSnapshot,
-		protocol.TypeApprovalRequested,
-		protocol.TypeApprovalRequest,
-		protocol.TypeApprovalResolved,
-		protocol.TypeOrchestrationChildCompleted:
-		return true
-	default:
-		return false
-	}
+// boundNodeFieldRule describes the JSON payload fields that carry a bound worker's
+// own node identity and must be rewritten to its authoritative boundNodeID.
+type boundNodeFieldRule struct {
+	topLevelKeys         []string
+	nestedHeaderNodeID   bool
+	sourceNodeKey        string
+	matchingSameNodeKeys []string
+}
+
+var boundPayloadRewriteRules = map[string]boundNodeFieldRule{
+	protocol.TypeNodeRegister:                {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeNodeInventory:               {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeNodeHeartbeat:               {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeNodePresence:                {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeNodeFileStreamError:         {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeSessionDelta:                {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeSessionSnapshot:             {topLevelKeys: []string{"nodeId"}, nestedHeaderNodeID: true},
+	protocol.TypeApprovalRequested:           {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeApprovalRequest:             {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeApprovalResolved:            {topLevelKeys: []string{"nodeId"}},
+	protocol.TypeKnowledgeChanged:            {topLevelKeys: []string{"authorityNodeId"}},
+	protocol.TypeOrchestrationChildCompleted: {sourceNodeKey: "sourceNodeId", matchingSameNodeKeys: []string{"parentNodeId"}},
 }
 
 // rewriteInboundBoundEnvelope stamps an authoritative boundNodeID onto an inbound
-// worker envelope. Top-level env.NodeID is always stamped in O(1); nested payload.nodeId
-// and payload.header.nodeId are rewritten only on node-identity control envelopes.
+// worker envelope. Top-level env.NodeID is always stamped in O(1); payload node-identity
+// fields are rewritten strictly according to boundPayloadRewriteRules.
 func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) protocol.Envelope {
 	origEnvNodeID := strings.TrimSpace(env.NodeID)
 	env.NodeID = boundNodeID
-	if len(env.Payload) == 0 || !shouldRewriteBoundPayload(env.Type) {
+	if len(env.Payload) == 0 {
+		return env
+	}
+	rule, ok := boundPayloadRewriteRules[env.Type]
+	if !ok {
 		return env
 	}
 	var obj map[string]any
@@ -174,25 +182,33 @@ func rewriteInboundBoundEnvelope(boundNodeID string, env protocol.Envelope) prot
 		return env
 	}
 	changed := false
-	if _, hasNodeID := obj["nodeId"]; hasNodeID {
-		obj["nodeId"] = boundNodeID
-		changed = true
+	for _, key := range rule.topLevelKeys {
+		if _, present := obj[key]; present {
+			obj[key] = boundNodeID
+			changed = true
+		}
 	}
-	if origSourceRaw, hasSourceNodeID := obj["sourceNodeId"]; hasSourceNodeID {
-		origSource, _ := origSourceRaw.(string)
-		origSource = strings.TrimSpace(firstNonEmpty(origSource, origEnvNodeID))
-		obj["sourceNodeId"] = boundNodeID
-		changed = true
-		if env.Type == protocol.TypeOrchestrationChildCompleted && origSource != "" {
-			if origParent, ok := obj["parentNodeId"].(string); ok && strings.TrimSpace(origParent) == origSource {
-				obj["parentNodeId"] = boundNodeID
+	if rule.sourceNodeKey != "" {
+		if origSourceRaw, present := obj[rule.sourceNodeKey]; present {
+			origSource, _ := origSourceRaw.(string)
+			origSource = strings.TrimSpace(firstNonEmpty(origSource, origEnvNodeID))
+			obj[rule.sourceNodeKey] = boundNodeID
+			changed = true
+			if origSource != "" {
+				for _, matchKey := range rule.matchingSameNodeKeys {
+					if val, ok := obj[matchKey].(string); ok && strings.TrimSpace(val) == origSource {
+						obj[matchKey] = boundNodeID
+					}
+				}
 			}
 		}
 	}
-	if header, ok := obj["header"].(map[string]any); ok {
-		if _, hasHeaderNodeID := header["nodeId"]; hasHeaderNodeID {
-			header["nodeId"] = boundNodeID
-			changed = true
+	if rule.nestedHeaderNodeID {
+		if header, ok := obj["header"].(map[string]any); ok {
+			if _, hasHeaderNodeID := header["nodeId"]; hasHeaderNodeID {
+				header["nodeId"] = boundNodeID
+				changed = true
+			}
 		}
 	}
 	if !changed {
@@ -254,6 +270,7 @@ func (h *Hub) FetchSessionSnapshot(
 		return nil, fmt.Errorf("node %q is offline", nodeID)
 	}
 	nodePeer := entry.peer
+	errWaiter.targetPeer = nodePeer
 	h.snapshotWaiters[key] = append(h.snapshotWaiters[key], snapCh)
 	h.pendingHTTPRPC[subEnv.ID] = errWaiter
 	h.mu.Unlock()

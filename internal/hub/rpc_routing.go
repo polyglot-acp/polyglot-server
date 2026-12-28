@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -29,7 +30,7 @@ func (h *Hub) handleSessionCreate(peer *Peer, env protocol.Envelope) {
 		return
 	}
 	if env.ID != "" {
-		h.pendingRequests[env.ID] = peer
+		h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: entry.peer}
 	}
 	nodePeer := entry.peer
 	h.mu.Unlock()
@@ -38,6 +39,7 @@ func (h *Hub) handleSessionCreate(peer *Peer, env protocol.Envelope) {
 	stripSelfBoundNodeID(nodePeer, &payload.ParentNodeID)
 	fwd, err := protocol.NewEnvelope(protocol.TypeSessionCreate, payload)
 	if err != nil {
+		h.clearPendingRequest(env.ID, peer)
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
 		return
 	}
@@ -66,7 +68,7 @@ func (h *Hub) handleSessionConfigSet(peer *Peer, env protocol.Envelope) {
 		return
 	}
 	if env.ID != "" {
-		h.pendingRequests[env.ID] = peer
+		h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: entry.peer}
 	}
 	nodePeer := entry.peer
 	h.mu.Unlock()
@@ -74,6 +76,7 @@ func (h *Hub) handleSessionConfigSet(peer *Peer, env protocol.Envelope) {
 	payload.NodeID = targetNodeID
 	fwd, err := protocol.NewEnvelope(protocol.TypeSessionConfigSet, payload)
 	if err != nil {
+		h.clearPendingRequest(env.ID, peer)
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
 		return
 	}
@@ -406,12 +409,14 @@ func (h *Hub) handleSessionBranchDisposed(peer *Peer, env protocol.Envelope) {
 	entry.info.LastSeenAt = h.now().UTC()
 
 	if corr != "" {
-		if target, found := h.pendingRequests[corr]; found {
-			delete(h.pendingRequests, corr)
-			if target != nil && target != peer {
-				requester = target
+		if pending, found := h.pendingRequests[corr]; found {
+			if pending.targetPeer == nil || pending.targetPeer == peer {
+				delete(h.pendingRequests, corr)
+				if pending.requester != nil && pending.requester != peer {
+					requester = pending.requester
+				}
 			}
-		} else if w := h.pendingHTTPRPC[corr]; w != nil {
+		} else if w := h.pendingHTTPRPC[corr]; w != nil && (w.targetPeer == nil || w.targetPeer == peer) {
 			delete(h.pendingHTTPRPC, corr)
 			httpWaiter = w
 		}
@@ -462,19 +467,39 @@ func (h *Hub) forwardCorrelatedNodeRequest(peer *Peer, env protocol.Envelope, ta
 		return
 	}
 	if env.ID != "" {
-		h.pendingRequests[env.ID] = peer
+		h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: entry.peer}
 	}
 	nodePeer := entry.peer
 	h.mu.Unlock()
 
 	fwd, err := protocol.NewEnvelope(msgType, payload)
 	if err != nil {
+		h.clearPendingRequest(env.ID, peer)
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
 		return
 	}
 	fwd.NodeID = targetNodeID
 	fwd.CorrelationID = env.ID
 	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) handleSessionList(peer *Peer, env protocol.Envelope) {
+	var body struct {
+		protocol.SessionListPayload
+		NodeID string `json:"nodeId,omitempty"`
+	}
+	if len(env.Payload) > 0 {
+		if err := json.Unmarshal(env.Payload, &body); err != nil {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", fmt.Sprintf("decode %s payload: %v", env.Type, err)))
+			return
+		}
+	}
+	targetNodeID := firstNonEmpty(body.NodeID, env.NodeID)
+	if targetNodeID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.list requires nodeId"))
+		return
+	}
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionList, body.SessionListPayload)
 }
 
 func (h *Hub) handleSessionShell(peer *Peer, env protocol.Envelope) {
@@ -615,9 +640,92 @@ func (h *Hub) handleNodeMcpCall(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "max_depth_exceeded", fmt.Sprintf("delegation depth exceeded limit (%d)", h.maxDelegationDepth)))
 		return
 	}
+
+	h.mu.Lock()
+	entry, ok := h.nodes[targetNodeID]
+	if !ok {
+		h.mu.Unlock()
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_offline", fmt.Sprintf("node %q is offline", targetNodeID)))
+		return
+	}
+	if env.ID != "" {
+		h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: entry.peer}
+	}
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
 	payload.NodeID = targetNodeID
 	payload.ToolName = toolName
-	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeNodeMcpCall, payload)
+	if boundCaller := peer.BoundNodeID(); boundCaller != "" {
+		payload.CallerNodeID = &boundCaller
+	} else if callerNode := peer.NodeID(); callerNode != "" && strings.TrimSpace(derefString(payload.CallerNodeID)) == "" {
+		payload.CallerNodeID = &callerNode
+	}
+	stripSelfBoundNodeID(nodePeer, &payload.CallerNodeID)
+
+	fwd, err := protocol.NewEnvelope(protocol.TypeNodeMcpCall, payload)
+	if err != nil {
+		h.clearPendingRequest(env.ID, peer)
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "internal_error", err.Error()))
+		return
+	}
+	fwd.NodeID = targetNodeID
+	fwd.CorrelationID = env.ID
+	nodePeer.SendPriority(fwd)
+}
+
+func (h *Hub) tryRoutePendingCorrelatedReply(peer *Peer, env protocol.Envelope) bool {
+	corr := strings.TrimSpace(env.CorrelationID)
+	if corr == "" {
+		return false
+	}
+	// Errors, acks, and session streaming events have dedicated routing semantics
+	// and must never be routed through the generic pending RPC reply fallback.
+	switch env.Type {
+	case protocol.TypeError, protocol.TypeAck, protocol.TypeSessionDelta, protocol.TypeSessionSnapshot:
+		return false
+	}
+
+	h.mu.Lock()
+	if pending, ok := h.pendingRequests[corr]; ok {
+		if pending.targetPeer != nil && pending.targetPeer != peer {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", "unauthorized correlated reply is forbidden"))
+			return true
+		}
+		delete(h.pendingRequests, corr)
+		h.mu.Unlock()
+		if pending.requester != nil && pending.requester != peer {
+			out := env
+			out.Version = protocol.ProtocolVersion
+			if out.NodeID == "" {
+				out.NodeID = peer.NodeID()
+			}
+			pending.requester.SendPriority(out)
+		}
+		return true
+	}
+	if httpWaiter := h.pendingHTTPRPC[corr]; httpWaiter != nil {
+		if httpWaiter.targetPeer != nil && httpWaiter.targetPeer != peer {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", "unauthorized correlated reply is forbidden"))
+			return true
+		}
+		delete(h.pendingHTTPRPC, corr)
+		h.mu.Unlock()
+		out := env
+		out.Version = protocol.ProtocolVersion
+		if out.NodeID == "" {
+			out.NodeID = peer.NodeID()
+		}
+		select {
+		case httpWaiter.ch <- out:
+		default:
+		}
+		return true
+	}
+	h.mu.Unlock()
+	return false
 }
 
 func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {
@@ -647,22 +755,39 @@ func (h *Hub) handleCorrelatedReply(peer *Peer, env protocol.Envelope) {
 		h.mu.Unlock()
 		return
 	}
-	target, ok := h.pendingRequests[corr]
-	if ok {
+	var (
+		target     *Peer
+		ok         bool
+		httpWaiter *pendingHTTPRPCWaiter
+	)
+	if pending, found := h.pendingRequests[corr]; found {
+		if pending.targetPeer != nil && pending.targetPeer != peer {
+			h.mu.Unlock()
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", "unauthorized correlated reply is forbidden"))
+			return
+		}
 		delete(h.pendingRequests, corr)
+		target = pending.requester
+		ok = true
 	}
-	if env.Type == protocol.TypeError {
-		delete(h.pendingSnapshots, corr)
-	} else if env.Type == protocol.TypeAck {
-		if ack, err := protocol.DecodePayload[protocol.AckPayload](env); err == nil && ack.Detail == "up_to_date" {
+	if ok {
+		if env.Type == protocol.TypeError {
 			delete(h.pendingSnapshots, corr)
+		} else if env.Type == protocol.TypeAck {
+			if ack, err := protocol.DecodePayload[protocol.AckPayload](env); err == nil && ack.Detail == "up_to_date" {
+				delete(h.pendingSnapshots, corr)
+			}
 		}
 	}
-	var httpWaiter *pendingHTTPRPCWaiter
 	if !ok {
-		httpWaiter = h.pendingHTTPRPC[corr]
-		if httpWaiter != nil {
+		if w := h.pendingHTTPRPC[corr]; w != nil {
+			if w.targetPeer != nil && w.targetPeer != peer {
+				h.mu.Unlock()
+				peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", "unauthorized correlated reply is forbidden"))
+				return
+			}
 			delete(h.pendingHTTPRPC, corr)
+			httpWaiter = w
 		}
 	}
 	h.mu.Unlock()

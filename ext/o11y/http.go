@@ -25,12 +25,17 @@ func (t *Telemetry) HTTPMiddleware(next http.Handler) http.Handler {
 	if t == nil {
 		return next
 	}
+	mux, _ := next.(*http.ServeMux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		route := normalizeRoute(r.URL.Path)
+		pattern := r.Pattern
+		if pattern == "" && mux != nil {
+			_, pattern = mux.Handler(r)
+		}
+		route := routeFromPattern(pattern, r.URL.Path)
 
 		// WebSocket connections manage their own long-lived framing and hijack the
 		// underlying net.Conn; per-frame Hub telemetry is emitted via HubObserver.
-		if route == "/v1/ws" {
+		if route == "/v1/ws" || r.URL.Path == "/v1/ws" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -53,7 +58,18 @@ func (t *Telemetry) HTTPMiddleware(next http.Handler) http.Handler {
 		}
 
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rec, r.WithContext(ctx))
+		reqWithCtx := r.WithContext(ctx)
+		next.ServeHTTP(rec, reqWithCtx)
+
+		if reqWithCtx.Pattern != "" {
+			if resolved := routeFromPattern(reqWithCtx.Pattern, r.URL.Path); resolved != route {
+				route = resolved
+				if span != nil {
+					span.SetName(fmt.Sprintf("%s %s", r.Method, route))
+					span.SetAttributes(attribute.String("http.route", route))
+				}
+			}
+		}
 
 		duration := time.Since(start)
 		statusClass := fmt.Sprintf("%dxx", rec.status/100)
@@ -141,67 +157,38 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 	return r.ResponseWriter
 }
 
-// normalizeRoute collapses dynamic resource identifiers into static route templates
-// to prevent high-cardinality metric explosion in Grafana Cloud Prometheus.
-func normalizeRoute(rawPath string) string {
-	path := strings.TrimSpace(rawPath)
-	if path == "" {
-		return "/"
-	}
-	if path != "/" {
-		path = strings.TrimRight(path, "/")
-	}
-
-	switch path {
-	case "/", "/docs", "/openapi.yaml", "/v1/openapi.yaml",
-		"/v1/health", "/v1/ws", "/v1/ws-ticket", "/v1/pair",
-		"/v1/pairing-codes", "/v1/nodes", "/v1/me",
-		"/v1/profiles", "/v1/cloud-sessions", "/v1/workers",
-		"/v1/admin/users", "/v1/admin/roles", "/v1/admin/devices":
-		return path
-	}
-
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	if len(parts) < 3 || parts[0] != "v1" {
+// routeFromPattern converts a Go http.ServeMux matched pattern (from mux.Handler or
+// r.Pattern, syntax `[METHOD ][HOST]/[PATH]`) into a low-cardinality route template.
+// Unmatched requests and catch-all "/" matches for non-root paths collapse to "/other"
+// so arbitrary URL paths can never cause Prometheus metric cardinality explosion.
+func routeFromPattern(pattern, rawPath string) string {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
 		return "/other"
 	}
-
-	switch parts[1] {
-	case "cloud-sessions":
-		if len(parts) == 3 {
-			return "/v1/cloud-sessions/:id"
-		}
-		return "/v1/cloud-sessions/:id/" + sanitizeSegment(parts[3])
-	case "profiles":
-		if len(parts) == 3 {
-			return "/v1/profiles/:id"
-		}
-		return "/v1/profiles/:id/" + sanitizeSegment(parts[3])
-	case "workers":
-		if len(parts) == 3 {
-			return "/v1/workers/:id"
-		}
-		return "/v1/workers/:id/" + sanitizeSegment(parts[3])
-	case "admin":
-		if len(parts) == 3 {
-			return "/v1/admin/" + sanitizeSegment(parts[2])
-		}
-		if len(parts) == 4 {
-			return "/v1/admin/" + sanitizeSegment(parts[2]) + "/:id"
-		}
-		return "/v1/admin/" + sanitizeSegment(parts[2]) + "/:id/" + sanitizeSegment(parts[4])
-	default:
-		return "/v1/other"
+	if idx := strings.IndexByte(p, ' '); idx >= 0 {
+		p = strings.TrimSpace(p[idx+1:])
 	}
-}
-
-func sanitizeSegment(seg string) string {
-	switch seg {
-	case "messages", "turns", "switch", "entries", "stream", "upgrade", "rename", "cancel",
-		"bindings", "rotate", "revoke", "ensure", "stop",
-		"users", "roles", "devices", "credentials", "presets", "invitations":
-		return seg
-	default:
-		return ":sub"
+	if slash := strings.IndexByte(p, '/'); slash > 0 {
+		p = p[slash:]
 	}
+	if strings.HasSuffix(p, "{$}") {
+		p = strings.TrimSuffix(p, "{$}")
+		if p == "" {
+			p = "/"
+		}
+	}
+	if p == "" || !strings.HasPrefix(p, "/") {
+		return "/other"
+	}
+	if p != "/" {
+		p = strings.TrimRight(p, "/")
+	}
+	if p == "/" {
+		trimmed := strings.TrimSpace(rawPath)
+		if trimmed != "" && trimmed != "/" {
+			return "/other"
+		}
+	}
+	return p
 }

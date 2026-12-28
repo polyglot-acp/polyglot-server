@@ -42,6 +42,18 @@ const (
 	PermSystemManage         = "system:manage"
 )
 
+// AllAdminPermissions is the canonical Go RBAC permission SoT set.
+// validatePresetConfig enforces exact set equality between this list and presets.json.
+var AllAdminPermissions = []string{
+	PermUsersRead,
+	PermUsersManageM,
+	PermRolesManageM,
+	PermCredentialsManageOrg,
+	PermUsersManageA,
+	PermRolesManageA,
+	PermSystemManage,
+}
+
 var (
 	ErrNotFound            = errors.New("record not found")
 	ErrConflict            = errors.New("record conflict")
@@ -192,14 +204,32 @@ func validatePresetConfig(cfg PresetConfig) error {
 	if cfg.Quotas.MaxCustomMRolesPerAdmin <= 0 || cfg.Quotas.MaxCustomMRolesOrgTotal <= 0 {
 		return fmt.Errorf("presets.json quotas must be positive")
 	}
+	expectedPerms := make(map[string]struct{}, len(AllAdminPermissions))
+	for _, p := range AllAdminPermissions {
+		expectedPerms[p] = struct{}{}
+	}
 	validPerms := make(map[string]struct{}, len(cfg.AdminPermissions))
 	for _, p := range cfg.AdminPermissions {
+		if _, known := expectedPerms[p]; !known {
+			return fmt.Errorf("presets.json declares unknown adminPermission %q not in Go RBAC SoT", p)
+		}
+		if _, dup := validPerms[p]; dup {
+			return fmt.Errorf("presets.json declares duplicate adminPermission %q", p)
+		}
 		validPerms[p] = struct{}{}
+	}
+	for _, p := range AllAdminPermissions {
+		if _, ok := validPerms[p]; !ok {
+			return fmt.Errorf("presets.json missing Go RBAC SoT adminPermission %q", p)
+		}
 	}
 	seenIDs := make(map[string]bool, len(cfg.Presets))
 	for _, role := range cfg.Presets {
 		if role.ID == "" || role.Name == "" || !role.IsPreset {
 			return fmt.Errorf("invalid preset entry: %+v", role)
+		}
+		if seenIDs[role.ID] {
+			return fmt.Errorf("presets.json declares duplicate preset %q", role.ID)
 		}
 		if !IsValidTier(role.BaseTier) {
 			return fmt.Errorf("preset %q has invalid baseTier %q", role.ID, role.BaseTier)

@@ -26,8 +26,9 @@ const (
 )
 
 type pendingHTTPRPCWaiter struct {
-	nodeID string
-	ch     chan protocol.Envelope
+	nodeID     string
+	targetPeer *Peer
+	ch         chan protocol.Envelope
 }
 
 func (h *Hub) handleNodeFileTransferInit(peer *Peer, env protocol.Envelope) {
@@ -110,7 +111,7 @@ func (h *Hub) forwardCorrelatedNodeTransfer(peer *Peer, env protocol.Envelope, t
 		return
 	}
 	if env.ID != "" {
-		h.pendingRequests[env.ID] = peer
+		h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: entry.peer}
 	}
 	nodePeer := entry.peer
 	h.mu.Unlock()
@@ -154,7 +155,7 @@ func (h *Hub) clearPendingRequest(reqID string, owner *Peer) {
 		return
 	}
 	h.mu.Lock()
-	if cur, ok := h.pendingRequests[reqID]; ok && cur == owner {
+	if cur, ok := h.pendingRequests[reqID]; ok && cur.requester == owner {
 		delete(h.pendingRequests, reqID)
 	}
 	h.mu.Unlock()
@@ -184,6 +185,7 @@ func (h *Hub) CallNode(ctx context.Context, targetNodeID, msgType string, payloa
 		errEnv.NodeID = targetNodeID
 		return errEnv, nil
 	}
+	waiter.targetPeer = entry.peer
 	h.pendingHTTPRPC[fwd.ID] = waiter
 	nodePeer := entry.peer
 	h.mu.Unlock()

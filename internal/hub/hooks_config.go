@@ -32,13 +32,6 @@ const (
 	// MaxHookResponseBytes caps webhook response payloads so misbehaving endpoints cannot OOM the Hub.
 	MaxHookResponseBytes = 256 * 1024
 
-	// Supported lifecycle event names matching Dart HookEventKind and Hub Protocol v1.
-	HookEventSessionStart       = "session_start"
-	HookEventSessionHydrate     = "session_hydrate"
-	HookEventOnToolCallObserved = "on_tool_call_observed"
-	HookEventAfterTurn          = "after_turn"
-	HookEventSessionEnd         = "session_end"
-
 	HookRuleTypeCommand = "command"
 	HookRuleTypeHTTP    = "http"
 )
@@ -347,7 +340,8 @@ func (r *HTTPWebhookHookRunner) ProtocolSubscriptions() []protocol.HookSubscript
 	}
 	var subs []protocol.HookSubscription
 	for _, ev := range r.rule.Events {
-		if ev != protocol.HookEventBeforePrompt && ev != protocol.HookEventOnPermissionRequest {
+		spec, ok := LookupHookEventSpec(ev)
+		if !ok || !spec.IsProtocol {
 			continue
 		}
 		timeout := r.rule.ResolvedTimeoutMs(ev)
@@ -493,8 +487,8 @@ func (r *HTTPWebhookHookRunner) OnProtocolHook(
 
 	action := strings.TrimSpace(resp.Action)
 	if action == "" {
-		if invoke.Event == protocol.HookEventOnPermissionRequest {
-			action = protocol.HookActionAsk
+		if spec, ok := LookupHookEventSpec(invoke.Event); ok && spec.DefaultAction != "" {
+			action = spec.DefaultAction
 		} else {
 			action = protocol.HookActionContinue
 		}
@@ -510,6 +504,41 @@ func (r *HTTPWebhookHookRunner) OnProtocolHook(
 		PermissionOptionID: resp.PermissionOptionID,
 		Error:              resp.Error,
 	}, nil
+}
+
+// OnToolCallObserved sends a non-blocking tool call observation notification if subscribed.
+func (r *HTTPWebhookHookRunner) OnToolCallObserved(ctx context.Context, in ToolCallObservedHookContext) {
+	if !r.Enabled() || !r.subscribes(HookEventOnToolCallObserved) {
+		return
+	}
+	if !r.rule.Match.Matches(in.ProviderID, "", in.WorkspacePath, protocol.HookBranchScopeMainline) {
+		return
+	}
+	payload := map[string]any{
+		"schemaVersion": HookConfigSchemaVersion,
+		"hookId":        r.rule.ID,
+		"event":         HookEventOnToolCallObserved,
+		"sessionId":     in.SessionID,
+		"userId":        in.UserID,
+		"profileId":     in.ProfileID,
+		"workspacePath": in.WorkspacePath,
+		"agentId":       in.ProviderID,
+		"model":         in.Model,
+		"track":         in.Track,
+		"toolCallId":    in.ToolCallID,
+		"toolName":      in.ToolName,
+		"status":        in.Status,
+	}
+	if in.Arguments != nil {
+		payload["arguments"] = in.Arguments
+	}
+	if in.Result != nil {
+		payload["result"] = in.Result
+	}
+	if in.ErrorMessage != "" {
+		payload["errorMessage"] = in.ErrorMessage
+	}
+	_, _ = r.postJSON(ctx, HookEventOnToolCallObserved, payload, r.rule.ResolvedTimeoutMs(HookEventOnToolCallObserved))
 }
 
 // OnAfterTurn sends a non-blocking turn completion notification if subscribed.
@@ -906,19 +935,14 @@ func normalizeServerHookEvents(raw []string) ([]string, []string) {
 		if ev == "" {
 			continue
 		}
-		switch ev {
-		case HookEventSessionStart,
-			HookEventSessionHydrate,
-			protocol.HookEventBeforePrompt,
-			protocol.HookEventOnPermissionRequest,
-			HookEventAfterTurn,
-			HookEventSessionEnd:
-			if _, ok := seen[ev]; !ok {
-				seen[ev] = struct{}{}
-				out = append(out, ev)
-			}
-		default:
+		spec, ok := LookupHookEventSpec(ev)
+		if !ok {
 			unsupported = append(unsupported, ev)
+			continue
+		}
+		if _, dup := seen[spec.Name]; !dup {
+			seen[spec.Name] = struct{}{}
+			out = append(out, spec.Name)
 		}
 	}
 	return out, unsupported

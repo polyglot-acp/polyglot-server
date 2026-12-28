@@ -270,6 +270,154 @@ paths:
         "200":
           description: Connected nodes list
 
+  /v1/nodes/{nodeId}/transfers/{transferId}/chunks:
+    put:
+      tags: [Pairing & Hub]
+      summary: Upload a binary file transfer chunk relayed directly to the target Node without Hub disk persistence
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: transferId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: offset
+          in: query
+          required: true
+          description: Non-negative byte offset within the target file transfer
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: isLast
+          in: query
+          required: false
+          description: Marks this chunk as the final chunk of the transfer
+          schema:
+            type: boolean
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              maxLength: 2097152
+      responses:
+        "200":
+          description: Chunk acknowledged by the target Node
+        "400":
+          description: Invalid parameters or chunk payload
+        "409":
+          description: Chunk offset mismatch
+        "413":
+          description: Chunk exceeds 2 MiB maximum size
+        "503":
+          description: Target Node offline or transfer lane saturated
+
+  /v1/nodes/{nodeId}/files/raw:
+    get:
+      tags: [Pairing & Hub]
+      summary: Stream raw binary file bytes directly from a target Node via zero-buffer Hub pipe
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          description: File path on the target Node
+          schema:
+            type: string
+        - name: workspacePath
+          in: query
+          required: false
+          description: Optional workspace root used to resolve relative paths on the target Node
+          schema:
+            type: string
+        - name: maxWidth
+          in: query
+          required: false
+          description: Optional positive maximum image width in pixels for on-Node downscaling
+          schema:
+            type: integer
+            minimum: 1
+        - name: If-None-Match
+          in: header
+          required: false
+          description: Optional ETag for conditional 304 Not Modified responses
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Raw binary file stream
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: Not Modified (matching ETag)
+        "403":
+          description: Cross-tenant file stream access forbidden
+        "429":
+          description: Active per-user file stream limit reached
+        "503":
+          description: Target Node offline
+        "504":
+          description: Timed out waiting for Node stream handshake
+
+  /v1/nodes/{nodeId}/file-streams/{streamId}:
+    put:
+      tags: [Pairing & Hub]
+      summary: Node-originated binary upload fulfilling a pending GET /v1/nodes/{nodeId}/files/raw stream
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: streamId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: ETag
+          in: header
+          required: false
+          description: Optional ETag forwarded to the waiting raw file consumer
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              maxLength: 67108864
+      responses:
+        "200":
+          description: File stream completed and delivered to consumer
+        "403":
+          description: Caller is not the owning Node for this stream
+        "404":
+          description: Pending file stream not found or expired
+        "413":
+          description: Stream payload exceeds 64 MiB limit
+
   /v1/ws-ticket:
     post:
       tags: [Pairing & Hub]

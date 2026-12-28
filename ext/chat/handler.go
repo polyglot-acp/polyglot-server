@@ -30,7 +30,9 @@ func NewHandler(manager *Manager, authStore *auth.Store) *Handler {
 }
 
 // RegisterRoutes mounts /v1/cloud-sessions* behind RequireBearer (never accessible with worker tokens).
-func (h *Handler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+func (h *Handler) RegisterRoutes(mux interface {
+	Handle(string, http.Handler)
+}, requireAuth func(http.Handler) http.Handler) {
 	mux.Handle("GET /v1/cloud-sessions", requireAuth(http.HandlerFunc(h.handleListSessions)))
 	mux.Handle("POST /v1/cloud-sessions", requireAuth(http.HandlerFunc(h.handleCreateSession)))
 	mux.Handle("GET /v1/cloud-sessions/{id}", requireAuth(http.HandlerFunc(h.handleGetSession)))

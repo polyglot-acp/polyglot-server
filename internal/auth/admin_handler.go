@@ -162,7 +162,9 @@ func (h *AdminHandler) isVaultConfigured() bool {
 }
 
 // RegisterRoutes mounts /v1/me and /v1/admin/* identity & RBAC endpoints behind requireAuth.
-func (h *AdminHandler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+func (h *AdminHandler) RegisterRoutes(mux interface {
+	Handle(string, http.Handler)
+}, requireAuth func(http.Handler) http.Handler) {
 	protect := func(fn func(http.ResponseWriter, *http.Request, Caller)) http.Handler {
 		return requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			caller, status, errMsg := ResolveCaller(r.Context(), h.authStore)

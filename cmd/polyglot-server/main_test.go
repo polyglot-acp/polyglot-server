@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,8 @@ import (
 	"github.com/polyglot-acp/polyglot-server/ext/chat"
 	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
 	"github.com/polyglot-acp/polyglot-server/ext/credentials"
+	"github.com/polyglot-acp/polyglot-server/ext/docs"
+	"github.com/polyglot-acp/polyglot-server/ext/o11y"
 	"github.com/polyglot-acp/polyglot-server/ext/workers"
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/db"
@@ -729,6 +732,159 @@ func TestInternalChildSpansAndOutboundTracePropagation(t *testing.T) {
 	for _, name := range wantSpans {
 		if !seen[name] {
 			t.Errorf("missing expected child span %q under trace %s (seen: %v)", name, rootTraceID, seen)
+		}
+	}
+}
+
+type testRecordingMux struct {
+	*http.ServeMux
+	patterns []string
+}
+
+func (m *testRecordingMux) Handle(pattern string, handler http.Handler) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.Handle(pattern, handler)
+}
+
+func (m *testRecordingMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.HandleFunc(pattern, handler)
+}
+
+func TestProductionServeMuxAlignedWithOpenAPIAndO11yRoutes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	backend, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("db.OpenSQLite() error = %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+
+	authStore, err := auth.OpenWithBackend(backend)
+	if err != nil {
+		t.Fatalf("auth.OpenWithBackend() error = %v", err)
+	}
+	h := hub.New()
+	t.Cleanup(h.Close)
+
+	credsSvc, err := credentials.New(credentials.Deps{AuthStore: authStore})
+	if err != nil {
+		t.Fatalf("credentials.New() error = %v", err)
+	}
+	adminHandler, err := auth.NewAdminHandler(authStore, credsSvc.VaultConfigured)
+	if err != nil {
+		t.Fatalf("auth.NewAdminHandler() error = %v", err)
+	}
+	workerMgr := workers.NewManager(workers.ManagerConfig{}, authStore, h)
+	t.Cleanup(workerMgr.Close)
+	workerHandler := workers.NewHandler(workerMgr, authStore)
+
+	directReg := direct.NewDefaultRegistry(nil)
+	chatMgr, err := chat.NewManager(chat.Deps{
+		SQLDB:  backend.SQLDB(),
+		Direct: directReg,
+		Hub:    h,
+	})
+	if err != nil {
+		t.Fatalf("chat.NewManager() error = %v", err)
+	}
+	chatHandler := chat.NewHandler(chatMgr, authStore)
+
+	recMux := &testRecordingMux{ServeMux: http.NewServeMux()}
+	registerHTTPRoutes(recMux, authStore, h, "0.1.0-test", nil, nil, httpHandlerOptions{
+		adminHandler:   adminHandler,
+		credentialsSvc: credsSvc,
+		workerManager:  workerMgr,
+		workerHandler:  workerHandler,
+		directRegistry: directReg,
+		chatManager:    chatMgr,
+		chatHandler:    chatHandler,
+		enableDocs:     true,
+	})
+
+	specPaths := docs.ParseOpenAPIPaths(docs.OpenAPIV1YAML)
+	if len(specPaths) == 0 {
+		t.Fatal("ParseOpenAPIPaths returned empty map")
+	}
+
+	// 1. ServeMux -> OpenAPI: every registered /v1/* API route (excluding /v1/openapi.yaml) is documented.
+	for _, pattern := range recMux.patterns {
+		method, path := "", strings.TrimSpace(pattern)
+		if m, p, ok := strings.Cut(path, " "); ok {
+			method = strings.ToUpper(strings.TrimSpace(m))
+			path = strings.TrimSpace(p)
+		}
+		if !strings.HasPrefix(path, "/v1/") || path == "/v1/openapi.yaml" {
+			continue
+		}
+		methods, ok := specPaths[path]
+		if !ok {
+			t.Errorf("production ServeMux route %q missing from openapi-v1.yaml", pattern)
+			continue
+		}
+		if method != "" && !slices.Contains(methods, method) {
+			t.Errorf("production ServeMux route %q method %s missing from openapi-v1.yaml path %q (have %v)", pattern, method, path, methods)
+		}
+	}
+
+	// 2. OpenAPI -> ServeMux: every documented path+method matches a real non-fallback ServeMux pattern.
+	for specPath, methods := range specPaths {
+		concretePath := strings.NewReplacer(
+			"{id}", "id_1",
+			"{providerId}", "gemini",
+			"{workerId}", "wrk_1",
+			"{nodeId}", "node_1",
+			"{transferId}", "tr_1",
+			"{streamId}", "fs_1",
+		).Replace(specPath)
+		for _, method := range methods {
+			req := httptest.NewRequest(method, concretePath, nil)
+			_, matchedPattern := recMux.ServeMux.Handler(req)
+			_, matchedPath := "", matchedPattern
+			if _, p, ok := strings.Cut(matchedPattern, " "); ok {
+				matchedPath = p
+			}
+			if matchedPath != specPath {
+				t.Errorf("OpenAPI %s %s resolved in ServeMux to %q (path %q), want %q", method, specPath, matchedPattern, matchedPath, specPath)
+			}
+		}
+	}
+
+	// 3. Verify o11y.HTTPMiddleware extracts exact templates from the production ServeMux without route collapse.
+	var logBuf bytes.Buffer
+	tel, err := o11y.Init(ctx, o11y.Config{
+		ServiceVersion: "0.1.0-test",
+		LogFormat:      "json",
+		LogOutput:      &logBuf,
+	})
+	if err != nil {
+		t.Fatalf("o11y.Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
+
+	instrumented := tel.HTTPMiddleware(recMux.ServeMux)
+	o11yChecks := []struct {
+		method string
+		target string
+		want   string
+	}{
+		{http.MethodPost, "/v1/workers/ensure", "/v1/workers/ensure"},
+		{http.MethodPut, "/v1/nodes/node-1/transfers/tr-1/chunks?offset=0", "/v1/nodes/{nodeId}/transfers/{transferId}/chunks"},
+		{http.MethodGet, "/v1/nodes/node-1/files/raw?path=a.txt", "/v1/nodes/{nodeId}/files/raw"},
+		{http.MethodPut, "/v1/nodes/node-1/file-streams/fs-1", "/v1/nodes/{nodeId}/file-streams/{streamId}"},
+		{http.MethodPost, "/v1/admin/users/usr-1/pairing-codes", "/v1/admin/users/{id}/pairing-codes"},
+		{http.MethodGet, "/does/not/exist", "/other"},
+	}
+	for _, tc := range o11yChecks {
+		logBuf.Reset()
+		instrumented.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(tc.method, tc.target, nil))
+		var entry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
+			t.Fatalf("%s %s: parse o11y log %q: %v", tc.method, tc.target, logBuf.String(), err)
+		}
+		if got, _ := entry["route"].(string); got != tc.want {
+			t.Errorf("o11y route for %s %s = %q, want %q", tc.method, tc.target, got, tc.want)
 		}
 	}
 }

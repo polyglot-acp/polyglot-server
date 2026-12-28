@@ -35,6 +35,11 @@ type nodeEntry struct {
 	info protocol.NodeInfo
 }
 
+type pendingRequest struct {
+	requester  *Peer
+	targetPeer *Peer
+}
+
 type pendingApproval struct {
 	msgType    string
 	request    protocol.ApprovalRequestPayload
@@ -162,9 +167,9 @@ type Hub struct {
 	peerSubs              map[string]map[sessionKey]struct{}
 	approvals             map[string]*pendingApproval
 	resolvedApprovals     *idempotencyWindow
-	pendingRequests       map[string]*Peer
+	pendingRequests       map[string]pendingRequest
 	pendingKnowledge      map[string]*pendingKnowledgeRequest
-	pendingSnapshots      map[string]*Peer
+	pendingSnapshots      map[string]pendingRequest
 	pendingHTTPRPC        map[string]*pendingHTTPRPCWaiter
 	fileStreams           map[string]*pendingFileStream
 	userActiveFileStreams map[string]int
@@ -194,9 +199,9 @@ func New(opts ...Option) *Hub {
 		peerSubs:                   make(map[string]map[sessionKey]struct{}),
 		approvals:                  make(map[string]*pendingApproval),
 		resolvedApprovals:          newIdempotencyWindow(defaultIdempotencyCap),
-		pendingRequests:            make(map[string]*Peer),
+		pendingRequests:            make(map[string]pendingRequest),
 		pendingKnowledge:           make(map[string]*pendingKnowledgeRequest),
-		pendingSnapshots:           make(map[string]*Peer),
+		pendingSnapshots:           make(map[string]pendingRequest),
 		pendingHTTPRPC:             make(map[string]*pendingHTTPRPCWaiter),
 		fileStreams:                make(map[string]*pendingFileStream),
 		userActiveFileStreams:      make(map[string]int),
@@ -469,6 +474,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleNodeInventory(peer, env)
 	case protocol.TypeSessionCreate:
 		h.handleSessionCreate(peer, env)
+	case protocol.TypeSessionList:
+		h.handleSessionList(peer, env)
 	case protocol.TypeSessionUpdate:
 		h.handleSessionUpdate(peer, env)
 	case protocol.TypeSessionConfigSet:
@@ -509,11 +516,6 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionSearch(peer, env)
 	case protocol.TypeSessionBranchDisposed:
 		h.handleSessionBranchDisposed(peer, env)
-	case protocol.TypeSessionMainlineResetResult,
-		protocol.TypeSessionBranchBroadcastResult, protocol.TypeSessionBranchLandResult,
-		protocol.TypeSessionBranchLandBatchResult, protocol.TypeSessionBranchPeekResult,
-		protocol.TypeSessionSearchResult, protocol.TypeSessionListResult:
-		h.handleCorrelatedReply(peer, env)
 	case protocol.TypeSessionShell:
 		h.handleSessionShell(peer, env)
 	case protocol.TypeShellHighlight:
@@ -585,6 +587,9 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 	case protocol.TypeAck, protocol.TypeError:
 		h.handleCorrelatedReply(peer, env)
 	default:
+		if h.tryRoutePendingCorrelatedReply(peer, env) {
+			return
+		}
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "unsupported_type", fmt.Sprintf("unsupported message type %q", env.Type)))
 	}
 }
@@ -611,9 +616,9 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 	h.mu.Lock()
 	delete(h.peers, peer.id)
 
-	// Clean up any correlated request or snapshot waiters owned by this peer.
-	for reqID, waiter := range h.pendingRequests {
-		if waiter == peer {
+	// Clean up any correlated request or snapshot waiters owned by or targeting this peer.
+	for reqID, pending := range h.pendingRequests {
+		if pending.requester == peer || pending.targetPeer == peer {
 			delete(h.pendingRequests, reqID)
 		}
 	}
@@ -632,9 +637,22 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 			}{requester: pending.requester, env: errEnv})
 		}
 	}
-	for reqID, waiter := range h.pendingSnapshots {
-		if waiter == peer {
+	for reqID, pending := range h.pendingSnapshots {
+		if pending.requester == peer || pending.targetPeer == peer {
 			delete(h.pendingSnapshots, reqID)
+		}
+	}
+	for reqID, waiter := range h.pendingHTTPRPC {
+		if waiter.targetPeer != peer {
+			continue
+		}
+		delete(h.pendingHTTPRPC, reqID)
+		nodeID := firstNonEmpty(waiter.nodeID, peer.NodeID())
+		errEnv := protocol.NewErrorEnvelope(reqID, "node_offline", fmt.Sprintf("node %q disconnected", nodeID))
+		errEnv.NodeID = nodeID
+		select {
+		case waiter.ch <- errEnv:
+		default:
 		}
 	}
 
@@ -724,10 +742,9 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 				delete(h.subs, key)
 			}
 
-			// Wake any HTTP-bridged RPC waiters targeting the disconnected Node so
-			// in-flight chunk uploads fail fast instead of hanging until timeout.
+			// Wake any legacy untargeted HTTP-bridged RPC waiters targeting the disconnected Node.
 			for reqID, waiter := range h.pendingHTTPRPC {
-				if waiter.nodeID != nodeID {
+				if waiter.targetPeer != nil || waiter.nodeID != nodeID {
 					continue
 				}
 				delete(h.pendingHTTPRPC, reqID)

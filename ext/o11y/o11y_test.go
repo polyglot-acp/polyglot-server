@@ -96,7 +96,8 @@ func TestExportsOTLPMetricsTracesAndTraceCorrelatedLogs(t *testing.T) {
 
 	// Exercise HTTPMiddleware including SSE Flusher preservation and trace_id log enrichment.
 	flushed := false
-	base := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/cloud-sessions/{id}/turns", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 		if flusher, ok := w.(http.Flusher); ok {
@@ -104,9 +105,9 @@ func TestExportsOTLPMetricsTracesAndTraceCorrelatedLogs(t *testing.T) {
 			flushed = true
 		}
 	})
-	wrapped := tel.HTTPMiddleware(base)
+	wrapped := tel.HTTPMiddleware(mux)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/cloud-sessions/sess_123456/messages", nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/cloud-sessions/sess_123456/turns", nil)
 	rr := httptest.NewRecorder()
 	wrapped.ServeHTTP(rr, req)
 
@@ -117,7 +118,7 @@ func TestExportsOTLPMetricsTracesAndTraceCorrelatedLogs(t *testing.T) {
 		t.Fatalf("expected http.Flusher to be preserved through HTTPMiddleware")
 	}
 
-	// Verify structured JSON log carries trace_id, span_id, and normalized route.
+	// Verify structured JSON log carries trace_id, span_id, and ServeMux route pattern.
 	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
 	if len(lines) == 0 {
 		t.Fatalf("expected HTTP request log line")
@@ -126,8 +127,8 @@ func TestExportsOTLPMetricsTracesAndTraceCorrelatedLogs(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &entry); err != nil {
 		t.Fatalf("failed to parse JSON log %q: %v", lines[len(lines)-1], err)
 	}
-	if entry["route"] != "/v1/cloud-sessions/:id/messages" {
-		t.Fatalf("expected normalized route, got %v", entry["route"])
+	if entry["route"] != "/v1/cloud-sessions/{id}/turns" {
+		t.Fatalf("expected ServeMux route pattern, got %v", entry["route"])
 	}
 	traceID, _ := entry["trace_id"].(string)
 	if len(traceID) != 32 {
@@ -148,27 +149,99 @@ func TestExportsOTLPMetricsTracesAndTraceCorrelatedLogs(t *testing.T) {
 	}
 }
 
-func TestNormalizeRoutePreventsCardinalityExplosion(t *testing.T) {
-	cases := map[string]string{
-		"/v1/health":                                 "/v1/health",
-		"/v1/ws":                                     "/v1/ws",
-		"/v1/ws-ticket":                              "/v1/ws-ticket",
-		"/v1/nodes":                                  "/v1/nodes",
-		"/v1/cloud-sessions/sess_abc123":             "/v1/cloud-sessions/:id",
-		"/v1/cloud-sessions/sess_abc123/messages":    "/v1/cloud-sessions/:id/messages",
-		"/v1/cloud-sessions/sess_abc123/turns":       "/v1/cloud-sessions/:id/turns",
-		"/v1/cloud-sessions/sess_abc123/switch":      "/v1/cloud-sessions/:id/switch",
-		"/v1/cloud-sessions/sess_abc123/unknown-foo": "/v1/cloud-sessions/:id/:sub",
-		"/v1/profiles/prof_99":                       "/v1/profiles/:id",
-		"/v1/admin/users/usr_1":                      "/v1/admin/users/:id",
-		"/v1/admin/users/usr_1/invitations":          "/v1/admin/users/:id/invitations",
-		"/v1/admin/devices/dev_1/revoke":             "/v1/admin/devices/:id/revoke",
-		"/random/path":                               "/other",
+func TestHTTPMiddlewareUsesServeMuxPatternAndPreventsCardinalityExplosion(t *testing.T) {
+	var logBuf bytes.Buffer
+	tel, err := Init(context.Background(), Config{
+		ServiceVersion: "test-routes",
+		LogFormat:      "json",
+		LogOutput:      &logBuf,
+	})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
 	}
-	for input, want := range cases {
-		if got := normalizeRoute(input); got != want {
-			t.Errorf("normalizeRoute(%q) = %q, want %q", input, got, want)
+	defer func() { _ = tel.Shutdown(context.Background()) }()
+
+	okHandler := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", okHandler)
+	mux.HandleFunc("/v1/ws", okHandler)
+	mux.HandleFunc("/v1/ws-ticket", okHandler)
+	mux.HandleFunc("/v1/nodes", okHandler)
+	mux.HandleFunc("/v1/nodes/{nodeId}/transfers/{transferId}/chunks", okHandler)
+	mux.HandleFunc("/v1/nodes/{nodeId}/files/raw", okHandler)
+	mux.HandleFunc("/v1/nodes/{nodeId}/file-streams/{streamId}", okHandler)
+	mux.HandleFunc("POST /v1/workers/ensure", okHandler)
+	mux.HandleFunc("POST /v1/workers/{workerId}/stop", okHandler)
+	mux.HandleFunc("POST /v1/admin/users/{id}/pairing-codes", okHandler)
+	mux.HandleFunc("POST /v1/cloud-sessions/{id}/turns", okHandler)
+	mux.HandleFunc("PUT /v1/profiles/{id}/credentials/{providerId}", okHandler)
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	wrapped := tel.HTTPMiddleware(mux)
+	cases := []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{http.MethodPost, "/v1/ws-ticket", "/v1/ws-ticket"},
+		{http.MethodGet, "/v1/nodes", "/v1/nodes"},
+		{http.MethodPost, "/v1/workers/ensure", "/v1/workers/ensure"},
+		{http.MethodPost, "/v1/workers/wrk_abc123/stop", "/v1/workers/{workerId}/stop"},
+		{http.MethodPut, "/v1/nodes/node-1/transfers/tr_99/chunks?offset=0", "/v1/nodes/{nodeId}/transfers/{transferId}/chunks"},
+		{http.MethodGet, "/v1/nodes/node-1/files/raw?path=README.md", "/v1/nodes/{nodeId}/files/raw"},
+		{http.MethodPut, "/v1/nodes/node-1/file-streams/fs_abc", "/v1/nodes/{nodeId}/file-streams/{streamId}"},
+		{http.MethodPost, "/v1/admin/users/usr_42/pairing-codes", "/v1/admin/users/{id}/pairing-codes"},
+		{http.MethodPost, "/v1/cloud-sessions/sess_123/turns", "/v1/cloud-sessions/{id}/turns"},
+		{http.MethodPut, "/v1/profiles/prof_1/credentials/gemini", "/v1/profiles/{id}/credentials/{providerId}"},
+		{http.MethodGet, "/random/unmatched/404", "/other"},
+	}
+
+	for _, tc := range cases {
+		logBuf.Reset()
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rr := httptest.NewRecorder()
+		wrapped.ServeHTTP(rr, req)
+
+		var entry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
+			t.Fatalf("%s %s: parse log %q: %v", tc.method, tc.path, logBuf.String(), err)
 		}
+		if got, _ := entry["route"].(string); got != tc.want {
+			t.Errorf("%s %s: route = %q, want %q", tc.method, tc.path, got, tc.want)
+		}
+	}
+
+	// Healthy /v1/health probes and /v1/ws upgrades intentionally suppress request log noise.
+	for _, silentPath := range []string{"/v1/health", "/v1/ws"} {
+		logBuf.Reset()
+		wrapped.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, silentPath, nil))
+		if strings.TrimSpace(logBuf.String()) != "" {
+			t.Errorf("expected no log noise for healthy %s, got %q", silentPath, logBuf.String())
+		}
+	}
+	if got := routeFromPattern("GET /v1/health", "/v1/health"); got != "/v1/health" {
+		t.Errorf("routeFromPattern(/v1/health) = %q, want /v1/health", got)
+	}
+	if got := routeFromPattern("/v1/ws", "/v1/ws"); got != "/v1/ws" {
+		t.Errorf("routeFromPattern(/v1/ws) = %q, want /v1/ws", got)
+	}
+
+	// Verify wrapped (non-*http.ServeMux) handlers still benefit from Go's r.Pattern.
+	logBuf.Reset()
+	indirect := tel.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r)
+	}))
+	indirect.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/workers/ensure", nil))
+	var indirectEntry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &indirectEntry); err != nil {
+		t.Fatalf("parse indirect log: %v", err)
+	}
+	if got, _ := indirectEntry["route"].(string); got != "/v1/workers/ensure" {
+		t.Fatalf("indirect wrapped ServeMux route = %q, want /v1/workers/ensure", got)
 	}
 }
 
@@ -226,11 +299,13 @@ func TestHTTPMiddlewareExtractsInboundTraceparent(t *testing.T) {
 		inboundTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 		inboundSpanID  = "00f067aa0ba902b7"
 	)
-	wrapped := tel.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/me", func(w http.ResponseWriter, r *http.Request) {
 		_, child := otel.Tracer("polyglot-server/test-child").Start(r.Context(), "test.child")
 		child.End()
 		w.WriteHeader(http.StatusOK)
-	}))
+	})
+	wrapped := tel.HTTPMiddleware(mux)
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
 	req.Header.Set("traceparent", "00-"+inboundTraceID+"-"+inboundSpanID+"-01")

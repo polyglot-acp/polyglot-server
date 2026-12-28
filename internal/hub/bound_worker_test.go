@@ -365,3 +365,132 @@ func TestBoundWorkerKeepaliveSkipsPingHonorsHeartbeatAndEvictsSilentDead(t *test
 		t.Fatalf("expected evicted bound worker %q to be removed from Hub registry", boundID)
 	}
 }
+
+func TestBoundWorkerRewritesKnowledgeChangedAndSessionDeltaPayload(t *testing.T) {
+	t.Parallel()
+
+	const boundID = "pgw-sandbox-rewrite-1"
+	const sessionID = "cs_rewrite_1"
+
+	th := newTestHarness(t)
+	_, clientWS := th.pairAndDial("Client Rewrite", auth.RoleClient)
+
+	workerInbound := make(chan protocol.Envelope, 16)
+	workerOutbound := make(chan protocol.Envelope, 16)
+	registered := make(chan struct{})
+
+	_, stopWorker := dialBoundWorkerOverRealWS(t, th.hub, boundID, func(ctx context.Context, ws *websocket.Conn) {
+		regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+			NodeID: "acpd-local",
+			Name:   "Rewrite Worker",
+			Kind:   "acpd_daemon",
+		})
+		if err := wsjson.Write(ctx, ws, regEnv); err != nil {
+			return
+		}
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case env := <-workerOutbound:
+					if err := wsjson.Write(ctx, ws, env); err != nil {
+						return
+					}
+				}
+			}
+		}()
+		for {
+			var env protocol.Envelope
+			if err := wsjson.Read(ctx, ws, &env); err != nil {
+				return
+			}
+			if env.Type == protocol.TypeAck && env.CorrelationID == regEnv.ID {
+				select {
+				case <-registered:
+				default:
+					close(registered)
+				}
+				continue
+			}
+			if env.Type == protocol.TypeSessionList {
+				continue
+			}
+			select {
+			case workerInbound <- env:
+			case <-ctx.Done():
+				return
+			}
+		}
+	})
+	defer stopWorker()
+
+	select {
+	case <-registered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("bound worker %q did not register", boundID)
+	}
+
+	// Subscribe client to session on boundID.
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    boundID,
+		SessionID: sessionID,
+	})
+	subEnv.NodeID = boundID
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+
+	// Wait until worker receives session.subscribe so Hub subscription is active.
+	timeout := time.After(3 * time.Second)
+	for {
+		select {
+		case env := <-workerInbound:
+			if env.Type == protocol.TypeSessionSubscribe {
+				goto subscribed
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for worker session.subscribe")
+		}
+	}
+subscribed:
+
+	// 1. Worker emits session.delta with internal payload.nodeId="acpd-local" -> client must receive boundID in both envelope & payload.
+	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
+		NodeID:    "acpd-local",
+		SessionID: sessionID,
+		Seq:       1,
+		Ops:       []protocol.TranscriptDeltaOp{{Op: "append_entry"}},
+	})
+	deltaEnv.NodeID = "acpd-local"
+	workerOutbound <- deltaEnv
+
+	gotDelta := readUntilType(t, clientWS, protocol.TypeSessionDelta)
+	gotDeltaPayload, err := protocol.DecodePayload[protocol.SessionDeltaPayload](gotDelta)
+	if err != nil {
+		t.Fatalf("decode session.delta: %v", err)
+	}
+	if gotDelta.NodeID != boundID || gotDeltaPayload.NodeID != boundID {
+		t.Fatalf("session.delta nodeId rewrite failed: env.NodeID=%q payload.NodeID=%q want %q", gotDelta.NodeID, gotDeltaPayload.NodeID, boundID)
+	}
+
+	// 2. Worker emits knowledge.changed with authorityNodeId="acpd-local" -> Hub must rewrite to boundID & fan out cleanly.
+	rev := int64(7)
+	kcEnv, _ := protocol.NewEnvelope(protocol.TypeKnowledgeChanged, protocol.KnowledgeChangedPayload{
+		AuthorityNodeID: "acpd-local",
+		Rev:             &rev,
+	})
+	kcEnv.NodeID = "acpd-local"
+	workerOutbound <- kcEnv
+
+	gotKC := readUntilType(t, clientWS, protocol.TypeKnowledgeChanged)
+	gotKCPayload, err := protocol.DecodePayload[protocol.KnowledgeChangedPayload](gotKC)
+	if err != nil {
+		t.Fatalf("decode knowledge.changed: %v", err)
+	}
+	if gotKC.NodeID != boundID || gotKCPayload.AuthorityNodeID != boundID {
+		t.Fatalf("knowledge.changed rewrite failed: env.NodeID=%q authorityNodeId=%q want %q", gotKC.NodeID, gotKCPayload.AuthorityNodeID, boundID)
+	}
+	if gotKCPayload.Rev == nil || *gotKCPayload.Rev != 7 {
+		t.Fatalf("knowledge.changed rev mismatch: %+v", gotKCPayload)
+	}
+}

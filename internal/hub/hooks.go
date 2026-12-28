@@ -16,7 +16,66 @@ const (
 	MaxHookInjectionChars = 8192
 
 	hookTruncationMarker = "\n[...truncated by hook pipeline]"
+
+	// Supported lifecycle event names matching Dart HookEventKind and Hub Protocol v1.
+	HookEventSessionStart       = "session_start"
+	HookEventSessionHydrate     = "session_hydrate"
+	HookEventOnToolCallObserved = "on_tool_call_observed"
+	HookEventAfterTurn          = "after_turn"
+	HookEventSessionEnd         = "session_end"
 )
+
+// HookEventSpec is the single source of truth for all server-supported lifecycle
+// hook events, whether they are blocking protocol-boundary hooks, and their
+// default pass/fail-closed actions (ADR 0008).
+type HookEventSpec struct {
+	Name             string
+	IsProtocol       bool
+	DefaultAction    string
+	FailClosedAction string
+}
+
+var hookEventSpecs = []HookEventSpec{
+	{Name: HookEventSessionStart},
+	{Name: HookEventSessionHydrate},
+	{
+		Name:             protocol.HookEventBeforePrompt,
+		IsProtocol:       true,
+		DefaultAction:    protocol.HookActionContinue,
+		FailClosedAction: protocol.HookActionReject,
+	},
+	{
+		Name:             protocol.HookEventOnPermissionRequest,
+		IsProtocol:       true,
+		DefaultAction:    protocol.HookActionAsk,
+		FailClosedAction: protocol.HookActionDeny,
+	},
+	{Name: HookEventOnToolCallObserved},
+	{Name: HookEventAfterTurn},
+	{Name: HookEventSessionEnd},
+}
+
+var hookEventSpecByName = func() map[string]HookEventSpec {
+	m := make(map[string]HookEventSpec, len(hookEventSpecs))
+	for _, spec := range hookEventSpecs {
+		m[spec.Name] = spec
+	}
+	return m
+}()
+
+// HookEventSpecs returns a copy of the canonical server lifecycle hook event registry.
+func HookEventSpecs() []HookEventSpec {
+	out := make([]HookEventSpec, len(hookEventSpecs))
+	copy(out, hookEventSpecs)
+	return out
+}
+
+// LookupHookEventSpec resolves a lifecycle hook event name (case-insensitive)
+// against the single server hook event registry.
+func LookupHookEventSpec(event string) (HookEventSpec, bool) {
+	spec, ok := hookEventSpecByName[strings.TrimSpace(strings.ToLower(event))]
+	return spec, ok
+}
 
 // SessionStartHookContext provides Host-direct metadata when a cloud session
 // initializes or hydrates (ADR 0008 §4.2).
@@ -36,6 +95,24 @@ type SessionStartHookContext struct {
 type SessionStartHookResult struct {
 	SystemPromptBlocks []string
 	EnvOverrides       map[string]string
+}
+
+// ToolCallObservedHookContext provides Host-direct metadata when a tool call
+// is observed during a session turn (ADR 0008).
+type ToolCallObservedHookContext struct {
+	SessionID     string
+	UserID        string
+	ProfileID     string
+	WorkspacePath string
+	ProviderID    string
+	Model         string
+	Track         string
+	ToolCallID    string
+	ToolName      string
+	Status        string
+	Arguments     any
+	Result        any
+	ErrorMessage  string
 }
 
 // AfterTurnHookContext provides Host-direct metadata when a turn completes.
@@ -78,6 +155,7 @@ type HookRunner interface {
 	ProtocolSubscriptions() []protocol.HookSubscription
 	OnSessionStart(ctx context.Context, in SessionStartHookContext) (SessionStartHookResult, error)
 	OnProtocolHook(ctx context.Context, nodeID string, invoke protocol.HostHookInvokePayload) (*protocol.HostHookResultPayload, error)
+	OnToolCallObserved(ctx context.Context, in ToolCallObservedHookContext)
 	OnAfterTurn(ctx context.Context, in AfterTurnHookContext)
 	OnSessionEnd(ctx context.Context, in SessionEndHookContext)
 }
@@ -94,8 +172,9 @@ func (BaseHookRunner) OnSessionStart(context.Context, SessionStartHookContext) (
 func (BaseHookRunner) OnProtocolHook(context.Context, string, protocol.HostHookInvokePayload) (*protocol.HostHookResultPayload, error) {
 	return nil, nil
 }
-func (BaseHookRunner) OnAfterTurn(context.Context, AfterTurnHookContext) {}
-func (BaseHookRunner) OnSessionEnd(context.Context, SessionEndHookContext) {}
+func (BaseHookRunner) OnToolCallObserved(context.Context, ToolCallObservedHookContext) {}
+func (BaseHookRunner) OnAfterTurn(context.Context, AfterTurnHookContext)               {}
+func (BaseHookRunner) OnSessionEnd(context.Context, SessionEndHookContext)             {}
 
 // HookPipeline coordinates ordered execution of registered HookRunners for both
 // Host-direct lifecycle events (SessionStart, AfterTurn, SessionEnd) and
@@ -382,6 +461,16 @@ func (p *HookPipeline) HandleHostHook(
 	return out, nil
 }
 
+// RunToolCallObserved notifies all enabled runners when a tool call is observed, isolating any panics.
+func (p *HookPipeline) RunToolCallObserved(ctx context.Context, in ToolCallObservedHookContext) {
+	for _, r := range p.activeRunners() {
+		func(runner HookRunner) {
+			defer func() { _ = recover() }()
+			runner.OnToolCallObserved(ctx, in)
+		}(r)
+	}
+}
+
 // RunAfterTurn notifies all enabled runners after a turn completes, isolating any panics.
 func (p *HookPipeline) RunAfterTurn(ctx context.Context, in AfterTurnHookContext) {
 	for _, r := range p.activeRunners() {
@@ -427,8 +516,8 @@ func invokeProtocolHookSafe(
 
 func defaultHookPassResult(invoke protocol.HostHookInvokePayload) protocol.HostHookResultPayload {
 	action := protocol.HookActionContinue
-	if invoke.Event == protocol.HookEventOnPermissionRequest {
-		action = protocol.HookActionAsk
+	if spec, ok := LookupHookEventSpec(invoke.Event); ok && spec.DefaultAction != "" {
+		action = spec.DefaultAction
 	}
 	return protocol.HostHookResultPayload{
 		InvocationID: invoke.InvocationID,
@@ -441,8 +530,8 @@ func failureHookResult(invoke protocol.HostHookInvokePayload, errMsg string) pro
 	errCopy := errMsg
 	if invoke.FailurePolicy == protocol.HookFailurePolicyFailClosed {
 		action := protocol.HookActionReject
-		if invoke.Event == protocol.HookEventOnPermissionRequest {
-			action = protocol.HookActionDeny
+		if spec, ok := LookupHookEventSpec(invoke.Event); ok && spec.FailClosedAction != "" {
+			action = spec.FailClosedAction
 		}
 		reason := errMsg
 		return protocol.HostHookResultPayload{

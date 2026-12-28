@@ -27,16 +27,20 @@ func (c CapabilityPolicy) IsSubsetOf(parent CapabilityPolicy) error {
 			return fmt.Errorf("%w: monthlyBudgetCents (%d) exceeds parent cap (%d)", ErrPrivilegeEscalation, c.MonthlyBudgetCents, parent.MonthlyBudgetCents)
 		}
 	}
-	if err := stringAllowlistIsSubset(c.AllowedProviders, parent.AllowedProviders, "allowedProviders"); err != nil {
+	if err := stringAllowlistIsSubset(c.AllowedProviders, parent.AllowedProviders, "allowedProviders", CanonicalProviderID); err != nil {
 		return err
 	}
-	if err := stringAllowlistIsSubset(c.AllowedModels, parent.AllowedModels, "allowedModels"); err != nil {
+	if err := stringAllowlistIsSubset(c.AllowedModels, parent.AllowedModels, "allowedModels", normalizeLowerTrim); err != nil {
 		return err
 	}
 	return nil
 }
 
-func stringAllowlistIsSubset(child, parent []string, field string) error {
+func normalizeLowerTrim(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func stringAllowlistIsSubset(child, parent []string, field string, normalize func(string) string) error {
 	if len(parent) == 0 {
 		// Parent is unrestricted; any child list (empty or explicit) is a subset.
 		return nil
@@ -46,13 +50,13 @@ func stringAllowlistIsSubset(child, parent []string, field string) error {
 	}
 	allowed := make(map[string]struct{}, len(parent))
 	for _, entry := range parent {
-		norm := strings.ToLower(strings.TrimSpace(entry))
+		norm := normalize(entry)
 		if norm != "" {
 			allowed[norm] = struct{}{}
 		}
 	}
 	for _, entry := range child {
-		norm := strings.ToLower(strings.TrimSpace(entry))
+		norm := normalize(entry)
 		if norm == "" {
 			continue
 		}
@@ -143,17 +147,17 @@ func ValidateCustomRoleMutation(creatorRole, target RoleRecord) error {
 }
 
 // AllowsProvider reports whether providerID is permitted under c.AllowedProviders.
-// An empty allowlist permits any provider.
+// An empty allowlist permits any provider. Provider aliases are normalized via CanonicalProviderID.
 func (c CapabilityPolicy) AllowsProvider(providerID string) bool {
 	if len(c.AllowedProviders) == 0 {
 		return true
 	}
-	target := strings.ToLower(strings.TrimSpace(providerID))
+	target := CanonicalProviderID(providerID)
 	if target == "" {
 		return false
 	}
 	for _, entry := range c.AllowedProviders {
-		if strings.ToLower(strings.TrimSpace(entry)) == target {
+		if CanonicalProviderID(entry) == target {
 			return true
 		}
 	}
@@ -191,8 +195,8 @@ func (c CapabilityPolicy) Intersect(other CapabilityPolicy) CapabilityPolicy {
 		budget = other.MonthlyBudgetCents
 	}
 	return CapabilityPolicy{
-		AllowedProviders:   intersectAllowlists(c.AllowedProviders, other.AllowedProviders),
-		AllowedModels:      intersectAllowlists(c.AllowedModels, other.AllowedModels),
+		AllowedProviders:   intersectAllowlists(c.AllowedProviders, other.AllowedProviders, CanonicalProviderID, true),
+		AllowedModels:      intersectAllowlists(c.AllowedModels, other.AllowedModels, normalizeLowerTrim, false),
 		AllowShell:         c.AllowShell && other.AllowShell,
 		AllowFileWrite:     c.AllowFileWrite && other.AllowFileWrite,
 		AllowNetwork:       c.AllowNetwork && other.AllowNetwork,
@@ -201,7 +205,7 @@ func (c CapabilityPolicy) Intersect(other CapabilityPolicy) CapabilityPolicy {
 	}
 }
 
-func intersectAllowlists(a, b []string) []string {
+func intersectAllowlists(a, b []string, normalize func(string) string, emitNormalized bool) []string {
 	if len(a) == 0 {
 		return append([]string(nil), b...)
 	}
@@ -210,7 +214,7 @@ func intersectAllowlists(a, b []string) []string {
 	}
 	setB := make(map[string]struct{}, len(b))
 	for _, entry := range b {
-		norm := strings.ToLower(strings.TrimSpace(entry))
+		norm := normalize(entry)
 		if norm != "" {
 			setB[norm] = struct{}{}
 		}
@@ -218,7 +222,7 @@ func intersectAllowlists(a, b []string) []string {
 	out := make([]string, 0, len(a))
 	seen := make(map[string]struct{}, len(a))
 	for _, entry := range a {
-		norm := strings.ToLower(strings.TrimSpace(entry))
+		norm := normalize(entry)
 		if norm == "" {
 			continue
 		}
@@ -229,7 +233,11 @@ func intersectAllowlists(a, b []string) []string {
 			continue
 		}
 		seen[norm] = struct{}{}
-		out = append(out, strings.TrimSpace(entry))
+		if emitNormalized {
+			out = append(out, norm)
+		} else {
+			out = append(out, strings.TrimSpace(entry))
+		}
 	}
 	return out
 }

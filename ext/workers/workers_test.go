@@ -669,3 +669,94 @@ func TestWorkerInboundWSRegistrationTimeoutRollsBackTokenAndStopsBridge(t *testi
 		t.Fatalf("expected bridge.Stop(vm_timeout_1, inbound_ws_register_timeout), got %+v", stopReqs)
 	}
 }
+
+func TestEnsureWorkerAliasPolicyAndBindingMatch(t *testing.T) {
+	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	sqlStore, authStore, h := setupSQLiteAuthAndHub(t, func() time.Time { return now })
+	ctx := context.Background()
+
+	// Create a profile restricting providers to canonical ["gemini", "openai"]
+	// and store a credential binding under legacy alias "codex".
+	prof := db.ProfileRecord{
+		ID:        "prof_alias_test",
+		UserID:    db.DefaultAdminUserID,
+		Name:      "Alias Profile",
+		IsDefault: true,
+		CapabilityPolicy: db.CapabilityPolicy{
+			AllowedProviders: []string{"gemini", "openai"},
+			AllowShell:       true,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := sqlStore.UpsertProfile(ctx, prof); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if err := sqlStore.UpsertCredentialBinding(ctx, db.CredentialBindingRecord{
+		ID:         "cred_codex_alias",
+		ProfileID:  prof.ID,
+		ProviderID: "codex",
+		Mode:       db.CredentialModeAPIKey,
+		KeyVersion: 1,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}); err != nil {
+		t.Fatalf("UpsertCredentialBinding: %v", err)
+	}
+
+	var gotReq EnsureRequest
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/workers/ensure" {
+			_ = json.NewDecoder(r.Body).Decode(&gotReq)
+			_ = json.NewEncoder(w).Encode(EnsureResponse{
+				WorkerID: "wrk_alias_1",
+				NodeID:   "pgw-alias-1",
+				Mode:     ModeOutboundWS,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(StopResponse{OK: true})
+	}))
+	defer bridgeSrv.Close()
+
+	mgr := NewManager(ManagerConfig{
+		BridgeURL: bridgeSrv.URL,
+		HubWSURL:  "wss://hub.example/v1/ws",
+		Now:       func() time.Time { return now },
+	}, authStore, h)
+	defer mgr.Close()
+
+	handler := NewHandler(mgr, authStore)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, auth.RequireBearer(authStore))
+
+	code, err := authStore.GeneratePairingCodeForUser(5*time.Minute, "sa", db.DefaultAdminUserID)
+	if err != nil {
+		t.Fatalf("GeneratePairingCodeForUser: %v", err)
+	}
+	_, token, err := authStore.RedeemPairingCode(code.Code, "Admin", auth.RoleClient)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode: %v", err)
+	}
+
+	// 1. Requesting providerId="google" under AllowedProviders=["gemini","openai"] succeeds.
+	reqGoogle := httptest.NewRequest(http.MethodPost, "/v1/workers/ensure", strings.NewReader(`{"profileId":"prof_alias_test","sessionId":"sess_google","providerId":"google"}`))
+	reqGoogle.Header.Set("Authorization", "Bearer "+token)
+	rrGoogle := httptest.NewRecorder()
+	mux.ServeHTTP(rrGoogle, reqGoogle)
+	if rrGoogle.Code != http.StatusOK {
+		t.Fatalf("POST /v1/workers/ensure (google) = %d, body=%s", rrGoogle.Code, rrGoogle.Body.String())
+	}
+
+	// 2. Requesting providerId="openai" matches the binding stored under legacy alias "codex".
+	reqOpenAI := httptest.NewRequest(http.MethodPost, "/v1/workers/ensure", strings.NewReader(`{"profileId":"prof_alias_test","sessionId":"sess_openai","providerId":"openai"}`))
+	reqOpenAI.Header.Set("Authorization", "Bearer "+token)
+	rrOpenAI := httptest.NewRecorder()
+	mux.ServeHTTP(rrOpenAI, reqOpenAI)
+	if rrOpenAI.Code != http.StatusOK {
+		t.Fatalf("POST /v1/workers/ensure (openai) = %d, body=%s", rrOpenAI.Code, rrOpenAI.Body.String())
+	}
+	if gotReq.CredentialRef != "profiles/prof_alias_test/credentials/codex" {
+		t.Fatalf("expected openai request to match codex credential binding, got credRef=%q", gotReq.CredentialRef)
+	}
+}

@@ -127,3 +127,34 @@ func TestAnthropicProviderStreaming(t *testing.T) {
 		t.Fatalf("unexpected anthropic result: %+v", res)
 	}
 }
+
+func TestCodexAliasResolvesToOpenAIProvider(t *testing.T) {
+	var seenAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"codex ok"},"finish_reason":"stop"}]}`)
+		_, _ = fmt.Fprintln(w, `data: [DONE]`)
+	}))
+	defer srv.Close()
+
+	reg := NewDefaultRegistry(srv.Client())
+	if got := reg.CanonicalID("codex"); got != ProviderOpenAI {
+		t.Fatalf("CanonicalID(codex) = %q, want %q", got, ProviderOpenAI)
+	}
+	if got := EnvVarForProvider("codex"); got != "OPENAI_API_KEY" {
+		t.Fatalf("EnvVarForProvider(codex) = %q, want OPENAI_API_KEY", got)
+	}
+	res, err := reg.StreamTurn(context.Background(), TurnRequest{
+		ProviderID: "codex",
+		APIKey:     "sk-codex-test",
+		BaseURL:    srv.URL,
+		Messages:   []Message{{Role: "user", Text: "ping"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("StreamTurn(codex): %v", err)
+	}
+	if seenAuth != "Bearer sk-codex-test" || res.Text != "codex ok" {
+		t.Fatalf("unexpected codex turn result: auth=%q res=%+v", seenAuth, res)
+	}
+}

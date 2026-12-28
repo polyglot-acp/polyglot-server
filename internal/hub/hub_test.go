@@ -2018,3 +2018,213 @@ func TestADR0007V2BroadcastCapMergeGroupAndResetAnchorRouting(t *testing.T) {
 		t.Fatalf("delta side_branches_replace mergeGroupId dropped: %+v", gotDeltaPayload.Ops[1].SideBranches)
 	}
 }
+
+
+func TestHandleNodeMcpCallCallerNodeIDFallbackAndGenericCorrelatedReply(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeAWS := th.pairAndDial("Node A", auth.RoleDual)
+	_, nodeBWS := th.pairAndDial("Node B", auth.RoleDual)
+	_, spoofWS := th.pairAndDial("Node Spoof", auth.RoleNode)
+
+	registerNode := func(ws *websocket.Conn, nodeID string) {
+		t.Helper()
+		regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+			NodeID: nodeID,
+			Name:   nodeID,
+			Kind:   "acpd_daemon",
+		})
+		writeEnvelope(t, ws, regEnv)
+		_ = readUntilType(t, ws, protocol.TypeAck)
+	}
+	registerNode(nodeAWS, "node-a")
+	registerNode(nodeBWS, "node-b")
+	registerNode(spoofWS, "node-spoof")
+
+	// 1. node.mcp.call with empty CallerNodeID is stamped with peer.NodeID() ("node-a").
+	mcpEnv, _ := protocol.NewEnvelope(protocol.TypeNodeMcpCall, protocol.NodeMcpCallPayload{
+		NodeID:   "node-b",
+		ToolName: "polyglot_list_sessions",
+	})
+	mcpEnv.NodeID = "node-b"
+	writeEnvelope(t, nodeAWS, mcpEnv)
+
+	fwdMcp := readUntilType(t, nodeBWS, protocol.TypeNodeMcpCall)
+	fwdMcpPayload, err := protocol.DecodePayload[protocol.NodeMcpCallPayload](fwdMcp)
+	if err != nil {
+		t.Fatalf("decode forwarded node.mcp.call: %v", err)
+	}
+	if fwdMcpPayload.CallerNodeID == nil || *fwdMcpPayload.CallerNodeID != "node-a" {
+		t.Fatalf("expected CallerNodeID stamped with node-a, got %v", fwdMcpPayload.CallerNodeID)
+	}
+
+	// 2. Spoofed correlated reply from node-spoof is rejected with forbidden and does NOT consume pendingRequests.
+	spoofReply, _ := protocol.NewEnvelope("node.mcp.call.result", map[string]any{"spoofed": true})
+	spoofReply.NodeID = "node-spoof"
+	spoofReply.CorrelationID = fwdMcp.CorrelationID
+	writeEnvelope(t, spoofWS, spoofReply)
+
+	spoofErrEnv := readUntilType(t, spoofWS, protocol.TypeError)
+	spoofErr, _ := protocol.DecodePayload[protocol.ErrorPayload](spoofErrEnv)
+	if spoofErr.Code != "forbidden" {
+		t.Fatalf("expected spoofed reply error code forbidden, got %+v", spoofErr)
+	}
+
+	// 3. Legitimate target node-b replies with an arbitrary/future correlated *.result envelope -> generically routed to node-a!
+	mcpReply, _ := protocol.NewEnvelope("node.mcp.call.result", map[string]any{"ok": true, "sessions": []string{"s1"}})
+	mcpReply.NodeID = "node-b"
+	mcpReply.CorrelationID = fwdMcp.CorrelationID
+	writeEnvelope(t, nodeBWS, mcpReply)
+
+	gotMcpReply := readUntilType(t, nodeAWS, "node.mcp.call.result")
+	if gotMcpReply.CorrelationID != mcpEnv.ID || gotMcpReply.NodeID != "node-b" {
+		t.Fatalf("unexpected generic correlated reply: %+v", gotMcpReply)
+	}
+
+	// 4. session.list is wired to target node and its session.list.result routes back via generic pending correlationId.
+	listEnv, _ := protocol.NewEnvelope(protocol.TypeSessionList, protocol.SessionListPayload{})
+	listEnv.NodeID = "node-b"
+	writeEnvelope(t, nodeAWS, listEnv)
+
+	fwdList := readUntilType(t, nodeBWS, protocol.TypeSessionList)
+	listRes, _ := protocol.NewEnvelope(protocol.TypeSessionListResult, protocol.SessionListResultPayload{
+		Sessions: []protocol.SessionSummary{{ID: "sess_listed_1", Title: "Listed"}},
+	})
+	listRes.NodeID = "node-b"
+	listRes.CorrelationID = fwdList.CorrelationID
+	writeEnvelope(t, nodeBWS, listRes)
+
+	gotListRes := readUntilType(t, nodeAWS, protocol.TypeSessionListResult)
+	gotListPayload, err := protocol.DecodePayload[protocol.SessionListResultPayload](gotListRes)
+	if err != nil || len(gotListPayload.Sessions) != 1 || gotListPayload.Sessions[0].ID != "sess_listed_1" {
+		t.Fatalf("unexpected session.list.result: %+v err=%v", gotListPayload, err)
+	}
+
+	// 5. Unsolicited unknown envelope type (no pending correlationId) still yields unsupported_type.
+	unsolicited, _ := protocol.NewEnvelope("future.unsolicited.result", map[string]any{"x": 1})
+	unsolicited.CorrelationID = "nonexistent-corr-id"
+	writeEnvelope(t, nodeBWS, unsolicited)
+
+	unsolErrEnv := readUntilType(t, nodeBWS, protocol.TypeError)
+	unsolErr, _ := protocol.DecodePayload[protocol.ErrorPayload](unsolErrEnv)
+	if unsolErr.Code != "unsupported_type" {
+		t.Fatalf("expected unsupported_type for unsolicited reply, got %+v", unsolErr)
+	}
+}
+
+
+func TestPendingSnapshotAntiSpoofingAndCallNodeReconnectFailFast(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, clientWS := th.pairAndDial("Client Snap", auth.RoleClient)
+	_, spoofWS := th.pairAndDial("Node Spoof", auth.RoleNode)
+
+	dialWithToken := func(token string) *websocket.Conn {
+		t.Helper()
+		wsURL := "ws" + strings.TrimPrefix(th.srv.URL, "http") + "/v1/ws"
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+		})
+		if err != nil {
+			t.Fatalf("websocket.Dial error = %v", err)
+		}
+		t.Cleanup(func() { _ = ws.CloseNow() })
+		return ws
+	}
+
+	nodeACode, err := th.store.GeneratePairingCodeForUser(5*time.Minute, "Node A", "")
+	if err != nil {
+		t.Fatalf("GeneratePairingCodeForUser(Node A): %v", err)
+	}
+	_, nodeAToken, err := th.store.RedeemPairingCode(nodeACode.Code, "Node A", auth.RoleNode)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode(Node A): %v", err)
+	}
+	nodeAWS := dialWithToken(nodeAToken)
+
+	registerNode := func(ws *websocket.Conn, nodeID string) {
+		t.Helper()
+		regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+			NodeID: nodeID,
+			Name:   nodeID,
+			Kind:   "acpd_daemon",
+		})
+		writeEnvelope(t, ws, regEnv)
+		_ = readUntilType(t, ws, protocol.TypeAck)
+	}
+	registerNode(nodeAWS, "node-snap-a")
+	registerNode(spoofWS, "node-snap-spoof")
+
+	// 1. Client subscribes to (node-snap-a, sess-1); node-snap-spoof attempts to poison pendingSnapshots[corr].
+	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-snap-a",
+		SessionID: "sess-1",
+	})
+	subEnv.NodeID = "node-snap-a"
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+	fwdSub := readUntilType(t, nodeAWS, protocol.TypeSessionSubscribe)
+
+	spoofSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
+		SessionID: "sess-spoof",
+		Header:    protocol.SessionSummary{ID: "sess-spoof", NodeID: "node-snap-spoof"},
+	})
+	spoofSnap.NodeID = "node-snap-spoof"
+	spoofSnap.CorrelationID = fwdSub.CorrelationID
+	writeEnvelope(t, spoofWS, spoofSnap)
+
+	// Send legitimate snapshot from node-snap-a -> client MUST still receive it.
+	legitSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
+		SessionID: "sess-1",
+		Header:    protocol.SessionSummary{ID: "sess-1", NodeID: "node-snap-a", Title: "Authoritative"},
+	})
+	legitSnap.NodeID = "node-snap-a"
+	legitSnap.CorrelationID = fwdSub.CorrelationID
+	writeEnvelope(t, nodeAWS, legitSnap)
+
+	gotSnap := readUntilType(t, clientWS, protocol.TypeSessionSnapshot)
+	gotSnapPayload, err := protocol.DecodePayload[protocol.SessionSnapshotPayload](gotSnap)
+	if err != nil || gotSnap.NodeID != "node-snap-a" || gotSnapPayload.Header.Title != "Authoritative" {
+		t.Fatalf("legitimate snapshot lost or corrupted after spoof attempt: env=%+v payload=%+v err=%v", gotSnap, gotSnapPayload, err)
+	}
+
+	// 2. In-flight CallNode fails fast with node_offline when the target node reconnects on a new peer.
+	callDone := make(chan protocol.Envelope, 1)
+	callErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		reply, err := th.hub.CallNode(ctx, "node-snap-a", protocol.TypeSessionList, protocol.SessionListPayload{}, false)
+		if err != nil {
+			callErr <- err
+			return
+		}
+		callDone <- reply
+	}()
+
+	// Wait until old nodeAWS receives the forwarded session.list before replacing it.
+	_ = readUntilType(t, nodeAWS, protocol.TypeSessionList)
+
+	// Replace node-snap-a with a fresh connection using the same device token; old peer is evicted and CallNode must fail fast.
+	nodeANewWS := dialWithToken(nodeAToken)
+	registerNode(nodeANewWS, "node-snap-a")
+
+	select {
+	case err := <-callErr:
+		t.Fatalf("CallNode returned context/transport error instead of fast node_offline envelope: %v", err)
+	case reply := <-callDone:
+		if reply.Type != protocol.TypeError {
+			t.Fatalf("expected error reply on replaced peer, got %+v", reply)
+		}
+		ep, err := protocol.DecodePayload[protocol.ErrorPayload](reply)
+		if err != nil || ep.Code != "node_offline" {
+			t.Fatalf("expected node_offline on replaced peer, got %+v err=%v", ep, err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("CallNode stalled instead of failing fast when target node peer was replaced")
+	}
+}

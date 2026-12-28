@@ -275,3 +275,99 @@ func TestSQLiteMigrationsLegacyImportAndSnapshotRoundtrip(t *testing.T) {
 		t.Fatalf("restored custom role creator mismatch: (%+v, %v)", restoredRole, err)
 	}
 }
+
+func TestProviderSpecCanonicalizationAndPolicyAliases(t *testing.T) {
+	t.Parallel()
+
+	aliasCases := map[string]string{
+		"google":        ProviderGemini,
+		"google-gemini": ProviderGemini,
+		"gemini-api":    ProviderGemini,
+		"codex":         ProviderOpenAI,
+		"OPENAI":        ProviderOpenAI,
+		"claude":        ProviderAnthropic,
+		"grok":          ProviderXAI,
+		"custom-x":      "custom-x",
+	}
+	for in, want := range aliasCases {
+		if got := CanonicalProviderID(in); got != want {
+			t.Errorf("CanonicalProviderID(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	codexSpec, ok := LookupProviderSpec("codex")
+	if !ok || codexSpec.CanonicalID != ProviderOpenAI {
+		t.Fatalf("LookupProviderSpec(codex) = (%+v, %v), want openai", codexSpec, ok)
+	}
+	if codexSpec.BaseURLEnvVar != "OPENAI_BASE_URL" || len(codexSpec.APIKeyEnvVars) < 2 {
+		t.Fatalf("expected openai spec to include OPENAI_API_KEY + CODEX_API_KEY + OPENAI_BASE_URL, got %+v", codexSpec)
+	}
+
+	parent := CapabilityPolicy{AllowedProviders: []string{"gemini", "openai"}}
+	if !parent.AllowsProvider("google") {
+		t.Fatal("expected policy allowing gemini to permit alias google")
+	}
+	if !parent.AllowsProvider("codex") {
+		t.Fatal("expected policy allowing openai to permit alias codex")
+	}
+	child := CapabilityPolicy{AllowedProviders: []string{"google", "codex"}}
+	if err := child.IsSubsetOf(parent); err != nil {
+		t.Fatalf("expected alias subset policy to pass IsSubsetOf: %v", err)
+	}
+	inter := parent.Intersect(CapabilityPolicy{AllowedProviders: []string{"google", "claude"}})
+	if len(inter.AllowedProviders) != 1 || inter.AllowedProviders[0] != ProviderGemini {
+		t.Fatalf("unexpected Intersect AllowedProviders: %+v", inter.AllowedProviders)
+	}
+
+	// Exact-match precedence: a "codex" binding sorted before "openai" must NOT shadow "openai".
+	bindings := []CredentialBindingRecord{
+		{ID: "cred_0001", ProviderID: "codex", Mode: CredentialModeOAuthHome},
+		{ID: "cred_ffff", ProviderID: "openai", Mode: CredentialModeAPIKey},
+	}
+	gotOpenAI, ok := MatchCredentialBinding(bindings, "openai", nil)
+	if !ok || gotOpenAI.ProviderID != "openai" || gotOpenAI.Mode != CredentialModeAPIKey {
+		t.Fatalf("MatchCredentialBinding(openai) = (%+v, %v), want exact openai binding", gotOpenAI, ok)
+	}
+	gotCodex, ok := MatchCredentialBinding(bindings, "codex", nil)
+	if !ok || gotCodex.ProviderID != "codex" || gotCodex.Mode != CredentialModeOAuthHome {
+		t.Fatalf("MatchCredentialBinding(codex) = (%+v, %v), want exact codex binding", gotCodex, ok)
+	}
+	// When only the alias binding exists, canonical query falls back cleanly.
+	gotFallback, ok := MatchCredentialBinding(bindings[:1], "openai", nil)
+	if !ok || gotFallback.ProviderID != "codex" {
+		t.Fatalf("MatchCredentialBinding(openai fallback) = (%+v, %v), want codex alias", gotFallback, ok)
+	}
+}
+
+func TestValidatePresetConfigRejectsRBACDrift(t *testing.T) {
+	t.Parallel()
+
+	valid, err := LoadPresets()
+	if err != nil {
+		t.Fatalf("LoadPresets() error = %v", err)
+	}
+	if err := validatePresetConfig(valid); err != nil {
+		t.Fatalf("embedded presets.json failed validation: %v", err)
+	}
+
+	// Missing a Go RBAC constant from presets.json must fail.
+	missingPerm := valid
+	missingPerm.AdminPermissions = append([]string(nil), valid.AdminPermissions[:len(valid.AdminPermissions)-1]...)
+	if err := validatePresetConfig(missingPerm); err == nil {
+		t.Fatal("expected validatePresetConfig to reject missing Go RBAC permission")
+	}
+
+	// Unknown permission in presets.json must fail.
+	unknownPerm := valid
+	unknownPerm.AdminPermissions = append(append([]string(nil), valid.AdminPermissions...), "ghost:perm")
+	if err := validatePresetConfig(unknownPerm); err == nil {
+		t.Fatal("expected validatePresetConfig to reject unknown permission")
+	}
+
+	// Duplicate permission in presets.json must fail.
+	dupPerm := valid
+	dupPerm.AdminPermissions = append(append([]string(nil), valid.AdminPermissions...), valid.AdminPermissions[0])
+	if err := validatePresetConfig(dupPerm); err == nil {
+		t.Fatal("expected validatePresetConfig to reject duplicate permission")
+	}
+}

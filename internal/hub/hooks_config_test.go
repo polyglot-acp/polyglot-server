@@ -388,3 +388,61 @@ func (s *stubCancelRunner) OnProtocolHook(_ context.Context, _ string, invoke pr
 type testErr struct{ s string }
 
 func (e *testErr) Error() string { return e.s }
+
+func TestHookEventSpecAndToolCallObservedDispatch(t *testing.T) {
+	var (
+		gotEvent  string
+		gotHookID string
+		gotBody   map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEvent = r.Header.Get("X-Polyglot-Event")
+		gotHookID = r.Header.Get("X-Polyglot-Hook-Id")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	doc := HookConfigDocument{
+		SchemaVersion: 1,
+		Hooks: []HookRuleConfig{
+			{
+				ID:     "tool-audit",
+				Type:   HookRuleTypeHTTP,
+				Events: []string{HookEventOnToolCallObserved, protocol.HookEventBeforePrompt},
+				URL:    srv.URL,
+			},
+		},
+	}
+
+	runners := BuildServerHookRunners(doc, HookLoaderOptions{
+		AllowedHosts: []string{"127.0.0.1"},
+	})
+	if len(runners) != 1 {
+		t.Fatalf("expected HookEventOnToolCallObserved rule to load, got %d runners", len(runners))
+	}
+	subs := runners[0].ProtocolSubscriptions()
+	if len(subs) != 1 || subs[0].Event != protocol.HookEventBeforePrompt {
+		t.Fatalf("expected only protocol events in ProtocolSubscriptions, got %+v", subs)
+	}
+
+	pipeline := NewHookPipeline(runners...)
+	pipeline.RunToolCallObserved(context.Background(), ToolCallObservedHookContext{
+		SessionID:     "sess_tool_1",
+		UserID:        "usr_1",
+		ProviderID:    "gemini",
+		WorkspacePath: "/work/repo",
+		ToolCallID:    "tc_1",
+		ToolName:      "read_file",
+		Status:        "completed",
+		Arguments:     map[string]any{"path": "README.md"},
+	})
+
+	if gotEvent != HookEventOnToolCallObserved || gotHookID != "tool-audit" {
+		t.Fatalf("unexpected webhook headers: event=%q hookId=%q", gotEvent, gotHookID)
+	}
+	if gotBody["toolName"] != "read_file" || gotBody["toolCallId"] != "tc_1" || gotBody["sessionId"] != "sess_tool_1" {
+		t.Fatalf("unexpected tool call webhook payload: %+v", gotBody)
+	}
+}

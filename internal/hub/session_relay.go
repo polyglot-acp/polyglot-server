@@ -56,8 +56,8 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	if !willServeFromCache {
 		delete(h.unsubscribedNodes, key)
 		if nodePeer != nil && nodePeer != peer && env.ID != "" {
-			h.pendingRequests[env.ID] = peer
-			h.pendingSnapshots[env.ID] = peer
+			h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: nodePeer}
+			h.pendingSnapshots[env.ID] = pendingRequest{requester: peer, targetPeer: nodePeer}
 		}
 	}
 
@@ -98,10 +98,10 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 		if err != nil || !nodePeer.SendPriority(fwdWithCorrelation(fwd, nodeID, env.ID)) {
 			if env.ID != "" {
 				h.mu.Lock()
-				if h.pendingRequests[env.ID] == peer {
+				if h.pendingRequests[env.ID].requester == peer {
 					delete(h.pendingRequests, env.ID)
 				}
-				if h.pendingSnapshots[env.ID] == peer {
+				if h.pendingSnapshots[env.ID].requester == peer {
 					delete(h.pendingSnapshots, env.ID)
 				}
 				h.mu.Unlock()
@@ -281,17 +281,19 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 		// subscriber so late-joining clients do not reset already-connected
 		// peers' scrollback/pagination state. Internal FetchSessionSnapshot
 		// replies are delivered exclusively via snapshotWaiters.
-		if requester, found := h.pendingSnapshots[corr]; found {
-			delete(h.pendingSnapshots, corr)
-			if h.pendingRequests[corr] == requester {
-				delete(h.pendingRequests, corr)
-			}
-			if requester != nil && requester != peer {
-				if _, stillSubscribed := h.subs[key][requester.id]; stillSubscribed {
-					targets = []*Peer{requester}
+		if pending, found := h.pendingSnapshots[corr]; found {
+			if pending.targetPeer == nil || pending.targetPeer == peer {
+				delete(h.pendingSnapshots, corr)
+				if reqPending, reqOK := h.pendingRequests[corr]; reqOK && reqPending.requester == pending.requester && (reqPending.targetPeer == nil || reqPending.targetPeer == peer) {
+					delete(h.pendingRequests, corr)
+				}
+				if pending.requester != nil && pending.requester != peer {
+					if _, stillSubscribed := h.subs[key][pending.requester.id]; stillSubscribed {
+						targets = []*Peer{pending.requester}
+					}
 				}
 			}
-		} else if _, internalFetch := h.pendingHTTPRPC[corr]; internalFetch {
+		} else if w := h.pendingHTTPRPC[corr]; w != nil && (w.targetPeer == nil || w.targetPeer == peer) {
 			targets = nil
 		}
 	} else {
@@ -407,7 +409,7 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 		}
 	}
 	if env.ID != "" {
-		h.pendingRequests[env.ID] = peer
+		h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: entry.peer}
 	}
 	nodePeer := entry.peer
 	h.mu.Unlock()
@@ -415,7 +417,7 @@ func (h *Hub) handleSessionPrompt(peer *Peer, env protocol.Envelope) {
 	stripSelfBoundNodeID(nodePeer, &payload.SourceNodeID)
 	rollback := func() {
 		h.mu.Lock()
-		if env.ID != "" && h.pendingRequests[env.ID] == peer {
+		if env.ID != "" && h.pendingRequests[env.ID].requester == peer {
 			delete(h.pendingRequests, env.ID)
 		}
 		if dedupKey != "" {

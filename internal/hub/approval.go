@@ -143,7 +143,7 @@ func (h *Hub) handleApprovalDecision(peer *Peer, env protocol.Envelope) {
 				return
 			}
 			if env.ID != "" {
-				h.pendingRequests[env.ID] = peer
+				h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: entry.peer}
 			}
 			nodePeer = entry.peer
 			h.mu.Unlock()
@@ -283,10 +283,10 @@ func (h *Hub) handleApprovalResolved(peer *Peer, env protocol.Envelope) {
 
 	var requester *Peer
 	if corr := strings.TrimSpace(env.CorrelationID); corr != "" {
-		if w, found := h.pendingRequests[corr]; found {
+		if pending, found := h.pendingRequests[corr]; found && (pending.targetPeer == nil || pending.targetPeer == peer) {
 			delete(h.pendingRequests, corr)
-			if w != nil && w != peer {
-				requester = w
+			if pending.requester != nil && pending.requester != peer {
+				requester = pending.requester
 			}
 		}
 	}

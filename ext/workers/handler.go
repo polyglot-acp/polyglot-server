@@ -29,7 +29,9 @@ func NewHandler(manager *Manager, authStore *auth.Store) *Handler {
 }
 
 // RegisterRoutes mounts /v1/workers, /v1/workers/ensure, and /v1/workers/{workerId}/stop.
-func (h *Handler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+func (h *Handler) RegisterRoutes(mux interface {
+	Handle(string, http.Handler)
+}, requireAuth func(http.Handler) http.Handler) {
 	mux.Handle("GET /v1/workers", requireAuth(http.HandlerFunc(h.handleListWorkers)))
 	mux.Handle("POST /v1/workers/ensure", requireAuth(http.HandlerFunc(h.handleEnsureWorker)))
 	mux.Handle("POST /v1/workers/{workerId}/stop", requireAuth(http.HandlerFunc(h.handleStopWorker)))
@@ -125,7 +127,8 @@ func (h *Handler) handleEnsureWorker(w http.ResponseWriter, r *http.Request) {
 
 	effectivePolicy := caller.Role.CapabilityPolicy
 	profileID := strings.TrimSpace(req.ProfileID)
-	providerID := strings.TrimSpace(req.ProviderID)
+	rawProviderID := strings.TrimSpace(req.ProviderID)
+	providerID := db.CanonicalProviderID(rawProviderID)
 	credRef := ""
 	credMode := ""
 
@@ -158,12 +161,9 @@ func (h *Handler) handleEnsureWorker(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusInternalServerError, "Failed to load credential bindings")
 					return
 				}
-				for _, b := range bindings {
-					if strings.EqualFold(b.ProviderID, providerID) {
-						credRef = "profiles/" + profileID + "/credentials/" + b.ProviderID
-						credMode = b.Mode
-						break
-					}
+				if matched, ok := db.MatchCredentialBinding(bindings, rawProviderID, db.CanonicalProviderID); ok {
+					credRef = "profiles/" + profileID + "/credentials/" + matched.ProviderID
+					credMode = matched.Mode
 				}
 			}
 		}

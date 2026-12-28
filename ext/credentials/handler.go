@@ -173,20 +173,11 @@ func (s *Service) findRawBinding(
 	if err != nil {
 		return db.CredentialBindingRecord{}, false, err
 	}
-	targetCanon := strings.ToLower(strings.TrimSpace(providerID))
-	if canonical != nil {
-		targetCanon = canonical(providerID)
+	if canonical == nil {
+		canonical = db.CanonicalProviderID
 	}
-	for _, b := range bindings {
-		bCanon := strings.ToLower(strings.TrimSpace(b.ProviderID))
-		if canonical != nil {
-			bCanon = canonical(b.ProviderID)
-		}
-		if strings.EqualFold(b.ProviderID, providerID) || bCanon == targetCanon {
-			return b, true, nil
-		}
-	}
-	return db.CredentialBindingRecord{}, false, nil
+	rec, ok := db.MatchCredentialBinding(bindings, providerID, canonical)
+	return rec, ok, nil
 }
 
 // CredentialBindingView never exposes ciphertext, nonces, or plaintext secrets over REST APIs.
@@ -237,7 +228,9 @@ type putCredentialRequest struct {
 }
 
 // RegisterRoutes mounts /v1/profiles* and /v1/profiles/{id}/credentials* behind requireAuth.
-func (s *Service) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+func (s *Service) RegisterRoutes(mux interface {
+	Handle(string, http.Handler)
+}, requireAuth func(http.Handler) http.Handler) {
 	protect := func(fn func(http.ResponseWriter, *http.Request, auth.Caller)) http.Handler {
 		return requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			caller, status, errMsg := auth.ResolveCaller(r.Context(), s.authStore)

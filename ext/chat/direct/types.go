@@ -8,12 +8,14 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/polyglot-acp/polyglot-server/internal/db"
 )
 
 const (
-	ProviderGemini    = "gemini"
-	ProviderOpenAI    = "openai"
-	ProviderAnthropic = "anthropic"
+	ProviderGemini    = db.ProviderGemini
+	ProviderOpenAI    = db.ProviderOpenAI
+	ProviderAnthropic = db.ProviderAnthropic
 
 	// DefaultGeminiModel uses Gemini 4 Hydrogen for high-quality, cost-effective direct cloud chat.
 	DefaultGeminiModel    = "gemini-4-hydrogen"
@@ -75,10 +77,9 @@ type Provider interface {
 	StreamTurn(ctx context.Context, req TurnRequest, onDelta DeltaFunc) (TurnResult, error)
 }
 
-// Registry maps canonical provider IDs and common aliases to stateless direct HTTP adapters.
+// Registry maps canonical provider IDs and aliases (via db.ProviderSpec) to stateless direct HTTP adapters.
 type Registry struct {
 	providers map[string]Provider
-	aliases   map[string]string
 }
 
 // NewDefaultRegistry creates a Registry pre-populated with official Gemini, OpenAI, and Anthropic adapters.
@@ -89,13 +90,6 @@ func NewDefaultRegistry(httpClient *http.Client) *Registry {
 	}
 	r := &Registry{
 		providers: make(map[string]Provider),
-		aliases: map[string]string{
-			"google":            ProviderGemini,
-			"google-gemini":     ProviderGemini,
-			"gemini-api":        ProviderGemini,
-			"openai-compatible": ProviderOpenAI,
-			"claude":            ProviderAnthropic,
-		},
 	}
 	r.Register(NewGeminiProvider(client, ""))
 	r.Register(NewOpenAIProvider(client, ""))
@@ -108,18 +102,12 @@ func (r *Registry) Register(p Provider) {
 	if p == nil {
 		return
 	}
-	r.providers[strings.ToLower(strings.TrimSpace(p.ID()))] = p
+	r.providers[db.CanonicalProviderID(p.ID())] = p
 }
 
-// CanonicalID normalizes provider aliases (e.g. "google" -> "gemini", "claude" -> "anthropic").
+// CanonicalID normalizes provider aliases (e.g. "google" -> "gemini", "codex" -> "openai", "claude" -> "anthropic").
 func (r *Registry) CanonicalID(providerID string) string {
-	norm := strings.ToLower(strings.TrimSpace(providerID))
-	if r != nil {
-		if target, ok := r.aliases[norm]; ok {
-			return target
-		}
-	}
-	return norm
+	return db.CanonicalProviderID(providerID)
 }
 
 // Resolve returns the stateless HTTP Provider for providerID if supported.
@@ -151,21 +139,13 @@ func (r *Registry) SupportedProviders() []string {
 	return out
 }
 
-// EnvVarForProvider returns the standard official API key environment variable name for a provider
-// when hydrating an isolated worker from a direct session.
+// EnvVarForProvider returns the primary official API key environment variable name for a provider
+// from the canonical db.ProviderSpec table.
 func EnvVarForProvider(providerID string) string {
-	switch strings.ToLower(strings.TrimSpace(providerID)) {
-	case ProviderGemini, "google", "google-gemini", "gemini-api":
-		return "GEMINI_API_KEY"
-	case ProviderOpenAI, "openai-compatible", "codex":
-		return "OPENAI_API_KEY"
-	case ProviderAnthropic, "claude":
-		return "ANTHROPIC_API_KEY"
-	case "grok", "xai":
-		return "XAI_API_KEY"
-	default:
-		return ""
+	if spec, ok := db.LookupProviderSpec(providerID); ok && len(spec.APIKeyEnvVars) > 0 {
+		return spec.APIKeyEnvVars[0]
 	}
+	return ""
 }
 
 // StreamTurn validates req and dispatches it to the matching stateless HTTP Provider.
