@@ -27,6 +27,10 @@ const (
 	TypeNodeSkillsList         = "node.skills.list"
 	TypeNodeFileRead           = "node.file.read"
 	TypeNodeFileWrite          = "node.file.write"
+	// TypeNodeFileStreamPull instructs a target Node to upload raw file bytes to the Hub's HTTP file-stream endpoint.
+	TypeNodeFileStreamPull = "node.file.stream.pull"
+	// TypeNodeFileStreamError reports a Node-side error for a pending HTTP file stream before streaming starts.
+	TypeNodeFileStreamError    = "node.file.stream.error"
 	TypeNodeFileTransferInit   = "node.file.transfer.init"
 	TypeNodeFileTransferChunk  = "node.file.transfer.chunk"
 	TypeNodeFileTransferCommit = "node.file.transfer.commit"

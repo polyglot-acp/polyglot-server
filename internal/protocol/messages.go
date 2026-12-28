@@ -771,6 +771,36 @@ type NodeFileWritePayload struct {
 	Text          string  `json:"text"`
 }
 
+// NodeFileStreamPullPayload instructs an online Node to stream raw file bytes to
+// `PUT /v1/nodes/{nodeId}/file-streams/{streamId}`.
+type NodeFileStreamPullPayload struct {
+	// NodeID identifies the target Node that owns the requested local file.
+	NodeID string `json:"nodeId,omitempty"`
+	// StreamID correlates the outbound HTTP PUT upload with the waiting HTTP GET consumer.
+	StreamID string `json:"streamId"`
+	// Path specifies the file path to read on the target Node.
+	Path string `json:"path"`
+	// WorkspacePath supplies an optional base directory for resolving relative Path values.
+	WorkspacePath *string `json:"workspacePath,omitempty"`
+	// MaxWidth requests optional static-image downscaling to at most MaxWidth pixels wide.
+	MaxWidth *int `json:"maxWidth,omitempty"`
+}
+
+// NodeFileStreamErrorPayload notifies the Hub that a Node cannot serve a pending
+// `node.file.stream.pull` request.
+type NodeFileStreamErrorPayload struct {
+	// NodeID identifies the reporting Node.
+	NodeID string `json:"nodeId,omitempty"`
+	// StreamID identifies the pending HTTP file stream that failed.
+	StreamID string `json:"streamId"`
+	// Code conveys a machine-readable failure code such as `file_not_found` or `file_too_large`.
+	Code string `json:"code"`
+	// Message describes the failure reason for HTTP error responses.
+	Message string `json:"message"`
+	// StatusCode overrides the mapped HTTP status code when set to a valid 4xx/5xx value.
+	StatusCode int `json:"statusCode,omitempty"`
+}
+
 // NodeFileTransferInitPayload mirrors NodeFileTransferInitRequest in hub-protocol-v1.schema.json.
 type NodeFileTransferInitPayload struct {
 	NodeID             string  `json:"nodeId,omitempty"`

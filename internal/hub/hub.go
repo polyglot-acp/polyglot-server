@@ -106,6 +106,26 @@ func WithObserver(obs Observer) Option {
 	}
 }
 
+// WithFileStreamHandshakeTimeout overrides how long the Hub waits for a Node to
+// begin uploading bytes after dispatching `node.file.stream.pull`.
+func WithFileStreamHandshakeTimeout(timeout time.Duration) Option {
+	return func(h *Hub) {
+		if timeout > 0 {
+			h.fileStreamHandshakeTimeout = timeout
+		}
+	}
+}
+
+// WithMaxFileStreamsPerUser overrides the maximum number of concurrent raw HTTP
+// file streams allowed per authenticated user tenant.
+func WithMaxFileStreamsPerUser(limit int) Option {
+	return func(h *Hub) {
+		if limit > 0 {
+			h.maxFileStreamsPerUser = limit
+		}
+	}
+}
+
 // Hub is the concurrent Milestone 1 C2C WebSocket router, Node presence registry,
 // bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
 // orchestration dispatcher.
@@ -116,54 +136,62 @@ type Hub struct {
 	now                func() time.Time
 	maxMessageBytes    int64
 	writeTimeout       time.Duration
-	keepaliveInterval  time.Duration
-	keepaliveTimeout   time.Duration
-	maxDelegationDepth int
-	devLatency         time.Duration
-	peerSeq            atomic.Uint64
+	keepaliveInterval          time.Duration
+	keepaliveTimeout           time.Duration
+	maxDelegationDepth         int
+	devLatency                 time.Duration
+	fileStreamHandshakeTimeout time.Duration
+	maxFileStreamsPerUser      int
+	peerSeq                    atomic.Uint64
 
-	mu                sync.RWMutex
-	peers             map[string]*Peer
-	nodes             map[string]*nodeEntry
-	subs              map[sessionKey]map[string]*Peer
-	peerSubs          map[string]map[sessionKey]struct{}
-	approvals         map[string]*pendingApproval
-	resolvedApprovals *idempotencyWindow
-	pendingRequests   map[string]*Peer
-	pendingKnowledge  map[string]*pendingKnowledgeRequest
-	pendingSnapshots  map[string]*Peer
-	pendingHTTPRPC    map[string]*pendingHTTPRPCWaiter
-	snapshotWaiters   map[sessionKey][]chan protocol.Envelope
-	deltaCache        map[sessionKey]*deltaRing
-	unsubscribedNodes map[sessionKey]struct{}
-	promptIdempotency *idempotencyWindow
+	mu                    sync.RWMutex
+	peers                 map[string]*Peer
+	nodes                 map[string]*nodeEntry
+	subs                  map[sessionKey]map[string]*Peer
+	peerSubs              map[string]map[sessionKey]struct{}
+	approvals             map[string]*pendingApproval
+	resolvedApprovals     *idempotencyWindow
+	pendingRequests       map[string]*Peer
+	pendingKnowledge      map[string]*pendingKnowledgeRequest
+	pendingSnapshots      map[string]*Peer
+	pendingHTTPRPC        map[string]*pendingHTTPRPCWaiter
+	fileStreams           map[string]*pendingFileStream
+	userActiveFileStreams map[string]int
+	snapshotWaiters       map[sessionKey][]chan protocol.Envelope
+	deltaCache            map[sessionKey]*deltaRing
+	unsubscribedNodes     map[sessionKey]struct{}
+	promptIdempotency     *idempotencyWindow
 }
 
 // New constructs a ready-to-serve Hub.
 func New(opts ...Option) *Hub {
 	h := &Hub{
-		logger:             slog.Default(),
-		observer:           noopObserver{},
-		now:                func() time.Time { return time.Now().UTC() },
-		maxMessageBytes:    defaultMaxMessageSize,
-		writeTimeout:       defaultWriteTimeout,
-		keepaliveInterval:  defaultKeepaliveInterval,
-		keepaliveTimeout:   defaultKeepaliveTimeout,
-		maxDelegationDepth: DefaultMaxDelegationDepth,
-		peers:              make(map[string]*Peer),
-		nodes:              make(map[string]*nodeEntry),
-		subs:               make(map[sessionKey]map[string]*Peer),
-		peerSubs:           make(map[string]map[sessionKey]struct{}),
-		approvals:          make(map[string]*pendingApproval),
-		resolvedApprovals:  newIdempotencyWindow(defaultIdempotencyCap),
-		pendingRequests:    make(map[string]*Peer),
-		pendingKnowledge:   make(map[string]*pendingKnowledgeRequest),
-		pendingSnapshots:   make(map[string]*Peer),
-		pendingHTTPRPC:     make(map[string]*pendingHTTPRPCWaiter),
-		snapshotWaiters:    make(map[sessionKey][]chan protocol.Envelope),
-		deltaCache:         make(map[sessionKey]*deltaRing),
-		unsubscribedNodes:  make(map[sessionKey]struct{}),
-		promptIdempotency:  newIdempotencyWindow(defaultIdempotencyCap),
+		logger:                     slog.Default(),
+		observer:                   noopObserver{},
+		now:                        func() time.Time { return time.Now().UTC() },
+		maxMessageBytes:            defaultMaxMessageSize,
+		writeTimeout:               defaultWriteTimeout,
+		keepaliveInterval:          defaultKeepaliveInterval,
+		keepaliveTimeout:           defaultKeepaliveTimeout,
+		maxDelegationDepth:         DefaultMaxDelegationDepth,
+		fileStreamHandshakeTimeout: DefaultFileStreamHandshakeTimeout,
+		maxFileStreamsPerUser:      DefaultMaxFileStreamsPerUser,
+		peers:                      make(map[string]*Peer),
+		nodes:                      make(map[string]*nodeEntry),
+		subs:                       make(map[sessionKey]map[string]*Peer),
+		peerSubs:                   make(map[string]map[sessionKey]struct{}),
+		approvals:                  make(map[string]*pendingApproval),
+		resolvedApprovals:          newIdempotencyWindow(defaultIdempotencyCap),
+		pendingRequests:            make(map[string]*Peer),
+		pendingKnowledge:           make(map[string]*pendingKnowledgeRequest),
+		pendingSnapshots:           make(map[string]*Peer),
+		pendingHTTPRPC:             make(map[string]*pendingHTTPRPCWaiter),
+		fileStreams:                make(map[string]*pendingFileStream),
+		userActiveFileStreams:      make(map[string]int),
+		snapshotWaiters:            make(map[sessionKey][]chan protocol.Envelope),
+		deltaCache:                 make(map[sessionKey]*deltaRing),
+		unsubscribedNodes:          make(map[sessionKey]struct{}),
+		promptIdempotency:          newIdempotencyWindow(defaultIdempotencyCap),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -488,6 +516,8 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleNodeFileRead(peer, env)
 	case protocol.TypeNodeFileWrite:
 		h.handleNodeFileWrite(peer, env)
+	case protocol.TypeNodeFileStreamError:
+		h.handleNodeFileStreamError(peer, env)
 	case protocol.TypeNodeFileTransferInit:
 		h.handleNodeFileTransferInit(peer, env)
 	case protocol.TypeNodeFileTransferChunk:
@@ -695,6 +725,18 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 				case waiter.ch <- errEnv:
 				default:
 				}
+			}
+
+			// Fail any pending HTTP file streams waiting for the disconnected Node.
+			for _, stream := range h.fileStreams {
+				if stream.nodeID != nodeID {
+					continue
+				}
+				stream.failHandshake(
+					http.StatusServiceUnavailable,
+					"node_offline",
+					fmt.Sprintf("node %q disconnected", nodeID),
+				)
 			}
 
 			// Wake any internal snapshot waiters targeting the disconnected Node.

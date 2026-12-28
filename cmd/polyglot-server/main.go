@@ -597,6 +597,8 @@ func newHTTPHandler(
 	})))
 
 	mux.Handle("/v1/nodes/{nodeId}/transfers/{transferId}/chunks", requireAuth(http.HandlerFunc(h.ServeNodeTransferChunkUpload)))
+	mux.Handle("/v1/nodes/{nodeId}/files/raw", requireAuth(http.HandlerFunc(h.ServeNodeFileRawDownload)))
+	mux.Handle("/v1/nodes/{nodeId}/file-streams/{streamId}", auth.RequireBearerOrWorker(authStore)(http.HandlerFunc(h.ServeNodeFileStreamUpload)))
 
 	mux.Handle("/v1/ws-ticket", requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
