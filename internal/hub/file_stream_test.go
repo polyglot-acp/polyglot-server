@@ -573,3 +573,201 @@ func TestFileStreamIfNoneMatchNotModified(t *testing.T) {
 	}
 	waitForActiveStreams(t, h, 0)
 }
+
+func TestFileStreamMidBodyProducerAbortDoesNotReturnClean200(t *testing.T) {
+	store, h, srv := newFileStreamTestServer(t)
+
+	nodeToken := pairTokenForUser(t, store, "usr_alice", "desktop-abort", auth.RoleNode)
+	clientToken := pairTokenForUser(t, store, "usr_alice", "mobile-abort", auth.RoleClient)
+
+	nodeWS := dialWithToken(t, srv, nodeToken)
+	registerNode(t, nodeWS, "node-abort", "Desktop Abort", nil)
+
+	firstChunkRead := make(chan struct{})
+	producerDone := make(chan struct{})
+	go func() {
+		defer close(producerDone)
+		env := readUntilType(t, nodeWS, protocol.TypeNodeFileStreamPull)
+		pull, err := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](env)
+		if err != nil {
+			return
+		}
+
+		pr, pw := io.Pipe()
+		putCtx, cancelPut := context.WithCancel(context.Background())
+		defer cancelPut()
+
+		go func() {
+			// Write initial chunk over chunked transfer (unknown Content-Length),
+			// wait until the consumer reads it, then abruptly abort the PUT.
+			_, _ = pw.Write(bytes.Repeat([]byte("X"), 32*1024))
+			<-firstChunkRead
+			_ = pw.CloseWithError(errors.New("simulated disk read failure"))
+			cancelPut()
+		}()
+
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putReq, _ := http.NewRequestWithContext(putCtx, http.MethodPut, putURL, pr)
+		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
+		putReq.Header.Set("Content-Type", "image/png")
+		putResp, err := http.DefaultClient.Do(putReq)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, putResp.Body)
+			_ = putResp.Body.Close()
+		}
+		_ = pr.Close()
+	}()
+
+	getReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/nodes/node-abort/files/raw?path=broken.png", nil)
+	getReq.Header.Set("Authorization", "Bearer "+clientToken)
+	resp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET initial headers error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Read first bytes to ensure the stream is mid-body, then signal producer abort.
+	head := make([]byte, 1024)
+	if _, err := io.ReadFull(resp.Body, head); err != nil {
+		t.Fatalf("expected initial body bytes before abort, got err = %v", err)
+	}
+	close(firstChunkRead)
+
+	_, readErr := io.ReadAll(resp.Body)
+	if readErr == nil {
+		t.Fatalf("expected non-nil read error after mid-body producer abort, got clean EOF")
+	}
+
+	<-producerDone
+	waitForActiveStreams(t, h, 0)
+}
+
+func TestFileStreamRejectsUploadExceedingMaxBytes(t *testing.T) {
+	const testLimit int64 = 16 * 1024
+	store, h, srv := newFileStreamTestServer(t, hub.WithMaxFileStreamBytes(testLimit))
+
+	nodeToken := pairTokenForUser(t, store, "usr_alice", "desktop-cap", auth.RoleNode)
+	clientToken := pairTokenForUser(t, store, "usr_alice", "mobile-cap", auth.RoleClient)
+
+	nodeWS := dialWithToken(t, srv, nodeToken)
+	registerNode(t, nodeWS, "node-cap", "Desktop Cap", nil)
+
+	// 1. Exact limit upload succeeds with 200 OK.
+	exactBytes := bytes.Repeat([]byte("A"), int(testLimit))
+	exactPutStatus := make(chan int, 1)
+	go func() {
+		env := readUntilType(t, nodeWS, protocol.TypeNodeFileStreamPull)
+		pull, _ := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](env)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putReq, _ := http.NewRequest(http.MethodPut, putURL, bytes.NewReader(exactBytes))
+		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
+		putReq.Header.Set("Content-Type", "application/octet-stream")
+		putResp, err := http.DefaultClient.Do(putReq)
+		if err != nil {
+			exactPutStatus <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, putResp.Body)
+		putResp.Body.Close()
+		exactPutStatus <- putResp.StatusCode
+	}()
+
+	reqExact, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/nodes/node-cap/files/raw?path=exact.bin", nil)
+	reqExact.Header.Set("Authorization", "Bearer "+clientToken)
+	respExact, err := http.DefaultClient.Do(reqExact)
+	if err != nil {
+		t.Fatalf("exact GET error = %v", err)
+	}
+	gotExact, err := io.ReadAll(respExact.Body)
+	respExact.Body.Close()
+	if err != nil || respExact.StatusCode != http.StatusOK || !bytes.Equal(gotExact, exactBytes) {
+		t.Fatalf("exact GET status=%d len=%d err=%v, want 200 len=%d", respExact.StatusCode, len(gotExact), err, len(exactBytes))
+	}
+	if st := <-exactPutStatus; st != http.StatusOK {
+		t.Fatalf("exact PUT status = %d, want 200", st)
+	}
+	waitForActiveStreams(t, h, 0)
+
+	// 2. Declared Content-Length exceeding limit fails fast with 413 on both PUT and GET.
+	declaredPutStatus := make(chan int, 1)
+	go func() {
+		env := readUntilType(t, nodeWS, protocol.TypeNodeFileStreamPull)
+		pull, _ := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](env)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		over := bytes.Repeat([]byte("B"), int(testLimit)+1)
+		putReq, _ := http.NewRequest(http.MethodPut, putURL, bytes.NewReader(over))
+		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
+		putReq.Header.Set("Content-Type", "application/octet-stream")
+		putReq.ContentLength = int64(len(over))
+		putResp, err := http.DefaultClient.Do(putReq)
+		if err != nil {
+			declaredPutStatus <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, putResp.Body)
+		putResp.Body.Close()
+		declaredPutStatus <- putResp.StatusCode
+	}()
+
+	reqDeclared, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/nodes/node-cap/files/raw?path=declared_big.bin", nil)
+	reqDeclared.Header.Set("Authorization", "Bearer "+clientToken)
+	respDeclared, err := http.DefaultClient.Do(reqDeclared)
+	if err != nil {
+		t.Fatalf("declared oversize GET error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respDeclared.Body)
+	respDeclared.Body.Close()
+	if respDeclared.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("declared oversize GET status = %d, want 413", respDeclared.StatusCode)
+	}
+	if st := <-declaredPutStatus; st != http.StatusRequestEntityTooLarge {
+		t.Fatalf("declared oversize PUT status = %d, want 413", st)
+	}
+	waitForActiveStreams(t, h, 0)
+
+	// 3. Chunked (unknown Content-Length) upload exceeding limit returns 413 to PUT
+	// and aborts the GET stream instead of delivering a clean 200 OK.
+	chunkedPutStatus := make(chan int, 1)
+	go func() {
+		env := readUntilType(t, nodeWS, protocol.TypeNodeFileStreamPull)
+		pull, _ := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](env)
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			_, _ = pw.Write(bytes.Repeat([]byte("C"), int(testLimit)+1024))
+		}()
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putReq, _ := http.NewRequest(http.MethodPut, putURL, pr)
+		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
+		putReq.Header.Set("Content-Type", "application/octet-stream")
+		putResp, err := http.DefaultClient.Do(putReq)
+		if err != nil {
+			chunkedPutStatus <- 0
+			_ = pr.Close()
+			return
+		}
+		_, _ = io.Copy(io.Discard, putResp.Body)
+		putResp.Body.Close()
+		_ = pr.Close()
+		chunkedPutStatus <- putResp.StatusCode
+	}()
+
+	reqChunked, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/nodes/node-cap/files/raw?path=chunked_big.bin", nil)
+	reqChunked.Header.Set("Authorization", "Bearer "+clientToken)
+	respChunked, err := http.DefaultClient.Do(reqChunked)
+	if err != nil {
+		t.Fatalf("chunked oversize GET start error = %v", err)
+	}
+	gotChunked, readErr := io.ReadAll(respChunked.Body)
+	respChunked.Body.Close()
+	if readErr == nil {
+		t.Fatalf("chunked oversize GET expected stream abort error, got clean EOF (%d bytes)", len(gotChunked))
+	}
+	if int64(len(gotChunked)) > testLimit {
+		t.Fatalf("chunked oversize GET leaked %d bytes (> limit %d)", len(gotChunked), testLimit)
+	}
+	if st := <-chunkedPutStatus; st != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked oversize PUT status = %d, want 413", st)
+	}
+	waitForActiveStreams(t, h, 0)
+}

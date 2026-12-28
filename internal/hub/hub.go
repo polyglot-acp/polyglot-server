@@ -126,6 +126,16 @@ func WithMaxFileStreamsPerUser(limit int) Option {
 	}
 }
 
+// WithMaxFileStreamBytes overrides the maximum byte size accepted on a single
+// Hub raw binary file stream upload (`PUT /v1/nodes/{nodeId}/file-streams/{streamId}`).
+func WithMaxFileStreamBytes(limit int64) Option {
+	return func(h *Hub) {
+		if limit > 0 {
+			h.maxFileStreamBytes = limit
+		}
+	}
+}
+
 // Hub is the concurrent Milestone 1 C2C WebSocket router, Node presence registry,
 // bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
 // orchestration dispatcher.
@@ -142,6 +152,7 @@ type Hub struct {
 	devLatency                 time.Duration
 	fileStreamHandshakeTimeout time.Duration
 	maxFileStreamsPerUser      int
+	maxFileStreamBytes         int64
 	peerSeq                    atomic.Uint64
 
 	mu                    sync.RWMutex
@@ -176,6 +187,7 @@ func New(opts ...Option) *Hub {
 		maxDelegationDepth:         DefaultMaxDelegationDepth,
 		fileStreamHandshakeTimeout: DefaultFileStreamHandshakeTimeout,
 		maxFileStreamsPerUser:      DefaultMaxFileStreamsPerUser,
+		maxFileStreamBytes:         MaxFileStreamBytes,
 		peers:                      make(map[string]*Peer),
 		nodes:                      make(map[string]*nodeEntry),
 		subs:                       make(map[sessionKey]map[string]*Peer),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,7 +25,13 @@ const (
 	// DefaultMaxFileStreamsPerUser caps concurrent active raw binary HTTP file streams
 	// per authenticated user tenant to protect Hub goroutines and sockets.
 	DefaultMaxFileStreamsPerUser = 8
+
+	// MaxFileStreamBytes caps the maximum payload accepted on a single Hub raw
+	// binary file stream upload (64 MiB).
+	MaxFileStreamBytes int64 = 64 << 20
 )
+
+var errFileStreamTooLarge = errors.New("file stream exceeds maximum allowed size")
 
 type fileStreamHandshake struct {
 	contentType   string
@@ -326,8 +333,13 @@ func (h *Hub) ServeNodeFileRawDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	_, _ = io.Copy(w, pr)
+	_, copyErr := io.Copy(w, pr)
 	close(copyDone)
+	if copyErr != nil && r.Context().Err() == nil {
+		// Abort the HTTP stream without sending a terminating chunk so the
+		// consumer never mistakes a truncated body for a complete 200 OK.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // ServeNodeFileStreamUpload accepts raw binary file bytes uploaded by a target Node
@@ -386,6 +398,28 @@ func (h *Hub) ServeNodeFileStreamUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	maxBytes := h.maxFileStreamBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxFileStreamBytes
+	}
+	if r.ContentLength > maxBytes {
+		msg := fmt.Sprintf("file stream exceeds maximum allowed size (%d bytes)", maxBytes)
+		if !stream.failHandshake(http.StatusRequestEntityTooLarge, "file_too_large", msg) {
+			writeHubJSON(w, http.StatusConflict, map[string]any{
+				"ok":    false,
+				"code":  "stream_already_claimed",
+				"error": "file stream was already claimed or cancelled",
+			})
+			return
+		}
+		writeHubJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"ok":    false,
+			"code":  "file_too_large",
+			"error": msg,
+		})
+		return
+	}
+
 	if !stream.claim() {
 		writeHubJSON(w, http.StatusConflict, map[string]any{
 			"ok":    false,
@@ -424,10 +458,30 @@ func (h *Hub) ServeNodeFileStreamUpload(w http.ResponseWriter, r *http.Request) 
 
 	var written int64
 	var copyErr error
+	var tooLarge bool
 	if r.Body != nil {
-		written, copyErr = io.Copy(stream.pipeWriter, r.Body)
+		written, copyErr = io.Copy(stream.pipeWriter, io.LimitReader(r.Body, maxBytes))
+		if copyErr == nil && written == maxBytes {
+			var extra [1]byte
+			n, probeErr := io.ReadFull(r.Body, extra[:])
+			if n > 0 {
+				tooLarge = true
+			} else if probeErr != nil && !errors.Is(probeErr, io.EOF) {
+				copyErr = probeErr
+			}
+		}
 	}
 	close(copyDone)
+
+	if tooLarge {
+		_ = stream.pipeWriter.CloseWithError(errFileStreamTooLarge)
+		writeHubJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"ok":    false,
+			"code":  "file_too_large",
+			"error": fmt.Sprintf("file stream exceeds maximum allowed size (%d bytes)", maxBytes),
+		})
+		return
+	}
 
 	if copyErr != nil {
 		_ = stream.pipeWriter.CloseWithError(copyErr)
