@@ -28,6 +28,10 @@ const (
 // frame onto a peer connection that has already closed.
 var ErrPeerClosed = errors.New("peer connection closed")
 
+// ErrMessageTooLarge indicates a transport read failed because an inbound frame
+// exceeded the Hub's configured maximum message size.
+var ErrMessageTooLarge = errors.New("message exceeds max size")
+
 // KeepalivePinger is optionally implemented by FrameTransport implementations
 // (such as WebSocket) that support transport-level Ping/Pong keepalives.
 type KeepalivePinger interface {
@@ -97,6 +101,7 @@ type Peer struct {
 	cancel               context.CancelFunc
 	writeTimeout         time.Duration
 	lastActivityUnixNano atomic.Int64
+	autoResubUnixNano    atomic.Int64
 
 	mu          sync.RWMutex
 	nodeID      string
@@ -131,6 +136,21 @@ func (p *Peer) touchActivity(now time.Time) {
 
 func (p *Peer) lastActivity() time.Time {
 	return time.Unix(0, p.lastActivityUnixNano.Load()).UTC()
+}
+
+func (p *Peer) markAutoResubscribed(now time.Time) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	p.autoResubUnixNano.Store(now.UnixNano())
+}
+
+func (p *Peer) autoResubscribedAt() time.Time {
+	ns := p.autoResubUnixNano.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns).UTC()
 }
 
 // ID returns the unique connection identifier assigned by the Hub.

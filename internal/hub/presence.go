@@ -36,6 +36,8 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	var broadcastTargets []*Peer
 	var presenceEnv protocol.Envelope
 	var resubscribeSessions []string
+	var suppressedSubscribers []*Peer
+	recoveredStable := false
 
 	h.mu.Lock()
 	if existing, ok := h.nodes[nodeID]; ok && existing.peer != peer {
@@ -43,6 +45,9 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 			h.mu.Unlock()
 			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "node_id_conflict", fmt.Sprintf("nodeId %q is already registered by another device", nodeID)))
 			return
+		}
+		if h.maybeRecoverOversizeBreakerLocked(nodeID, existing.info.ConnectedAt, now) {
+			recoveredStable = true
 		}
 		replacedPeer = existing.peer
 	}
@@ -95,9 +100,31 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 			delete(h.unsubscribedNodes, key)
 		}
 	}
-	for key, subs := range h.subs {
-		if key.nodeID == nodeID && len(subs) > 0 {
-			resubscribeSessions = append(resubscribeSessions, key.sessionID)
+	breaker := h.oversizeBreakers[nodeID]
+	suppressAutoResub := breaker != nil && breaker.tripped
+	if suppressAutoResub {
+		seenSubs := make(map[string]*Peer)
+		for key, subs := range h.subs {
+			if key.nodeID != nodeID || len(subs) == 0 {
+				continue
+			}
+			for subID, subPeer := range subs {
+				if subPeer != nil && subPeer != peer {
+					seenSubs[subID] = subPeer
+				}
+			}
+		}
+		for _, subPeer := range seenSubs {
+			suppressedSubscribers = append(suppressedSubscribers, subPeer)
+		}
+	} else {
+		for key, subs := range h.subs {
+			if key.nodeID == nodeID && len(subs) > 0 {
+				resubscribeSessions = append(resubscribeSessions, key.sessionID)
+			}
+		}
+		if len(resubscribeSessions) > 0 {
+			peer.markAutoResubscribed(now)
 		}
 	}
 
@@ -110,11 +137,34 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	}
 	h.mu.Unlock()
 
+	if recoveredStable {
+		h.logger.Info("hub node auto-resubscribe circuit breaker recovered after stable uptime", "nodeId", nodeID)
+	}
 	if replacedPeer != nil {
 		replacedPeer.closeWithStatus(websocket.StatusGoingAway, "replaced by newer connection")
 	}
 
 	peer.SendPriority(protocol.NewAckEnvelope(env.ID, nodeID, "registered"))
+	if len(suppressedSubscribers) > 0 {
+		errEnv := protocol.NewErrorEnvelope(
+			"",
+			"auto_resubscribe_paused",
+			fmt.Sprintf(
+				"auto-resubscribe paused for node %q after repeated disconnects exceeding max message size (%d bytes); resubscribe manually or wait for stable connection to resume",
+				nodeID,
+				h.maxMessageBytes,
+			),
+		)
+		errEnv.NodeID = nodeID
+		for _, sub := range suppressedSubscribers {
+			sub.SendPriority(errEnv)
+		}
+		h.logger.Warn("hub suppressed auto-resubscribe for circuit-broken node",
+			"nodeId", nodeID,
+			"notifiedSubscribers", len(suppressedSubscribers),
+			"maxMessageBytes", h.maxMessageBytes,
+		)
+	}
 	for _, sessionID := range resubscribeSessions {
 		includeThoughts := true
 		resubEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
@@ -155,6 +205,7 @@ func (h *Hub) handleNodeHeartbeat(peer *Peer, env protocol.Envelope) {
 		return
 	}
 	entry.info.LastSeenAt = now
+	recoveredStable := h.maybeRecoverOversizeBreakerLocked(nodeID, entry.info.ConnectedAt, now)
 	if payload.Status != "" {
 		entry.info.Status = payload.Status
 	}
@@ -165,6 +216,10 @@ func (h *Hub) handleNodeHeartbeat(peer *Peer, env protocol.Envelope) {
 		entry.info.RunningSessionCount = payload.RunningSessionCount
 	}
 	h.mu.Unlock()
+
+	if recoveredStable {
+		h.logger.Info("hub node auto-resubscribe circuit breaker recovered after stable uptime", "nodeId", nodeID)
+	}
 
 	resp, _ := protocol.NewEnvelope(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
 		NodeID:               nodeID,

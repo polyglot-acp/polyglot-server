@@ -28,6 +28,7 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	var pendingToReplay []protocol.Envelope
 	var cacheStatus replayStatus
 	var cachedDeltas []protocol.Envelope
+	breakerReset := false
 
 	h.mu.Lock()
 	entry, ok := h.nodes[nodeID]
@@ -37,6 +38,10 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 		return
 	}
 	nodePeer = entry.peer
+	if breaker := h.oversizeBreakers[nodeID]; breaker != nil && breaker.tripped {
+		delete(h.oversizeBreakers, nodeID)
+		breakerReset = true
+	}
 
 	if h.subs[key] == nil {
 		h.subs[key] = make(map[string]*Peer)
@@ -73,6 +78,10 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 		}
 	}
 	h.mu.Unlock()
+
+	if breakerReset {
+		h.logger.Info("hub node auto-resubscribe circuit breaker reset by explicit subscribe", "nodeId", nodeID, "peerId", peer.id)
+	}
 
 	if willServeFromCache {
 		detail := "up_to_date"
