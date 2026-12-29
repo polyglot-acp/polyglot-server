@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -23,7 +24,18 @@ const (
 	DefaultMaxDelegationDepth = 5
 	// MaxBroadcastTargets matches ADR 0007 v2's broadcast target concurrency cap (1..=10).
 	MaxBroadcastTargets = 10
+
+	defaultOversizeTripThreshold  = 2
+	defaultOversizeWindow         = 2 * time.Minute
+	defaultOversizeStableRecovery = 5 * time.Minute
 )
+
+type nodeOversizeBreaker struct {
+	consecutiveHits int
+	lastHitAt       time.Time
+	tripped         bool
+	trippedAt       time.Time
+}
 
 type sessionKey struct {
 	nodeID    string
@@ -158,11 +170,15 @@ type Hub struct {
 	fileStreamHandshakeTimeout time.Duration
 	maxFileStreamsPerUser      int
 	maxFileStreamBytes         int64
+	oversizeTripThreshold      int
+	oversizeWindow             time.Duration
+	oversizeStableRecovery     time.Duration
 	peerSeq                    atomic.Uint64
 
 	mu                    sync.RWMutex
 	peers                 map[string]*Peer
 	nodes                 map[string]*nodeEntry
+	oversizeBreakers      map[string]*nodeOversizeBreaker
 	subs                  map[sessionKey]map[string]*Peer
 	peerSubs              map[string]map[sessionKey]struct{}
 	approvals             map[string]*pendingApproval
@@ -193,8 +209,12 @@ func New(opts ...Option) *Hub {
 		fileStreamHandshakeTimeout: DefaultFileStreamHandshakeTimeout,
 		maxFileStreamsPerUser:      DefaultMaxFileStreamsPerUser,
 		maxFileStreamBytes:         MaxFileStreamBytes,
+		oversizeTripThreshold:      defaultOversizeTripThreshold,
+		oversizeWindow:             defaultOversizeWindow,
+		oversizeStableRecovery:     defaultOversizeStableRecovery,
 		peers:                      make(map[string]*Peer),
 		nodes:                      make(map[string]*nodeEntry),
+		oversizeBreakers:           make(map[string]*nodeOversizeBreaker),
 		subs:                       make(map[sessionKey]map[string]*Peer),
 		peerSubs:                   make(map[string]map[sessionKey]struct{}),
 		approvals:                  make(map[string]*pendingApproval),
@@ -324,9 +344,10 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 		startBoundWorkerProber(connCtx, peer, boundNodeID, probeTracker)
 	}
 
+	oversizedDisconnect := false
 	defer func() {
 		nodeID := peer.NodeID()
-		h.unregisterPeer(peer)
+		h.unregisterPeer(peer, oversizedDisconnect)
 		h.notifyStats()
 		h.logger.Info("hub peer disconnected", "peerId", peer.id, "deviceId", device.ID, "nodeId", nodeID)
 		peer.Close()
@@ -338,6 +359,22 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 	for {
 		env, err := transport.ReadEnvelope(connCtx)
 		if err != nil {
+			if isMessageTooBigError(err) {
+				oversizedDisconnect = true
+				nodeID := firstNonEmpty(peer.NodeID(), boundNodeID)
+				h.logger.Warn("hub peer exceeded max message size",
+					"peerId", peer.id,
+					"deviceId", device.ID,
+					"nodeId", nodeID,
+					"boundNodeId", boundNodeID,
+					"maxMessageBytes", h.maxMessageBytes,
+					"err", err,
+				)
+				if nodeID != "" {
+					h.recordOversizedDisconnect(peer, nodeID)
+				}
+				return
+			}
 			h.logger.Info("hub peer read ended", "peerId", peer.id, "deviceId", device.ID, "nodeId", peer.NodeID(), "boundNodeId", boundNodeID, "err", err)
 			return
 		}
@@ -594,7 +631,68 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 	}
 }
 
-func (h *Hub) unregisterPeer(peer *Peer) {
+func isMessageTooBigError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMessageTooLarge) {
+		return true
+	}
+	if websocket.CloseStatus(err) == websocket.StatusMessageTooBig {
+		return true
+	}
+	return strings.Contains(err.Error(), "read limited at")
+}
+
+func (h *Hub) recordOversizedDisconnect(peer *Peer, nodeID string) {
+	now := h.now().UTC()
+	autoAt := peer.autoResubscribedAt()
+	if autoAt.IsZero() || now.Sub(autoAt) > h.oversizeWindow {
+		return
+	}
+
+	h.mu.Lock()
+	breaker := h.oversizeBreakers[nodeID]
+	if breaker == nil {
+		breaker = &nodeOversizeBreaker{}
+		h.oversizeBreakers[nodeID] = breaker
+	}
+	if !breaker.lastHitAt.IsZero() && now.Sub(breaker.lastHitAt) > h.oversizeWindow {
+		breaker.consecutiveHits = 0
+	}
+	breaker.consecutiveHits++
+	breaker.lastHitAt = now
+	newlyTripped := false
+	if !breaker.tripped && breaker.consecutiveHits >= h.oversizeTripThreshold {
+		breaker.tripped = true
+		breaker.trippedAt = now
+		newlyTripped = true
+	}
+	hits := breaker.consecutiveHits
+	h.mu.Unlock()
+
+	if newlyTripped {
+		h.logger.Warn("hub node auto-resubscribe circuit breaker tripped",
+			"nodeId", nodeID,
+			"consecutiveHits", hits,
+			"maxMessageBytes", h.maxMessageBytes,
+		)
+	}
+}
+
+func (h *Hub) maybeRecoverOversizeBreakerLocked(nodeID string, connectedAt, now time.Time) bool {
+	breaker := h.oversizeBreakers[nodeID]
+	if breaker == nil || !breaker.tripped {
+		return false
+	}
+	if connectedAt.IsZero() || now.Sub(connectedAt) < h.oversizeStableRecovery {
+		return false
+	}
+	delete(h.oversizeBreakers, nodeID)
+	return true
+}
+
+func (h *Hub) unregisterPeer(peer *Peer, preserveSubsForOversize bool) {
 	now := h.now().UTC()
 	var (
 		unsubNotifies []struct {
@@ -683,8 +781,12 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 	}
 
 	// If this peer was an online Node, clean up its registry entry, subscriptions, and pending approvals.
+	recoveredStableNodeID := ""
 	if nodeID := peer.NodeID(); nodeID != "" {
 		if entry, ok := h.nodes[nodeID]; ok && entry.peer == peer {
+			if !preserveSubsForOversize && h.maybeRecoverOversizeBreakerLocked(nodeID, entry.info.ConnectedAt, now) {
+				recoveredStableNodeID = nodeID
+			}
 			delete(h.nodes, nodeID)
 
 			// Cancel all unresolved approvals belonging to this disconnected Node.
@@ -726,20 +828,24 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 				}
 			}
 
-			// Drop subscription maps targeting the disconnected Node.
-			for key, subs := range h.subs {
-				if key.nodeID != nodeID {
-					continue
-				}
-				for subPeerID := range subs {
-					if set := h.peerSubs[subPeerID]; set != nil {
-						delete(set, key)
-						if len(set) == 0 {
-							delete(h.peerSubs, subPeerID)
+			// Drop subscription maps targeting the disconnected Node, unless this
+			// disconnect was triggered by an oversized inbound frame and subscribers
+			// remain tracked for bounded auto-resubscribe / circuit-breaker handling.
+			if !preserveSubsForOversize {
+				for key, subs := range h.subs {
+					if key.nodeID != nodeID {
+						continue
+					}
+					for subPeerID := range subs {
+						if set := h.peerSubs[subPeerID]; set != nil {
+							delete(set, key)
+							if len(set) == 0 {
+								delete(h.peerSubs, subPeerID)
+							}
 						}
 					}
+					delete(h.subs, key)
 				}
-				delete(h.subs, key)
 			}
 
 			// Wake any legacy untargeted HTTP-bridged RPC waiters targeting the disconnected Node.
@@ -799,6 +905,10 @@ func (h *Hub) unregisterPeer(peer *Peer) {
 		}
 	}
 	h.mu.Unlock()
+
+	if recoveredStableNodeID != "" {
+		h.logger.Info("hub node auto-resubscribe circuit breaker recovered after stable uptime", "nodeId", recoveredStableNodeID)
+	}
 
 	for _, n := range unsubNotifies {
 		fwd, err := protocol.NewEnvelope(protocol.TypeSessionUnsubscribe, protocol.SessionUnsubscribePayload{
