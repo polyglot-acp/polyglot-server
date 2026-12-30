@@ -171,6 +171,7 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 			NodeID:          nodeID,
 			SessionID:       sessionID,
 			IncludeThoughts: &includeThoughts,
+			Trigger:         protocol.SubscribeTriggerAuto,
 		})
 		if err == nil {
 			resubEnv.NodeID = nodeID

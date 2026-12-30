@@ -23,12 +23,15 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	}
 
 	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
+	effectiveTrigger := payload.EffectiveTrigger()
+	isManual := effectiveTrigger == protocol.SubscribeTriggerManual
 
 	var nodePeer *Peer
 	var pendingToReplay []protocol.Envelope
 	var cacheStatus replayStatus
 	var cachedDeltas []protocol.Envelope
 	breakerReset := false
+	pausedByBreaker := false
 
 	h.mu.Lock()
 	entry, ok := h.nodes[nodeID]
@@ -39,8 +42,12 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	}
 	nodePeer = entry.peer
 	if breaker := h.oversizeBreakers[nodeID]; breaker != nil && breaker.tripped {
-		delete(h.oversizeBreakers, nodeID)
-		breakerReset = true
+		if isManual {
+			delete(h.oversizeBreakers, nodeID)
+			breakerReset = true
+		} else {
+			pausedByBreaker = true
+		}
 	}
 
 	if h.subs[key] == nil {
@@ -58,7 +65,7 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 		cacheStatus, cachedDeltas = h.deltaCache[key].ReplaySince(*payload.FromSeq)
 	}
 	willServeFromCache := payload.FromSeq != nil && !nodeUnsubscribed && (cacheStatus == replayUpToDate || cacheStatus == replayDeltas)
-	if !willServeFromCache {
+	if !willServeFromCache && !pausedByBreaker {
 		delete(h.unsubscribedNodes, key)
 		if nodePeer != nil {
 			nodePeer.clearAutoResubscribeSession(sessionID)
@@ -83,7 +90,30 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	h.mu.Unlock()
 
 	if breakerReset {
-		h.logger.Info("hub node auto-resubscribe circuit breaker reset by explicit subscribe", "nodeId", nodeID, "peerId", peer.id)
+		h.logger.Info("hub node auto-resubscribe circuit breaker reset by manual subscribe", "nodeId", nodeID, "peerId", peer.id)
+	}
+
+	if pausedByBreaker {
+		errEnv := protocol.NewErrorEnvelope(
+			env.ID,
+			"auto_resubscribe_paused",
+			fmt.Sprintf(
+				"auto-resubscribe paused for node %q after repeated disconnects exceeding max message size (%d bytes); resubscribe manually or wait for stable connection to resume",
+				nodeID,
+				h.maxMessageBytes,
+			),
+		)
+		errEnv.NodeID = nodeID
+		peer.SendPriority(errEnv)
+		if willServeFromCache {
+			for _, missed := range cachedDeltas {
+				peer.SendPriority(missed)
+			}
+		}
+		for _, replay := range pendingToReplay {
+			peer.SendPriority(replay)
+		}
+		return
 	}
 
 	if willServeFromCache {
@@ -106,6 +136,7 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	// Notify the owning Node so it can start streaming deltas / send an initial snapshot.
 	if nodePeer != nil && nodePeer != peer {
 		payload.NodeID = nodeID
+		payload.Trigger = effectiveTrigger
 		fwd, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, payload)
 		if err != nil || !nodePeer.SendPriority(fwdWithCorrelation(fwd, nodeID, env.ID)) {
 			if env.ID != "" {

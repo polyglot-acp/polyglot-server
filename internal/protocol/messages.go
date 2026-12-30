@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -82,6 +83,13 @@ type NodePresencePayload struct {
 	Nodes []NodePresenceEntry `json:"nodes"`
 }
 
+const (
+	// SubscribeTriggerManual indicates an explicit user-initiated subscribe or resync.
+	SubscribeTriggerManual = "manual"
+	// SubscribeTriggerAuto indicates an automatic reconnect, resume, or node-online resubscribe.
+	SubscribeTriggerAuto = "auto"
+)
+
 // SessionSubscribePayload attaches a Client connection to a Node's live session stream.
 type SessionSubscribePayload struct {
 	NodeID          string `json:"nodeId,omitempty"`
@@ -89,6 +97,16 @@ type SessionSubscribePayload struct {
 	FromSeq         *int64 `json:"fromSeq,omitempty"`
 	TailLimit       *int   `json:"tailLimit,omitempty"`
 	IncludeThoughts *bool  `json:"includeThoughts,omitempty"`
+	Trigger         string `json:"trigger,omitempty"`
+}
+
+// EffectiveTrigger returns SubscribeTriggerManual only when Trigger is
+// explicitly "manual". Missing or unknown values are treated as "auto".
+func (p SessionSubscribePayload) EffectiveTrigger() string {
+	if strings.TrimSpace(p.Trigger) == SubscribeTriggerManual {
+		return SubscribeTriggerManual
+	}
+	return SubscribeTriggerAuto
 }
 
 // SessionEntriesPagePayload requests an older page of transcript entries before a cursor seq.
