@@ -50,6 +50,7 @@ func TestHubSyncFromSeqDeltaReplayAndPromptIdempotency(t *testing.T) {
 		NodeID:    "node-sync",
 		SessionID: "sess-1",
 		FromSeq:   &fromSeq,
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, clientWS, subEnv)
 
@@ -139,6 +140,7 @@ func TestHubPaginationRPCRelayAndInventoryCounts(t *testing.T) {
 		NodeID:    "node-page",
 		SessionID: "sess-a",
 		TailLimit: &tail,
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, clientWS, subEnv)
 	_ = readUntilType(t, clientWS, protocol.TypeAck)
@@ -302,6 +304,7 @@ func TestHubUnsubscribeInvalidatesDeltaCacheAndResumesNodeRelay(t *testing.T) {
 	sub1, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-resume",
 		SessionID: "sess-1",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, client1WS, sub1)
 	_ = readUntilType(t, client1WS, protocol.TypeAck)
@@ -346,6 +349,7 @@ func TestHubUnsubscribeInvalidatesDeltaCacheAndResumesNodeRelay(t *testing.T) {
 		NodeID:    "node-resume",
 		SessionID: "sess-1",
 		FromSeq:   &fromSeq,
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, client2WS, sub2)
 
@@ -399,6 +403,7 @@ func TestHubReplacedNodeRegisterResubscribesActiveSessions(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-replace",
 		SessionID: "sess-active",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, clientWS, subEnv)
 	_ = readUntilType(t, clientWS, protocol.TypeAck)
@@ -434,6 +439,7 @@ func TestHubPromptSendRelaysNodeAckAndErrorToSender(t *testing.T) {
 		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 			NodeID:    "node-prompt-ack",
 			SessionID: "sess-1",
+			Trigger:   protocol.SubscribeTriggerManual,
 		})
 		writeEnvelope(t, ws, subEnv)
 		_ = readUntilType(t, ws, protocol.TypeAck)
@@ -518,6 +524,7 @@ func TestHubCorrelatedSnapshotUnicastAndUncorrelatedBroadcast(t *testing.T) {
 	subPhone, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-snap-uni",
 		SessionID: "sess-1",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, phoneWS, subPhone)
 	_ = readUntilType(t, phoneWS, protocol.TypeAck)
@@ -542,6 +549,7 @@ func TestHubCorrelatedSnapshotUnicastAndUncorrelatedBroadcast(t *testing.T) {
 	subWeb, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-snap-uni",
 		SessionID: "sess-1",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, webWS, subWeb)
 	_ = readUntilType(t, webWS, protocol.TypeAck)

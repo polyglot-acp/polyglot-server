@@ -23,8 +23,8 @@ type stubHookRunner struct {
 	onProtocolHook func(context.Context, string, protocol.HostHookInvokePayload) (*protocol.HostHookResultPayload, error)
 }
 
-func (s *stubHookRunner) ID() string                                  { return s.id }
-func (s *stubHookRunner) Enabled() bool                               { return s.enabled }
+func (s *stubHookRunner) ID() string                                         { return s.id }
+func (s *stubHookRunner) Enabled() bool                                      { return s.enabled }
 func (s *stubHookRunner) ProtocolSubscriptions() []protocol.HookSubscription { return s.subs }
 func (s *stubHookRunner) OnSessionStart(ctx context.Context, in hub.SessionStartHookContext) (hub.SessionStartHookResult, error) {
 	if s.onSessionStart != nil {
@@ -147,6 +147,7 @@ func TestHubHostHookInvokeRepliesDirectlyToNodeWithoutClientLeak(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-hook-1",
 		SessionID: "sess-1",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, clientWS, subEnv)
 	_ = readUntilType(t, clientWS, protocol.TypeAck)

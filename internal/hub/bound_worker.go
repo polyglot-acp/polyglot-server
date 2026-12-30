@@ -250,6 +250,7 @@ func (h *Hub) FetchSessionSnapshot(
 	subEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    nodeID,
 		SessionID: sessionID,
+		Trigger:   protocol.SubscribeTriggerAuto,
 	})
 	if err != nil {
 		return nil, err

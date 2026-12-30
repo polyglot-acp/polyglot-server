@@ -171,6 +171,7 @@ func TestC2CDeltaStreamingAndPromptForwarding(t *testing.T) {
 	subEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-a",
 		SessionID: "sess-1",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	if err != nil {
 		t.Fatalf("NewEnvelope(session.subscribe) error = %v", err)
@@ -257,6 +258,7 @@ func TestSingleWinnerApprovalArbitration(t *testing.T) {
 		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 			NodeID:    "node-a",
 			SessionID: "sess-approve",
+			Trigger:   protocol.SubscribeTriggerManual,
 		})
 		subEnv.NodeID = "node-a"
 		writeEnvelope(t, ws, subEnv)
@@ -397,6 +399,7 @@ func TestNodeDisconnectCleanup(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-a",
 		SessionID: "sess-drop",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = "node-a"
 	writeEnvelope(t, clientB, subEnv)
@@ -1004,6 +1007,7 @@ func TestSnapshotHydratesPendingApprovalsForRemoteDecision(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-mac",
 		SessionID: "sess-push",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = "node-mac"
 	writeEnvelope(t, clientB, subEnv)
@@ -1111,6 +1115,7 @@ func TestNodeLocalApprovalResolvedBroadcastsAndClearsHub(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-local-res",
 		SessionID: "sess-local",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = "node-local-res"
 	writeEnvelope(t, clientB, subEnv)
@@ -1264,6 +1269,7 @@ func TestPromptQueueControlAndElicitationApprovalForwarding(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-q",
 		SessionID: "sess-q",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = "node-q"
 	writeEnvelope(t, clientWS, subEnv)
@@ -1342,6 +1348,7 @@ func TestSessionBranchDisposedUnsolicitedAndCorrelatedFanOut(t *testing.T) {
 		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 			NodeID:    "node-br",
 			SessionID: sessionID,
+			Trigger:   protocol.SubscribeTriggerManual,
 		})
 		subEnv.NodeID = "node-br"
 		writeEnvelope(t, ws, subEnv)
@@ -1752,6 +1759,7 @@ func TestSessionBranchBroadcastLandBatchCancelAndSearchRouting(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-ops",
 		SessionID: "sess-ops",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = "node-ops"
 	writeEnvelope(t, clientWS, subEnv)
@@ -1976,6 +1984,7 @@ func TestADR0007V2BroadcastCapMergeGroupAndResetAnchorRouting(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-v2",
 		SessionID: "sess-v2",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = "node-v2"
 	writeEnvelope(t, clientWS, subEnv)
@@ -2018,7 +2027,6 @@ func TestADR0007V2BroadcastCapMergeGroupAndResetAnchorRouting(t *testing.T) {
 		t.Fatalf("delta side_branches_replace mergeGroupId dropped: %+v", gotDeltaPayload.Ops[1].SideBranches)
 	}
 }
-
 
 func TestHandleNodeMcpCallCallerNodeIDFallbackAndGenericCorrelatedReply(t *testing.T) {
 	t.Parallel()
@@ -2113,7 +2121,6 @@ func TestHandleNodeMcpCallCallerNodeIDFallbackAndGenericCorrelatedReply(t *testi
 	}
 }
 
-
 func TestPendingSnapshotAntiSpoofingAndCallNodeReconnectFailFast(t *testing.T) {
 	t.Parallel()
 
@@ -2163,6 +2170,7 @@ func TestPendingSnapshotAntiSpoofingAndCallNodeReconnectFailFast(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-snap-a",
 		SessionID: "sess-1",
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = "node-snap-a"
 	writeEnvelope(t, clientWS, subEnv)

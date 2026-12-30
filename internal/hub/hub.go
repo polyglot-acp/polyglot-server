@@ -157,12 +157,12 @@ func WithMaxFileStreamBytes(limit int64) Option {
 // bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
 // orchestration dispatcher.
 type Hub struct {
-	logger             *slog.Logger
-	observer           Observer
-	hookHandler        HookHandler
-	now                func() time.Time
-	maxMessageBytes    int64
-	writeTimeout       time.Duration
+	logger                     *slog.Logger
+	observer                   Observer
+	hookHandler                HookHandler
+	now                        func() time.Time
+	maxMessageBytes            int64
+	writeTimeout               time.Duration
 	keepaliveInterval          time.Duration
 	keepaliveTimeout           time.Duration
 	maxDelegationDepth         int
