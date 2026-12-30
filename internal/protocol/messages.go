@@ -113,12 +113,16 @@ func (p SessionSubscribePayload) ParseTrigger() (string, bool) {
 	}
 }
 
-// SessionEntriesPagePayload requests an older page of transcript entries before a cursor seq.
+// SessionEntriesPagePayload requests an older page of transcript entries.
+// Accepts both ADR 0007 composite cursors (`beforeCursor` + `maxEntries`) and
+// Wave-1 legacy (`beforeSeq` + `limit`) fields while clients upgrade.
 type SessionEntriesPagePayload struct {
-	NodeID    string `json:"nodeId,omitempty"`
-	SessionID string `json:"sessionId"`
-	BeforeSeq *int   `json:"beforeSeq,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
+	NodeID       string             `json:"nodeId,omitempty"`
+	SessionID    string             `json:"sessionId"`
+	BeforeCursor *CatalogPageCursor `json:"beforeCursor,omitempty"`
+	MaxEntries   *int               `json:"maxEntries,omitempty"`
+	BeforeSeq    *int               `json:"beforeSeq,omitempty"`
+	Limit        int                `json:"limit,omitempty"`
 }
 
 // NodeSessionsListPayload requests a paginated slice of historical sessions from a Node's SQLite store.
@@ -187,6 +191,9 @@ type SessionSnapshotPayload struct {
 	SideBranches      []SideBranchRecord         `json:"sideBranches,omitempty"`
 	BranchHandles     []BranchHandleRecord       `json:"branchHandles,omitempty"`
 	Entries           []TranscriptEntry          `json:"entries"`
+	TotalEntryCount   *int64                     `json:"totalEntryCount,omitempty"`
+	HasMoreBefore     *bool                      `json:"hasMoreBefore,omitempty"`
+	NextBeforeCursor  *CatalogPageCursor         `json:"nextBeforeCursor,omitempty"`
 	BypassPermissions bool                       `json:"bypassPermissions,omitempty"`
 	ConfigOptions     []json.RawMessage          `json:"configOptions,omitempty"`
 	AvailableCommands []json.RawMessage          `json:"availableCommands,omitempty"`
@@ -793,16 +800,18 @@ type NodeFileWritePayload struct {
 	Text          string  `json:"text"`
 }
 
-// NodeFileStreamPullPayload instructs an online Node to stream raw file bytes to
+// NodeFileStreamPullPayload instructs an online Node to stream raw binary bytes to
 // `PUT /v1/nodes/{nodeId}/file-streams/{streamId}`.
 type NodeFileStreamPullPayload struct {
-	// NodeID identifies the target Node that owns the requested local file.
+	// NodeID identifies the target Node that owns the requested file or entry asset.
 	NodeID string `json:"nodeId,omitempty"`
 	// StreamID correlates the outbound HTTP PUT upload with the waiting HTTP GET consumer.
 	StreamID string `json:"streamId"`
-	// Path specifies the file path to read on the target Node.
-	Path string `json:"path"`
-	// WorkspacePath supplies an optional base directory for resolving relative Path values.
+	// Source carries the ADR 0007 typed source discriminator ("path" or "entry_asset").
+	Source *NodeFileStreamSource `json:"source,omitempty"`
+	// Path specifies the file path to read on the target Node (dual-populated during Wave 1 for path streams; removed in PR S2).
+	Path string `json:"path,omitempty"`
+	// WorkspacePath supplies an optional base directory for resolving relative Path values (dual-populated during Wave 1; removed in PR S2).
 	WorkspacePath *string `json:"workspacePath,omitempty"`
 	// MaxWidth requests optional static-image downscaling to at most MaxWidth pixels wide.
 	MaxWidth *int `json:"maxWidth,omitempty"`

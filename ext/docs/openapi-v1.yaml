@@ -324,7 +324,7 @@ paths:
   /v1/nodes/{nodeId}/files/raw:
     get:
       tags: [Pairing & Hub]
-      summary: Stream raw binary file bytes directly from a target Node via zero-buffer Hub pipe
+      summary: Stream raw binary file or transcript entry image asset bytes directly from a target Node via zero-buffer Hub pipe
       security:
         - BearerAuth: []
       parameters:
@@ -335,14 +335,38 @@ paths:
             type: string
         - name: path
           in: query
-          required: true
-          description: File path on the target Node
+          required: false
+          description: File path on the target Node (mutually exclusive with sessionId/entryId/assetId)
           schema:
             type: string
         - name: workspacePath
           in: query
           required: false
-          description: Optional workspace root used to resolve relative paths on the target Node
+          description: Optional workspace root used to resolve relative paths on the target Node (path mode only)
+          schema:
+            type: string
+        - name: sessionId
+          in: query
+          required: false
+          description: Session identifier for entry_asset mode (requires entryId and assetId; mutually exclusive with path)
+          schema:
+            type: string
+        - name: entryId
+          in: query
+          required: false
+          description: Transcript entry identifier for entry_asset mode (requires sessionId and assetId)
+          schema:
+            type: string
+        - name: traceEntryId
+          in: query
+          required: false
+          description: Optional nested landedTrace entry identifier for entry_asset mode
+          schema:
+            type: string
+        - name: assetId
+          in: query
+          required: false
+          description: Deterministic per-entry image asset identifier (e.g. img-0) for entry_asset mode
           schema:
             type: string
         - name: maxWidth
@@ -360,7 +384,7 @@ paths:
             type: string
       responses:
         "200":
-          description: Raw binary file stream
+          description: Raw binary file or entry asset stream
           content:
             application/octet-stream:
               schema:
@@ -368,8 +392,14 @@ paths:
                 format: binary
         "304":
           description: Not Modified (matching ETag)
+        "400":
+          description: Invalid, missing, or mutually exclusive query parameters
         "403":
-          description: Cross-tenant file stream access forbidden
+          description: Cross-tenant file stream access or path outside workspace roots forbidden
+        "404":
+          description: Requested file, session, entry, or asset not found
+        "413":
+          description: Requested file or asset exceeds 64 MiB stream limit
         "429":
           description: Active per-user file stream limit reached
         "503":

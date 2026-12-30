@@ -589,9 +589,75 @@ func (h *Hub) handleSessionEntriesPage(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.entries.page requires nodeId and sessionId"))
 		return
 	}
+	if !h.checkNodeTenantAccess(peer, env, targetNodeID) {
+		return
+	}
 	payload.NodeID = targetNodeID
 	payload.SessionID = sessionID
 	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionEntriesPage, payload)
+}
+
+func (h *Hub) handleSessionEntryDetailGet(peer *Peer, env protocol.Envelope) {
+	payload, err := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](env)
+	if err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	targetNodeID := firstNonEmpty(payload.NodeID, env.NodeID)
+	sessionID := strings.TrimSpace(payload.SessionID)
+	if targetNodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.entry.detail.get requires nodeId and sessionId"))
+		return
+	}
+	if err := payload.Target.Validate(); err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
+	if !h.checkNodeTenantAccess(peer, env, targetNodeID) {
+		return
+	}
+	payload.NodeID = targetNodeID
+	payload.SessionID = sessionID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionEntryDetailGet, payload)
+}
+
+func (h *Hub) handleSessionDiffsRead(peer *Peer, env protocol.Envelope) {
+	var body struct {
+		protocol.SessionDiffsReadPayload
+		NodeID string `json:"nodeId,omitempty"`
+	}
+	if len(env.Payload) > 0 {
+		if err := json.Unmarshal(env.Payload, &body); err != nil {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", fmt.Sprintf("decode %s payload: %v", env.Type, err)))
+			return
+		}
+	}
+	targetNodeID := firstNonEmpty(body.NodeID, env.NodeID)
+	sessionID := strings.TrimSpace(body.SessionID)
+	if targetNodeID == "" || sessionID == "" {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.diffs.read requires nodeId and sessionId"))
+		return
+	}
+	if !h.checkNodeTenantAccess(peer, env, targetNodeID) {
+		return
+	}
+	body.SessionDiffsReadPayload.SessionID = sessionID
+	h.forwardCorrelatedNodeRequest(peer, env, targetNodeID, protocol.TypeSessionDiffsRead, body.SessionDiffsReadPayload)
+}
+
+func (h *Hub) checkNodeTenantAccess(peer *Peer, env protocol.Envelope, targetNodeID string) bool {
+	h.mu.RLock()
+	entry, ok := h.nodes[targetNodeID]
+	h.mu.RUnlock()
+	if !ok || entry == nil || entry.peer == nil {
+		// Let forwardCorrelatedNodeRequest emit canonical node_offline.
+		return true
+	}
+	if !sameFileStreamTenant(peer.device, entry.peer.device) {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden", fmt.Sprintf("cross-tenant access to node %q is forbidden", targetNodeID)))
+		return false
+	}
+	return true
 }
 
 func (h *Hub) handleNodeFileRead(peer *Peer, env protocol.Envelope) {

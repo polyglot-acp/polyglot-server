@@ -65,11 +65,12 @@ type Deps struct {
 	// SQLDB is an optional SQLite handle obtained via (*db.SQLiteStore).SQLDB() in main.go.
 	// When non-nil, ext/chat autonomously manages and persists cloud_sessions and cloud_entries.
 	// When nil (e.g. --storage-driver=file), sessions operate purely in memory.
-	SQLDB   *sql.DB
-	Creds   CredentialResolver
-	Direct  *direct.Registry
-	Workers WorkerRunner
-	Hub     *hub.Hub
-	Hooks   *hub.HookPipeline
-	Now     func() time.Time
+	SQLDB         *sql.DB
+	Creds         CredentialResolver
+	Direct        *direct.Registry
+	Workers       WorkerRunner
+	Hub           *hub.Hub
+	Hooks         *hub.HookPipeline
+	ArchiveLimits *ArchiveLimits
+	Now           func() time.Time
 }
