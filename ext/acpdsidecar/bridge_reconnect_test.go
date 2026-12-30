@@ -470,6 +470,18 @@ func TestBridgeConnectLoopRefillsBackoffAfterConfirmedBusinessProgress(t *testin
 		reg.NodeID = "acpd-recover"
 		_ = wsjson.Write(r.Context(), ws, reg)
 
+		// Wait for the Hub's "registered" ack before advancing the controllable clock
+		// so connectLoop has deterministically captured connectedAt before advance().
+		for {
+			var ack protocol.Envelope
+			if err := wsjson.Read(r.Context(), ws, &ack); err != nil {
+				return
+			}
+			if ack.Type == protocol.TypeAck && ack.CorrelationID == reg.ID {
+				break
+			}
+		}
+
 		// Attempt 1: drop without business progress (< 60s) -> 100ms.
 		// Attempt 2: real business progress (session.delta), but stays open only 30s (< 60s) -> 200ms (no refill!).
 		// Attempt 3: stays open 65s (>= 60s) with ONLY an unknown type -> 400ms (unknown types default false!).
