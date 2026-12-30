@@ -39,6 +39,11 @@ type Config struct {
 	Logger *slog.Logger
 	// MaxFrameBytes optionally overrides the per-frame read limit (default 16 MiB).
 	MaxFrameBytes int64
+	// BackoffResetDelay optionally overrides the minimum stable connection duration
+	// required alongside confirmed business progress before refilling backoff (default 60s).
+	BackoffResetDelay time.Duration
+	// NowFunc optionally overrides the clock used for stability checks (for tests).
+	NowFunc func() time.Time
 	// SleepFunc optionally overrides reconnect backoff sleeping (primarily for deterministic tests).
 	SleepFunc func(ctx context.Context, d time.Duration) bool
 }
@@ -263,6 +268,22 @@ func (b *Bridge) buildDaemonArgs() []string {
 	return args
 }
 
+const defaultReconnectBackoffResetDelay = 60 * time.Second
+
+func (b *Bridge) now() time.Time {
+	if b.cfg.NowFunc != nil {
+		return b.cfg.NowFunc()
+	}
+	return time.Now()
+}
+
+func (b *Bridge) backoffResetDelay() time.Duration {
+	if b.cfg.BackoffResetDelay > 0 {
+		return b.cfg.BackoffResetDelay
+	}
+	return defaultReconnectBackoffResetDelay
+}
+
 func (b *Bridge) sleep(ctx context.Context, d time.Duration) bool {
 	if b.cfg.SleepFunc != nil {
 		return b.cfg.SleepFunc(ctx, d)
@@ -274,8 +295,8 @@ func (b *Bridge) connectLoop(ctx context.Context) {
 	const initialBackoff = 100 * time.Millisecond
 	const maxBackoff = 5 * time.Second
 	// Long-lived sidecar bridge keeps reconnecting to the local acpd process,
-	// with exponential backoff that only refills on confirmed business progress
-	// and never refills on connect success, node registration, or read-limit errors.
+	// with exponential backoff that only refills when confirmed business progress
+	// occurred AND the connection stayed stably open >= 60s without read-limit errors.
 	backoff := initialBackoff
 
 	for ctx.Err() == nil {
@@ -295,6 +316,7 @@ func (b *Bridge) connectLoop(ctx context.Context) {
 			continue
 		}
 
+		connectedAt := b.now()
 		b.setConnected(endpoint)
 		b.logger.Info("connected to polyglot-acpd backend", "endpoint", endpoint, "nodeId", b.cfg.NodeID)
 
@@ -304,6 +326,7 @@ func (b *Bridge) connectLoop(ctx context.Context) {
 			b.setDisconnected("disconnected")
 			return
 		}
+		stableFor := b.now().Sub(connectedAt)
 
 		if outcome.ReadLimitExceeded {
 			// Local read limit exceeded (UDS or WS SetReadLimit) or peer 1009:
@@ -319,16 +342,19 @@ func (b *Bridge) connectLoop(ctx context.Context) {
 				"backoff", backoff,
 				"err", outcome.Err,
 			)
-		} else if outcome.HadBusinessProgress {
-			// Refill backoff only after confirmed non-lifecycle business traffic.
+		} else if outcome.HadBusinessProgress && stableFor >= b.backoffResetDelay() {
+			// Refill backoff only after confirmed non-auto-resubscribe business progress
+			// AND >= 60s stable connection uptime (matching polyglot_core).
 			backoff = initialBackoff
 			b.setDisconnected("disconnected")
 			b.logger.Warn("lost connection to polyglot-acpd backend; reconnecting", "endpoint", endpoint, "backoff", backoff)
 		} else {
-			b.setDisconnected("disconnected without business progress")
-			b.logger.Warn("lost connection to polyglot-acpd backend without business progress; backing off",
+			b.setDisconnected("disconnected without stable business progress")
+			b.logger.Warn("lost connection to polyglot-acpd backend without stable business progress; backing off",
 				"endpoint", endpoint,
 				"nodeId", b.cfg.NodeID,
+				"hadBusinessProgress", outcome.HadBusinessProgress,
+				"stableFor", stableFor,
 				"backoff", backoff,
 				"err", outcome.Err,
 			)

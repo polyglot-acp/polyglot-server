@@ -299,6 +299,7 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 	connCtx, cancel := context.WithCancel(ctx)
 	peerID := fmt.Sprintf("peer_%d", h.peerSeq.Add(1))
 	peer := newPeer(peerID, device, transport, cancel, h.writeTimeout, h.now())
+	peer.onOutboundOversize = h.handleOutboundOversize
 	if boundNodeID != "" {
 		peer.setBoundNodeID(boundNodeID)
 	}
@@ -439,27 +440,130 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 				}
 			}
 		}
+		confirmedProgress := h.isConfirmedBusinessProgress(peer, env)
 		start := time.Now()
 		_, finishDispatch := h.observer.StartDispatch(connCtx, env.Type, peer.id, firstNonEmpty(env.NodeID, peer.NodeID()))
 		h.dispatch(peer, env)
 		finishDispatch(time.Since(start))
-		if isBusinessProgressEnvelope(env.Type) {
+		if confirmedProgress {
 			hadBusinessProgress = true
 		}
 	}
 }
 
-// isBusinessProgressEnvelope reports whether an inbound protocol envelope
-// represents real business work rather than connection/lifecycle chatter.
-func isBusinessProgressEnvelope(envType string) bool {
-	switch envType {
-	case protocol.TypeNodeRegister,
+// isConfirmedBusinessProgress strictly verifies whether an inbound envelope
+// represents real client-driven business progress (never auto-resubscribe
+// replies, never control/lifecycle chatter, and unknown types default false).
+func (h *Hub) isConfirmedBusinessProgress(peer *Peer, env protocol.Envelope) bool {
+	if peer.isAutoResubscribeReply(env) {
+		return false
+	}
+	corr := strings.TrimSpace(env.CorrelationID)
+	switch env.Type {
+	case protocol.TypeAck:
+		if corr == "" || !h.hasPendingBusinessRequest(peer, corr) {
+			return false
+		}
+		ack, err := protocol.DecodePayload[protocol.AckPayload](env)
+		if err != nil {
+			return false
+		}
+		return ack.OK
+	case protocol.TypeSessionSnapshot:
+		return corr != "" && h.hasPendingSnapshotRequest(peer, corr)
+	case protocol.TypeSessionDelta,
+		protocol.TypeApprovalRequest,
+		protocol.TypeApprovalRequested,
+		protocol.TypeOrchestrationChildCompleted:
+		return true
+	case protocol.TypeError,
+		protocol.TypeNodeRegister,
 		protocol.TypeNodeInventory,
-		protocol.TypeNodeHeartbeat,
-		protocol.TypeError:
+		protocol.TypeNodeHeartbeat:
 		return false
 	default:
+		// Unknown or custom types NEVER refill by default; only a reply
+		// explicitly correlated to a pending client request counts.
+		return corr != "" && h.hasPendingBusinessRequest(peer, corr)
+	}
+}
+
+func (h *Hub) hasPendingBusinessRequest(peer *Peer, corr string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if pending, ok := h.pendingRequests[corr]; ok && (pending.targetPeer == nil || pending.targetPeer == peer) {
 		return true
+	}
+	if w := h.pendingHTTPRPC[corr]; w != nil && (w.targetPeer == nil || w.targetPeer == peer) {
+		return true
+	}
+	if k := h.pendingKnowledge[corr]; k != nil && (k.targetPeer == nil || k.targetPeer == peer) {
+		return true
+	}
+	return false
+}
+
+func (h *Hub) hasPendingSnapshotRequest(peer *Peer, corr string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if pending, ok := h.pendingSnapshots[corr]; ok && (pending.targetPeer == nil || pending.targetPeer == peer) {
+		return true
+	}
+	if w := h.pendingHTTPRPC[corr]; w != nil && (w.targetPeer == nil || w.targetPeer == peer) {
+		return true
+	}
+	return false
+}
+
+func (h *Hub) handleOutboundOversize(targetPeer *Peer, env protocol.Envelope, err error) {
+	corr := firstNonEmpty(strings.TrimSpace(env.CorrelationID), strings.TrimSpace(env.ID))
+	h.logger.Warn("hub dropped oversized outbound frame without closing connection",
+		"peerId", targetPeer.id,
+		"nodeId", firstNonEmpty(env.NodeID, targetPeer.NodeID()),
+		"type", env.Type,
+		"correlationId", corr,
+		"err", err,
+	)
+	if corr == "" {
+		return
+	}
+
+	var requester *Peer
+	var httpWaiter *pendingHTTPRPCWaiter
+
+	h.mu.Lock()
+	if pending, ok := h.pendingRequests[corr]; ok && (pending.targetPeer == nil || pending.targetPeer == targetPeer) {
+		delete(h.pendingRequests, corr)
+		requester = pending.requester
+	}
+	if pending, ok := h.pendingSnapshots[corr]; ok && (pending.targetPeer == nil || pending.targetPeer == targetPeer) {
+		delete(h.pendingSnapshots, corr)
+		if requester == nil {
+			requester = pending.requester
+		}
+	}
+	if k := h.pendingKnowledge[corr]; k != nil && (k.targetPeer == nil || k.targetPeer == targetPeer) {
+		delete(h.pendingKnowledge, corr)
+		if requester == nil {
+			requester = k.requester
+		}
+	}
+	if w := h.pendingHTTPRPC[corr]; w != nil && (w.targetPeer == nil || w.targetPeer == targetPeer) {
+		delete(h.pendingHTTPRPC, corr)
+		httpWaiter = w
+	}
+	h.mu.Unlock()
+
+	errEnv := protocol.NewErrorEnvelope(corr, "payload_too_large", err.Error())
+	errEnv.NodeID = firstNonEmpty(env.NodeID, targetPeer.NodeID())
+	if requester != nil {
+		requester.SendPriority(errEnv)
+	}
+	if httpWaiter != nil {
+		select {
+		case httpWaiter.ch <- errEnv:
+		default:
+		}
 	}
 }
 

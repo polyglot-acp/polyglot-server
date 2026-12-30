@@ -60,6 +60,9 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	willServeFromCache := payload.FromSeq != nil && !nodeUnsubscribed && (cacheStatus == replayUpToDate || cacheStatus == replayDeltas)
 	if !willServeFromCache {
 		delete(h.unsubscribedNodes, key)
+		if nodePeer != nil {
+			nodePeer.clearAutoResubscribeSession(sessionID)
+		}
 		if nodePeer != nil && nodePeer != peer && env.ID != "" {
 			h.pendingRequests[env.ID] = pendingRequest{requester: peer, targetPeer: nodePeer}
 			h.pendingSnapshots[env.ID] = pendingRequest{requester: peer, targetPeer: nodePeer}

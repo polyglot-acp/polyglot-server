@@ -2,7 +2,10 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,8 +24,20 @@ const (
 	defaultWriteTimeout      = 10 * time.Second
 	defaultKeepaliveInterval = 25 * time.Second
 	defaultKeepaliveTimeout  = 10 * time.Second
-	defaultMaxMessageSize    = 16 << 20 // 16 MiB (supports remote image/artifact previews)
+	// DefaultMaxMessageSize is the Hub's hard inbound frame limit (16 MiB).
+	DefaultMaxMessageSize = 16 << 20 // 16 MiB (supports remote image/artifact previews)
+	// DefaultMaxOutboundMessageSize is the Hub's outbound frame ceiling (12 MiB),
+	// strictly below DefaultMaxMessageSize and shared across WS and sidecar transports.
+	DefaultMaxOutboundMessageSize = 12 << 20
+	defaultMaxMessageSize         = DefaultMaxMessageSize
 )
+
+func resolveOutboundMessageLimit(maxMessageBytes int64) int64 {
+	if maxMessageBytes > 0 && maxMessageBytes < DefaultMaxOutboundMessageSize {
+		return maxMessageBytes
+	}
+	return DefaultMaxOutboundMessageSize
+}
 
 // ErrPeerClosed is returned when attempting to enqueue a backpressured transfer
 // frame onto a peer connection that has already closed.
@@ -49,12 +64,16 @@ type FrameTransport interface {
 }
 
 type wsTransport struct {
-	ws *websocket.Conn
+	ws               *websocket.Conn
+	maxOutboundBytes int64
 }
 
 func newWSTransport(ws *websocket.Conn, maxMessageBytes int64) *wsTransport {
 	ws.SetReadLimit(maxMessageBytes)
-	return &wsTransport{ws: ws}
+	return &wsTransport{
+		ws:               ws,
+		maxOutboundBytes: resolveOutboundMessageLimit(maxMessageBytes),
+	}
 }
 
 func (t *wsTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, error) {
@@ -64,7 +83,14 @@ func (t *wsTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, erro
 }
 
 func (t *wsTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
-	return wsjson.Write(ctx, t.ws, env)
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("encode hub WS envelope: %w", err)
+	}
+	if t.maxOutboundBytes > 0 && int64(len(payload)) > t.maxOutboundBytes {
+		return fmt.Errorf("%w: outbound WS %s frame (%d bytes) exceeds limit (%d bytes)", ErrMessageTooLarge, env.Type, len(payload), t.maxOutboundBytes)
+	}
+	return t.ws.Write(ctx, websocket.MessageText, payload)
 }
 
 func (t *wsTransport) Ping(ctx context.Context) error {
@@ -102,10 +128,13 @@ type Peer struct {
 	writeTimeout         time.Duration
 	lastActivityUnixNano atomic.Int64
 	autoResubUnixNano    atomic.Int64
+	onOutboundOversize   func(peer *Peer, env protocol.Envelope, err error)
 
-	mu          sync.RWMutex
-	nodeID      string
-	boundNodeID string
+	mu                sync.RWMutex
+	nodeID            string
+	boundNodeID       string
+	autoResubCorrIDs  map[string]struct{}
+	autoResubSessions map[string]struct{}
 }
 
 func newPeer(id string, device auth.DeviceRecord, transport FrameTransport, cancel context.CancelFunc, writeTimeout time.Duration, now time.Time) *Peer {
@@ -420,8 +449,63 @@ func (p *Peer) writeFrame(ctx context.Context, env protocol.Envelope) bool {
 	defer cancel()
 
 	if err := p.transport.WriteEnvelope(wctx, env); err != nil {
+		if errors.Is(err, ErrMessageTooLarge) {
+			if p.onOutboundOversize != nil {
+				p.onOutboundOversize(p, env, err)
+			}
+			return true
+		}
 		p.Close()
 		return false
 	}
 	return true
+}
+
+func (p *Peer) recordAutoResubscribe(corrID, sessionID string) {
+	p.mu.Lock()
+	if corrID != "" {
+		if p.autoResubCorrIDs == nil {
+			p.autoResubCorrIDs = make(map[string]struct{})
+		}
+		p.autoResubCorrIDs[corrID] = struct{}{}
+	}
+	if sessionID != "" {
+		if p.autoResubSessions == nil {
+			p.autoResubSessions = make(map[string]struct{})
+		}
+		p.autoResubSessions[sessionID] = struct{}{}
+	}
+	p.mu.Unlock()
+}
+
+func (p *Peer) clearAutoResubscribeSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.autoResubSessions, sessionID)
+	p.mu.Unlock()
+}
+
+func (p *Peer) isAutoResubscribeReply(env protocol.Envelope) bool {
+	corr := strings.TrimSpace(env.CorrelationID)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if corr != "" {
+		if _, ok := p.autoResubCorrIDs[corr]; ok {
+			return true
+		}
+	}
+	if env.Type == protocol.TypeSessionSnapshot && corr == "" && len(p.autoResubSessions) > 0 {
+		if snap, err := protocol.DecodePayload[protocol.SessionSnapshotPayload](env); err == nil {
+			sid := strings.TrimSpace(snap.Header.ID)
+			if sid == "" {
+				sid = strings.TrimSpace(snap.SessionID)
+			}
+			if _, ok := p.autoResubSessions[sid]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }

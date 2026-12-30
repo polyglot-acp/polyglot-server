@@ -174,6 +174,7 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 		})
 		if err == nil {
 			resubEnv.NodeID = nodeID
+			peer.recordAutoResubscribe(resubEnv.ID, sessionID)
 			peer.SendPriority(resubEnv)
 		}
 	}

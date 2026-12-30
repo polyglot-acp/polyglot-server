@@ -20,10 +20,10 @@ import (
 )
 
 const (
-	defaultMaxFrameBytes = 16 << 20 // 16 MiB matching hub defaultMaxMessageSize
+	defaultMaxFrameBytes = hub.DefaultMaxMessageSize // 16 MiB aligned with internal/hub/conn.go
 	// DefaultMaxOutboundFrameBytes caps outbound sidecar frames strictly below
-	// the 16 MiB inbound limit so the Hub never emits an oversized wire frame.
-	DefaultMaxOutboundFrameBytes = 12 << 20
+	// the 16 MiB inbound limit, aligned with hub.DefaultMaxOutboundMessageSize.
+	DefaultMaxOutboundFrameBytes = hub.DefaultMaxOutboundMessageSize
 )
 
 func resolveOutboundLimit(maxMessageBytes int64) int64 {
