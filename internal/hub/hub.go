@@ -736,6 +736,14 @@ func (h *Hub) dispatch(peer *Peer, env protocol.Envelope) {
 		h.handleSessionUnsubscribe(peer, env)
 	case protocol.TypeSessionEntriesPage:
 		h.handleSessionEntriesPage(peer, env)
+	case protocol.TypeSessionEntryDetailGet:
+		h.handleSessionEntryDetailGet(peer, env)
+	case protocol.TypeSessionDiffsRead:
+		h.handleSessionDiffsRead(peer, env)
+	case protocol.TypeSessionEntriesPageResult,
+		protocol.TypeSessionEntryDetailResult,
+		protocol.TypeSessionDiffsResult:
+		_ = h.tryRoutePendingCorrelatedReply(peer, env)
 	case protocol.TypeSessionDelta:
 		h.handleSessionDelta(peer, env)
 	case protocol.TypeSessionSnapshot:

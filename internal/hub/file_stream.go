@@ -153,23 +153,81 @@ func (h *Hub) ServeNodeFileRawDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nodeID := strings.TrimSpace(r.PathValue("nodeId"))
-	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	if nodeID == "" || rawPath == "" {
+	q := r.URL.Query()
+	rawPath := strings.TrimSpace(q.Get("path"))
+	rawWorkspacePath := strings.TrimSpace(q.Get("workspacePath"))
+	rawSessionID := strings.TrimSpace(q.Get("sessionId"))
+	rawEntryID := strings.TrimSpace(q.Get("entryId"))
+	rawTraceEntryID := strings.TrimSpace(q.Get("traceEntryId"))
+	rawAssetID := strings.TrimSpace(q.Get("assetId"))
+
+	if nodeID == "" {
 		writeHubJSON(w, http.StatusBadRequest, map[string]any{
 			"ok":    false,
 			"code":  "invalid_payload",
-			"error": "nodeId path parameter and path query parameter are required",
+			"error": "nodeId path parameter is required",
 		})
 		return
 	}
 
-	var workspacePath *string
-	if ws := strings.TrimSpace(r.URL.Query().Get("workspacePath")); ws != "" {
-		workspacePath = &ws
+	hasPathParams := rawPath != "" || rawWorkspacePath != ""
+	hasEntryAssetParams := rawSessionID != "" || rawEntryID != "" || rawTraceEntryID != "" || rawAssetID != ""
+	if hasPathParams && hasEntryAssetParams {
+		writeHubJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"code":  "invalid_payload",
+			"error": "path and entry asset query parameters are mutually exclusive",
+		})
+		return
+	}
+
+	var (
+		workspacePath *string
+		streamSource  *protocol.NodeFileStreamSource
+		legacyPath    string
+	)
+	if hasEntryAssetParams {
+		if rawSessionID == "" || rawEntryID == "" || rawAssetID == "" {
+			writeHubJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"code":  "invalid_payload",
+				"error": "entry asset stream requires sessionId, entryId, and assetId query parameters",
+			})
+			return
+		}
+		var traceEntryID *string
+		if rawTraceEntryID != "" {
+			traceEntryID = &rawTraceEntryID
+		}
+		streamSource = &protocol.NodeFileStreamSource{
+			Kind:         protocol.FileStreamSourceKindEntryAsset,
+			SessionID:    rawSessionID,
+			EntryID:      rawEntryID,
+			TraceEntryID: traceEntryID,
+			AssetID:      rawAssetID,
+		}
+	} else {
+		if rawPath == "" {
+			writeHubJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"code":  "invalid_payload",
+				"error": "nodeId path parameter and either path or (sessionId, entryId, assetId) query parameters are required",
+			})
+			return
+		}
+		if rawWorkspacePath != "" {
+			workspacePath = &rawWorkspacePath
+		}
+		legacyPath = rawPath
+		streamSource = &protocol.NodeFileStreamSource{
+			Kind:          protocol.FileStreamSourceKindPath,
+			Path:          rawPath,
+			WorkspacePath: workspacePath,
+		}
 	}
 
 	var maxWidth *int
-	if rawMaxW := strings.TrimSpace(r.URL.Query().Get("maxWidth")); rawMaxW != "" {
+	if rawMaxW := strings.TrimSpace(q.Get("maxWidth")); rawMaxW != "" {
 		parsed, err := strconv.Atoi(rawMaxW)
 		if err != nil || parsed <= 0 {
 			writeHubJSON(w, http.StatusBadRequest, map[string]any{
@@ -244,7 +302,8 @@ func (h *Hub) ServeNodeFileRawDownload(w http.ResponseWriter, r *http.Request) {
 	pullEnv, err := protocol.NewEnvelope(protocol.TypeNodeFileStreamPull, protocol.NodeFileStreamPullPayload{
 		NodeID:        nodeID,
 		StreamID:      streamID,
-		Path:          rawPath,
+		Source:        streamSource,
+		Path:          legacyPath,
 		WorkspacePath: workspacePath,
 		MaxWidth:      maxWidth,
 		IfNoneMatch:   ifNoneMatch,
@@ -541,9 +600,9 @@ func mapFileStreamErrorStatus(code string, explicitStatus int) int {
 		return explicitStatus
 	}
 	switch code {
-	case "file_not_found", "not_found":
+	case "file_not_found", "not_found", "asset_not_found", "entry_not_found", "session_not_found":
 		return http.StatusNotFound
-	case "file_too_large":
+	case "file_too_large", "asset_too_large":
 		return http.StatusRequestEntityTooLarge
 	case "forbidden", "path_outside_workspace":
 		return http.StatusForbidden

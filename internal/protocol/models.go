@@ -246,9 +246,13 @@ type TranscriptEntry struct {
 	Detached           bool                      `json:"detached,omitempty"`
 	DetachedAtEpoch    *int64                    `json:"detachedAtEpoch,omitempty"`
 	SummaryOfBranchID  *string                   `json:"summaryOfBranchId,omitempty"`
-	LandedBy           string                    `json:"landedBy,omitempty"`
-	MergeGroupID       string                    `json:"mergeGroupId,omitempty"`
-	LandedTrace        []TranscriptEntry         `json:"landedTrace,omitempty"`
+	LandedBy                string              `json:"landedBy,omitempty"`
+	MergeGroupID            string              `json:"mergeGroupId,omitempty"`
+	LandedTrace             []TranscriptEntry   `json:"landedTrace,omitempty"`
+	Details                 []DetailPartSummary `json:"details,omitempty"`
+	DetailTag               string              `json:"detailTag,omitempty"`
+	ArchiveIncomplete       bool                `json:"archiveIncomplete,omitempty"`
+	ArchiveIncompleteReason string              `json:"archiveIncompleteReason,omitempty"`
 }
 
 // MarshalJSON preserves the schema-required `"text": ""` field for text-bearing entry
@@ -369,32 +373,44 @@ type PermissionOption struct {
 }
 
 // PendingPermissionPayload mirrors PendingPermissionPayload in hub-protocol-v1.schema.json.
+// Preserves both legacy full `toolCall` payloads (Wave 1) and ADR 0007 paginated inline detail fields.
 type PendingPermissionPayload struct {
-	ToolCallID     *string            `json:"toolCallId,omitempty"`
-	ToolName       *string            `json:"toolName,omitempty"`
-	Title          *string            `json:"title,omitempty"`
-	Kind           *string            `json:"kind,omitempty"`
-	CommandPreview *string            `json:"commandPreview,omitempty"`
-	ToolCall       map[string]any     `json:"toolCall"`
-	Options        []PermissionOption `json:"options"`
+	ToolCallID       *string            `json:"toolCallId,omitempty"`
+	ToolName         *string            `json:"toolName,omitempty"`
+	Title            *string            `json:"title,omitempty"`
+	Kind             *string            `json:"kind,omitempty"`
+	CommandPreview   *string            `json:"commandPreview,omitempty"`
+	ToolCall         map[string]any     `json:"toolCall,omitempty"`
+	Options          []PermissionOption `json:"options"`
+	ChangedFiles     json.RawMessage    `json:"changedFiles,omitempty"`
+	Details          json.RawMessage    `json:"details,omitempty"`
+	InlineDetail     json.RawMessage    `json:"inlineDetail,omitempty"`
+	HasMoreDetail    *bool              `json:"hasMoreDetail,omitempty"`
+	NextDetailCursor json.RawMessage    `json:"nextDetailCursor,omitempty"`
+	TotalDetailBytes *int64             `json:"totalDetailBytes,omitempty"`
 }
 
 // PendingCrossSessionDispatch mirrors PendingCrossSessionDispatch in hub-protocol-v1.schema.json and polyglot-client.
+// Preserves both legacy and ADR 0007 paginated prompt slice fields.
 type PendingCrossSessionDispatch struct {
-	ID                  string     `json:"id"`
-	CallerSessionID     *string    `json:"callerSessionId,omitempty"`
-	CallerSessionTitle  *string    `json:"callerSessionTitle,omitempty"`
-	TargetSessionID     *string    `json:"targetSessionId,omitempty"`
-	TargetSessionTitle  string     `json:"targetSessionTitle"`
-	TargetWorkspacePath *string    `json:"targetWorkspacePath,omitempty"`
-	TargetProjectName   *string    `json:"targetProjectName,omitempty"`
-	Prompt              string     `json:"prompt"`
-	DelegationChain     []string   `json:"delegationChain"`
-	DelegationDepth     int        `json:"delegationDepth"`
-	MaxDelegationDepth  int        `json:"maxDelegationDepth"`
-	IsSameProject       bool       `json:"isSameProject"`
-	WillCreateSession   bool       `json:"willCreateSession"`
-	CreatedAt           *time.Time `json:"createdAt,omitempty"`
+	ID                  string          `json:"id"`
+	CallerSessionID     *string         `json:"callerSessionId,omitempty"`
+	CallerSessionTitle  *string         `json:"callerSessionTitle,omitempty"`
+	TargetSessionID     *string         `json:"targetSessionId,omitempty"`
+	TargetSessionTitle  string          `json:"targetSessionTitle"`
+	TargetWorkspacePath *string         `json:"targetWorkspacePath,omitempty"`
+	TargetProjectName   *string         `json:"targetProjectName,omitempty"`
+	Prompt              string          `json:"prompt"`
+	PromptSlice         json.RawMessage `json:"promptSlice,omitempty"`
+	DelegationChain     []string        `json:"delegationChain"`
+	DelegationDepth     int             `json:"delegationDepth"`
+	MaxDelegationDepth  int             `json:"maxDelegationDepth"`
+	IsSameProject       bool            `json:"isSameProject"`
+	WillCreateSession   bool            `json:"willCreateSession"`
+	HasMoreDetail       *bool           `json:"hasMoreDetail,omitempty"`
+	NextDetailCursor    json.RawMessage `json:"nextDetailCursor,omitempty"`
+	TotalDetailBytes    *int64          `json:"totalDetailBytes,omitempty"`
+	CreatedAt           *time.Time      `json:"createdAt,omitempty"`
 }
 
 // NodeCapabilities mirrors NodeCapabilities in hub-protocol-v1.schema.json.
