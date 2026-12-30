@@ -3,13 +3,20 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
+
+// ErrWorkerDisconnected is returned by internal Hub RPC helpers when the target
+// node is offline or disconnects while an RPC or snapshot fetch is in flight.
+var ErrWorkerDisconnected = errors.New("worker node disconnected")
 
 // boundProbeTracker tracks exact envelope IDs of internal liveness probes sent by
 // Hub to server-dialed bound workers so only Hub's own probe replies are consumed,
@@ -241,6 +248,25 @@ func (h *Hub) FetchSessionSnapshot(
 	nodeID string,
 	sessionID string,
 ) ([]protocol.TranscriptEntry, error) {
+	raw, err := h.FetchSessionSnapshotRaw(ctx, nodeID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	var snap protocol.SessionSnapshotPayload
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, fmt.Errorf("decode session.snapshot payload: %w", err)
+	}
+	return snap.Entries, nil
+}
+
+// FetchSessionSnapshotRaw requests the raw JSON `session.snapshot` payload for
+// (nodeID, sessionID) over Hub Protocol v1 (`session.subscribe` -> `session.snapshot`).
+// Callers may inspect either ADR 0007 catalog fields or legacy inline entries verbatim.
+func (h *Hub) FetchSessionSnapshotRaw(
+	ctx context.Context,
+	nodeID string,
+	sessionID string,
+) (json.RawMessage, error) {
 	nodeID = strings.TrimSpace(nodeID)
 	sessionID = strings.TrimSpace(sessionID)
 	if nodeID == "" || sessionID == "" {
@@ -268,7 +294,7 @@ func (h *Hub) FetchSessionSnapshot(
 	entry, ok := h.nodes[nodeID]
 	if !ok || entry == nil || entry.peer == nil {
 		h.mu.Unlock()
-		return nil, fmt.Errorf("node %q is offline", nodeID)
+		return nil, fmt.Errorf("%w: node %q is offline", ErrWorkerDisconnected, nodeID)
 	}
 	nodePeer := entry.peer
 	errWaiter.targetPeer = nodePeer
@@ -316,24 +342,23 @@ func (h *Hub) FetchSessionSnapshot(
 	}()
 
 	if !nodePeer.SendPriority(subEnv) {
-		return nil, fmt.Errorf("node %q send queue closed", nodeID)
+		return nil, fmt.Errorf("%w: node %q send queue closed", ErrWorkerDisconnected, nodeID)
 	}
 
 	select {
 	case env, open := <-snapCh:
 		if !open {
-			return nil, fmt.Errorf("node %q disconnected while awaiting session.snapshot", nodeID)
+			return nil, fmt.Errorf("%w: node %q disconnected while awaiting session.snapshot", ErrWorkerDisconnected, nodeID)
 		}
-		snap, err := protocol.DecodePayload[protocol.SessionSnapshotPayload](env)
-		if err != nil {
-			return nil, fmt.Errorf("decode session.snapshot payload: %w", err)
-		}
-		return snap.Entries, nil
+		return env.Payload, nil
 
 	case errEnv := <-errWaiter.ch:
 		if errEnv.Type == protocol.TypeError {
 			var p protocol.ErrorPayload
 			if err := json.Unmarshal(errEnv.Payload, &p); err == nil && p.Message != "" {
+				if p.Code == "node_offline" {
+					return nil, fmt.Errorf("%w: %s", ErrWorkerDisconnected, p.Message)
+				}
 				return nil, fmt.Errorf("node error (%s): %s", p.Code, p.Message)
 			}
 			return nil, fmt.Errorf("node returned error for session.subscribe")
@@ -343,4 +368,213 @@ func (h *Hub) FetchSessionSnapshot(
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func (h *Hub) sendInternalNodeRPC(
+	ctx context.Context,
+	nodeID string,
+	reqType string,
+	payload any,
+	expectedReplyType string,
+) (protocol.Envelope, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return protocol.Envelope{}, fmt.Errorf("%s requires nodeId", reqType)
+	}
+	reqEnv, err := protocol.NewEnvelope(reqType, payload)
+	if err != nil {
+		return protocol.Envelope{}, err
+	}
+	reqEnv.NodeID = nodeID
+
+	waiter := &pendingHTTPRPCWaiter{
+		nodeID: nodeID,
+		ch:     make(chan protocol.Envelope, 1),
+	}
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry == nil || entry.peer == nil {
+		h.mu.Unlock()
+		return protocol.Envelope{}, fmt.Errorf("%w: node %q is offline", ErrWorkerDisconnected, nodeID)
+	}
+	nodePeer := entry.peer
+	waiter.targetPeer = nodePeer
+	h.pendingHTTPRPC[reqEnv.ID] = waiter
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		if cur, exists := h.pendingHTTPRPC[reqEnv.ID]; exists && cur == waiter {
+			delete(h.pendingHTTPRPC, reqEnv.ID)
+		}
+		h.mu.Unlock()
+	}()
+
+	if !nodePeer.SendPriority(reqEnv) {
+		return protocol.Envelope{}, fmt.Errorf("%w: node %q send queue closed", ErrWorkerDisconnected, nodeID)
+	}
+
+	select {
+	case reply := <-waiter.ch:
+		if reply.Type == protocol.TypeError {
+			var p protocol.ErrorPayload
+			if err := json.Unmarshal(reply.Payload, &p); err == nil && p.Message != "" {
+				if p.Code == "node_offline" {
+					return protocol.Envelope{}, fmt.Errorf("%w: %s", ErrWorkerDisconnected, p.Message)
+				}
+				return protocol.Envelope{}, fmt.Errorf("node error (%s): %s", p.Code, p.Message)
+			}
+			return protocol.Envelope{}, fmt.Errorf("node returned error for %s", reqType)
+		}
+		if expectedReplyType != "" && reply.Type != expectedReplyType {
+			return protocol.Envelope{}, fmt.Errorf("unexpected response %q for %s (want %q)", reply.Type, reqType, expectedReplyType)
+		}
+		return reply, nil
+
+	case <-ctx.Done():
+		return protocol.Envelope{}, ctx.Err()
+	}
+}
+
+// FetchSessionEntriesPage issues a single correlated `session.entries.page` RPC to nodeID
+// and decodes its `session.entries.page.result` reply (`ADR 0007 §4.8`).
+func (h *Hub) FetchSessionEntriesPage(
+	ctx context.Context,
+	nodeID string,
+	req protocol.SessionEntriesPagePayload,
+) (protocol.SessionEntriesPageResultPayload, error) {
+	req.NodeID = strings.TrimSpace(nodeID)
+	reply, err := h.sendInternalNodeRPC(ctx, nodeID, protocol.TypeSessionEntriesPage, req, protocol.TypeSessionEntriesPageResult)
+	if err != nil {
+		return protocol.SessionEntriesPageResultPayload{}, err
+	}
+	return protocol.DecodePayload[protocol.SessionEntriesPageResultPayload](reply)
+}
+
+// FetchSessionEntryDetail issues a single correlated `session.entry.detail.get` RPC to nodeID
+// and decodes its `session.entry.detail.result` reply (`ADR 0007 §4.8`).
+func (h *Hub) FetchSessionEntryDetail(
+	ctx context.Context,
+	nodeID string,
+	req protocol.SessionEntryDetailGetPayload,
+) (protocol.SessionEntryDetailResultPayload, error) {
+	req.NodeID = strings.TrimSpace(nodeID)
+	reply, err := h.sendInternalNodeRPC(ctx, nodeID, protocol.TypeSessionEntryDetailGet, req, protocol.TypeSessionEntryDetailResult)
+	if err != nil {
+		return protocol.SessionEntryDetailResultPayload{}, err
+	}
+	return protocol.DecodePayload[protocol.SessionEntryDetailResultPayload](reply)
+}
+
+// StreamEntryAsset pulls a bounded binary `entry_asset` directly from nodeID over
+// `node.file.stream.pull` + `PUT /v1/nodes/{nodeId}/file-streams/{streamId}` (`ADR 0007 §4.8`).
+// Returns an error if the asset exceeds maxBytes or cannot be streamed before ctx expires.
+func (h *Hub) StreamEntryAsset(
+	ctx context.Context,
+	nodeID string,
+	source protocol.EntryAssetSource,
+	maxBytes int64,
+) (string, []byte, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" || strings.TrimSpace(source.SessionID) == "" || strings.TrimSpace(source.EntryID) == "" || strings.TrimSpace(source.AssetID) == "" {
+		return "", nil, fmt.Errorf("invalid entry_asset source")
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxFileStreamBytes
+	}
+
+	streamID := newFileStreamID()
+	pr, pw := io.Pipe()
+
+	h.mu.Lock()
+	entry, ok := h.nodes[nodeID]
+	if !ok || entry == nil || entry.peer == nil {
+		h.mu.Unlock()
+		_ = pr.Close()
+		_ = pw.Close()
+		return "", nil, fmt.Errorf("%w: node %q is offline", ErrWorkerDisconnected, nodeID)
+	}
+	userKey := strings.TrimSpace(entry.peer.device.UserID)
+	stream := &pendingFileStream{
+		streamID:   streamID,
+		nodeID:     nodeID,
+		userKey:    userKey,
+		nodeDevice: entry.peer.device,
+		pipeReader: pr,
+		pipeWriter: pw,
+		readyCh:    make(chan fileStreamHandshake, 1),
+		doneCh:     make(chan struct{}),
+	}
+	h.fileStreams[streamID] = stream
+	h.userActiveFileStreams[userKey]++
+	nodePeer := entry.peer
+	h.mu.Unlock()
+
+	defer h.releaseFileStream(stream)
+
+	pullEnv, err := protocol.NewEnvelope(protocol.TypeNodeFileStreamPull, protocol.NodeFileStreamPullPayload{
+		NodeID:   nodeID,
+		StreamID: streamID,
+		Source: &protocol.NodeFileStreamSource{
+			Kind:         protocol.FileStreamSourceKindEntryAsset,
+			SessionID:    source.SessionID,
+			EntryID:      source.EntryID,
+			TraceEntryID: source.TraceEntryID,
+			AssetID:      source.AssetID,
+		},
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	pullEnv.NodeID = nodeID
+	if !nodePeer.SendPriority(pullEnv) {
+		return "", nil, fmt.Errorf("%w: node %q send queue closed", ErrWorkerDisconnected, nodeID)
+	}
+
+	handshakeTimeout := h.fileStreamHandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = DefaultFileStreamHandshakeTimeout
+	}
+	timer := time.NewTimer(handshakeTimeout)
+	defer timer.Stop()
+
+	var hs fileStreamHandshake
+	select {
+	case hs = <-stream.readyCh:
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	case <-timer.C:
+		return "", nil, fmt.Errorf("entry_asset stream handshake timed out")
+	}
+
+	if hs.errStatus != 0 {
+		if hs.errCode == "node_offline" || hs.errStatus == http.StatusServiceUnavailable {
+			return "", nil, fmt.Errorf("%w: %s", ErrWorkerDisconnected, hs.errMsg)
+		}
+		return "", nil, fmt.Errorf("entry_asset stream error (%s): %s", hs.errCode, hs.errMsg)
+	}
+
+	copyDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = pr.CloseWithError(ctx.Err())
+		case <-copyDone:
+		}
+	}()
+
+	data, readErr := io.ReadAll(io.LimitReader(pr, maxBytes+1))
+	close(copyDone)
+	if readErr != nil {
+		return "", nil, readErr
+	}
+	if int64(len(data)) > maxBytes {
+		return "", nil, errFileStreamTooLarge
+	}
+	ct := strings.TrimSpace(hs.contentType)
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	return ct, data, nil
 }

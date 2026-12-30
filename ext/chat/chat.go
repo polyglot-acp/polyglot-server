@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -242,6 +241,7 @@ type Manager struct {
 	workers        WorkerRunner
 	hub            *hub.Hub
 	hooks          *hub.HookPipeline
+	archiveLimits  ArchiveLimits
 	maxTranscript  int
 	now            func() time.Time
 
@@ -277,6 +277,7 @@ func NewManager(deps Deps) (*Manager, error) {
 		workers:        deps.Workers,
 		hub:            deps.Hub,
 		hooks:          deps.Hooks,
+		archiveLimits:  resolveArchiveLimits(deps.ArchiveLimits),
 		maxTranscript:  DefaultMaxTranscriptMessages,
 		now:            nowFn,
 		sessions:       hydrated,
@@ -1110,42 +1111,8 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 	return updated, nil
 }
 
-// fetchWorkerEntriesBeforeStop fetches the canonical transcript snapshot from an online
-// cloud worker node prior to teardown or re-hydration. Errors are logged and recorded on
-// the active span without blocking worker teardown.
-func (m *Manager) fetchWorkerEntriesBeforeStop(
-	ctx context.Context,
-	nodeID string,
-	sessionID string,
-) ([]protocol.TranscriptEntry, bool) {
-	ctx, span := otel.Tracer("polyglot-server/chat").Start(ctx, "chat.pull_worker_entries")
-	defer span.End()
-	span.SetAttributes(
-		attribute.String("hub.node_id", nodeID),
-		attribute.String("chat.session_id", sessionID),
-	)
-
-	if m.hub == nil || strings.TrimSpace(nodeID) == "" {
-		return nil, false
-	}
-
-	syncCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-
-	remoteEntries, err := m.hub.FetchSessionSnapshot(syncCtx, nodeID, sessionID)
-	if err != nil {
-		span.SetAttributes(attribute.String("chat.worker_sync_error", err.Error()))
-		slog.Warn(
-			"failed to pull worker transcript snapshot before track switch; proceeding with teardown",
-			"nodeId", nodeID,
-			"sessionId", sessionID,
-			"err", err,
-		)
-		return nil, false
-	}
-	span.SetAttributes(attribute.Int("chat.worker_remote_entries", len(remoteEntries)))
-	return remoteEntries, true
-}
+// fetchWorkerEntriesBeforeStop is implemented in archive.go (ADR 0007 §4.8 bounded
+// catalog + detail drain with transitional pre-S2 legacy full-entry verbatim persistence).
 
 // persistSyncedWorkerEntries deduplicates active mainline entries under m.mu against live
 // session state, clears transient streaming flags, persists them to SQLite, and immediately
