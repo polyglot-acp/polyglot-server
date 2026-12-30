@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -82,8 +83,21 @@ func (t *wsTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, erro
 	return env, err
 }
 
+// MarshalEnvelopeNoEscapeHTML encodes a protocol Envelope as compact UTF-8 JSON
+// without HTML escaping (<, >, &), preventing 3x size bloat on HTML/code-heavy
+// snapshots and deltas when enforcing DefaultMaxOutboundMessageSize.
+func MarshalEnvelopeNoEscapeHTML(env protocol.Envelope) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(env); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 func (t *wsTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
-	payload, err := json.Marshal(env)
+	payload, err := MarshalEnvelopeNoEscapeHTML(env)
 	if err != nil {
 		return fmt.Errorf("encode hub WS envelope: %w", err)
 	}

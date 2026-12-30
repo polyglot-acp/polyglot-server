@@ -95,7 +95,7 @@ func (t *udsTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, err
 }
 
 func (t *udsTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
-	payload, err := json.Marshal(env)
+	payload, err := hub.MarshalEnvelopeNoEscapeHTML(env)
 	if err != nil {
 		return fmt.Errorf("encode acpd UDS envelope: %w", err)
 	}
@@ -171,7 +171,7 @@ func (t *wsClientTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope
 }
 
 func (t *wsClientTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
-	payload, err := json.Marshal(env)
+	payload, err := hub.MarshalEnvelopeNoEscapeHTML(env)
 	if err != nil {
 		return fmt.Errorf("encode acpd WS envelope: %w", err)
 	}

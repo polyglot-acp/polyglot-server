@@ -327,3 +327,120 @@ func TestOversizeCircuitBreakerRecoversOnExplicitSubscribeAndStableUptime(t *tes
 		t.Fatalf("expected auto-resubscribe to resume after stable uptime")
 	}
 }
+
+func TestHubSnapshotWith9MiBHTMLTagsDeliveredIntactWithoutEscapeBloat(t *testing.T) {
+	th := newTestHarness(t)
+
+	_, nodeWS := th.pairAndDial("Desktop HTML", auth.RoleDual)
+	_, clientWS := th.pairAndDial("Mobile HTML", auth.RoleClient)
+	nodeWS.SetReadLimit(hub.DefaultMaxMessageSize)
+	clientWS.SetReadLimit(hub.DefaultMaxMessageSize)
+
+	sessions := []protocol.SessionSummary{
+		{ID: "sess-html-9m", Title: "HTML 9MiB", WorkspacePath: "/repo", AgentID: "agy", Status: "idle"},
+	}
+	registerNode(t, nodeWS, "node-html", "Desktop HTML", sessions)
+
+	subEnv, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+		NodeID:    "node-html",
+		SessionID: "sess-html-9m",
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope(subscribe) error = %v", err)
+	}
+	writeEnvelope(t, clientWS, subEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeAck)
+	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+	// Build a ~9 MiB snapshot packed with <div> tags. With Go's default
+	// json.Marshal HTML escaping, each "<div>" (5 bytes) expands to
+	// "\u003cdiv\u003e" (15 bytes), bloating 9 MiB -> ~27 MiB (> 12 MiB cap).
+	const htmlUnit = "<div>"
+	const targetBytes = 9 << 20
+	htmlText := strings.Repeat(htmlUnit, targetBytes/len(htmlUnit))
+
+	snapPayloadMap := map[string]any{
+		"header": map[string]any{
+			"id":            "sess-html-9m",
+			"nodeId":        "node-html",
+			"title":         "HTML 9MiB",
+			"workspacePath": "/repo",
+			"agentId":       "agy",
+			"status":        "idle",
+		},
+		"sessionId": "sess-html-9m",
+		"seq":       1,
+		"entries": []map[string]any{
+			{
+				"id":        "entry-html-1",
+				"kind":      "assistant_message",
+				"timestamp": "2026-12-30T00:00:00Z",
+				"text":      htmlText,
+			},
+		},
+	}
+	var payloadBuf bytes.Buffer
+	payloadEnc := json.NewEncoder(&payloadBuf)
+	payloadEnc.SetEscapeHTML(false)
+	if err := payloadEnc.Encode(snapPayloadMap); err != nil {
+		t.Fatalf("encode snapshot payload: %v", err)
+	}
+	rawPayload := json.RawMessage(bytes.TrimSuffix(payloadBuf.Bytes(), []byte("\n")))
+
+	snapEnv := protocol.Envelope{
+		Version:   protocol.ProtocolVersion,
+		ID:        "snap_html_9m",
+		Type:      protocol.TypeSessionSnapshot,
+		NodeID:    "node-html",
+		Timestamp: time.Now().UTC(),
+		Payload:   rawPayload,
+	}
+	var frameBuf bytes.Buffer
+	frameEnc := json.NewEncoder(&frameBuf)
+	frameEnc.SetEscapeHTML(false)
+	if err := frameEnc.Encode(snapEnv); err != nil {
+		t.Fatalf("encode snapshot frame: %v", err)
+	}
+	frameBytes := bytes.TrimSuffix(frameBuf.Bytes(), []byte("\n"))
+	if len(frameBytes) < (8<<20) || len(frameBytes) > (10<<20) {
+		t.Fatalf("unexpected test snapshot frame size: %d bytes", len(frameBytes))
+	}
+
+	writeCtx, writeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer writeCancel()
+	if err := nodeWS.Write(writeCtx, websocket.MessageText, frameBytes); err != nil {
+		t.Fatalf("node write 9 MiB HTML snapshot error = %v", err)
+	}
+
+	// Subscriber MUST receive the full session.snapshot intact (never dropped as payload_too_large).
+	readCtx, readCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer readCancel()
+	for {
+		var got protocol.Envelope
+		if err := wsjson.Read(readCtx, clientWS, &got); err != nil {
+			t.Fatalf("subscriber failed to receive 9 MiB HTML snapshot: %v", err)
+		}
+		if got.Type == protocol.TypeError {
+			t.Fatalf("subscriber unexpectedly received error instead of snapshot: %s", string(got.Payload))
+		}
+		if got.Type != protocol.TypeSessionSnapshot {
+			continue
+		}
+		var parsed struct {
+			Entries []struct {
+				Text string `json:"text"`
+			} `json:"entries"`
+		}
+		if err := json.Unmarshal(got.Payload, &parsed); err != nil {
+			t.Fatalf("unmarshal received snapshot: %v", err)
+		}
+		if len(parsed.Entries) != 1 || parsed.Entries[0].Text != htmlText {
+			gotLen := 0
+			if len(parsed.Entries) > 0 {
+				gotLen = len(parsed.Entries[0].Text)
+			}
+			t.Fatalf("received snapshot text mismatch: entries=%d gotLen=%d wantLen=%d", len(parsed.Entries), gotLen, len(htmlText))
+		}
+		return
+	}
+}
