@@ -1,8 +1,12 @@
 package chat
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -13,6 +17,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"github.com/polyglot-acp/polyglot-server/ext/chat/direct"
+	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/db"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
@@ -362,6 +367,7 @@ func TestWorkerArchivalCompleteCatalogAndDetailDrain(t *testing.T) {
 							Kind:           protocol.DetailKindToolOutput,
 							PartIndex:      2,
 							PartGeneration: "g-out-text",
+							Origin:         protocol.ToolOutputOriginContentText,
 							Encoding:       "text",
 							Data:           "content text block",
 							Slice:          json.RawMessage(`{"offsetBytes":0,"lengthBytes":18,"totalBytes":18,"isComplete":true}`),
@@ -370,6 +376,7 @@ func TestWorkerArchivalCompleteCatalogAndDetailDrain(t *testing.T) {
 							Kind:           protocol.DetailKindToolOutput,
 							PartIndex:      3,
 							PartGeneration: "g-out-raw",
+							Origin:         protocol.ToolOutputOriginRawOutput,
 							Encoding:       "json",
 							Data:           `{"applied":true}`,
 							Slice:          json.RawMessage(`{"offsetBytes":0,"lengthBytes":16,"totalBytes":16,"isComplete":true}`),
@@ -501,6 +508,7 @@ func TestWorkerArchivalPageLimitExceededCommitsPartialAndStopsWorker(t *testing.
 							Kind:           protocol.DetailKindToolOutput,
 							PartIndex:      0,
 							PartGeneration: "g-1",
+							Origin:         protocol.ToolOutputOriginRawOutput,
 							Encoding:       "text",
 							Data:           "chunk",
 							Slice:          json.RawMessage(`{"offsetBytes":0,"lengthBytes":5,"totalBytes":9999999,"isComplete":false}`),
@@ -677,6 +685,7 @@ func TestWorkerArchivalMidDrainWorkerDisconnectedCommitsPartialAndStopsWorker(t 
 								Kind:           protocol.DetailKindToolOutput,
 								PartIndex:      0,
 								PartGeneration: "g-ok",
+								Origin:         protocol.ToolOutputOriginRawOutput,
 								Encoding:       "json",
 								Data:           `{"ok":1}`,
 								Slice:          json.RawMessage(`{"offsetBytes":0,"lengthBytes":8,"totalBytes":8,"isComplete":true}`),
@@ -803,4 +812,974 @@ func TestWorkerArchivalLegacyFullEntriesPersistedVerbatimWithoutArchiveIncomplet
 	if entries[2].Stdout != "ok\n" {
 		t.Fatalf("legacy local_shell stdout lost: %q", entries[2].Stdout)
 	}
+}
+
+func setupWorkerArchiveTestWithAuth(
+	t *testing.T,
+	limits *ArchiveLimits,
+	nodeID string,
+	workerLoop func(ctx context.Context, ws *websocket.Conn, sid, srvURL, workerToken string),
+) (*chatTestEnv, *Manager, string, *atomic.Bool) {
+	t.Helper()
+
+	dbPath := filepath.Join(t.TempDir(), "archive-auth.db")
+	policy := db.CapabilityPolicy{
+		AllowedProviders: []string{"gemini"},
+		AllowedModels:    []string{"gemini-4-hydrogen"},
+		AllowShell:       true,
+		AllowFileWrite:   true,
+		AllowNetwork:     true,
+	}
+	env := newChatTestEnv(t, dbPath, "prof_archive_auth", "SYNTH_API_KEY", "http://127.0.0.1:1", policy)
+
+	var stopped atomic.Bool
+	readCtx, readCancel := context.WithCancel(env.ctx)
+	t.Cleanup(readCancel)
+
+	workerFake := &fakeWorkerRunner{
+		enabled: true,
+		ensure: func(_ context.Context, in WorkerEnsureInput) (WorkerLease, error) {
+			_, tok, err := env.authStore.MintWorkerToken(auth.WorkerTokenOptions{
+				UserID: db.DefaultAdminUserID,
+				NodeID: nodeID,
+			})
+			if err != nil {
+				return WorkerLease{}, err
+			}
+			ws := env.dialAndRegisterNode(nodeID, tok)
+			go workerLoop(readCtx, ws, in.SessionID, env.srv.URL, tok)
+			return WorkerLease{WorkerID: "wrk-" + nodeID, NodeID: nodeID}, nil
+		},
+		onStop: func(_ string, _ string) {
+			stopped.Store(true)
+		},
+	}
+
+	mgr, err := NewManager(Deps{
+		SQLDB:         env.sqlStore.SQLDB(),
+		Creds:         env.creds,
+		Direct:        direct.NewDefaultRegistry(nil),
+		Workers:       workerFake,
+		Hub:           env.hub,
+		ArchiveLimits: limits,
+		Now:           func() time.Time { return env.now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	env.startServer(mgr)
+
+	sess, err := mgr.CreateSession(env.ctx, CreateSessionInput{
+		UserID:          db.DefaultAdminUserID,
+		ProfileID:       env.profile.ID,
+		Title:           "Synthetic Archival Session",
+		ModePreference:  ModeWorker,
+		ProviderID:      "gemini",
+		Model:           "gemini-4-hydrogen",
+		EffectivePolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(worker): %v", err)
+	}
+	return env, mgr, sess.ID, &stopped
+}
+
+// Item 5 regression: prose slice gap (missing leading 100 bytes) with NO abort reason
+// MUST still mark archiveIncomplete = true.
+func TestWorkerArchivalMarksIncompleteOnProseSliceGapWithoutAbort(t *testing.T) {
+	env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-gap", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+		for {
+			_, raw, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame protocol.Envelope
+			if json.Unmarshal(raw, &frame) != nil {
+				continue
+			}
+			if frame.Type == protocol.TypeSessionSubscribe {
+				snapPayload := map[string]any{
+					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-gap", "title": "Gap Test"},
+					"seq":              1,
+					"totalEntryCount":  1,
+					"hasMoreBefore":    false,
+					"nextBeforeCursor": nil,
+					"entries": []map[string]any{
+						{
+							"type":      "assistant_message",
+							"id":        "a-gap",
+							"seq":       0,
+							"timestamp": "2026-12-20T12:00:00Z",
+							"text":      "tail-12bytes",
+							"textSlice": map[string]any{
+								"offsetBytes": 100,
+								"lengthBytes": 12,
+								"totalBytes":  112,
+								"isComplete":  true,
+							},
+							"isStreaming": false,
+						},
+					},
+				}
+				resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+				resp.NodeID = "worker-arch-gap"
+				resp.CorrelationID = frame.ID
+				writeWorkerEnvelope(ctx, ws, resp)
+			}
+		}
+	})
+
+	entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+	if !stopped.Load() {
+		t.Fatalf("expected StopWorker to proceed")
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 persisted entry, got %d", len(entries))
+	}
+	if !entries[0].ArchiveIncomplete || entries[0].ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonProseSliceIncomplete {
+		t.Fatalf("expected prose_slice_incomplete on missing [0,100), got incomplete=%v reason=%q",
+			entries[0].ArchiveIncomplete, entries[0].ArchiveIncompleteReason)
+	}
+}
+
+// Item 5 regression: hasMoreBefore=true with nil cursor AND detail hasMore=true with nil cursor
+// MUST both mark archiveIncomplete = true (missing_page_cursor).
+func TestWorkerArchivalMarksIncompleteOnMissingPageCursor(t *testing.T) {
+	t.Run("catalog_hasMoreBefore_without_cursor", func(t *testing.T) {
+		env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-nocursor-cat", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+			for {
+				_, raw, err := ws.Read(ctx)
+				if err != nil {
+					return
+				}
+				var frame protocol.Envelope
+				if json.Unmarshal(raw, &frame) != nil {
+					continue
+				}
+				if frame.Type == protocol.TypeSessionSubscribe {
+					snapPayload := map[string]any{
+						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-nocursor-cat", "title": "Cursor Test"},
+						"seq":              2,
+						"totalEntryCount":  5,
+						"hasMoreBefore":    true,
+						"nextBeforeCursor": nil,
+						"entries": []map[string]any{
+							{
+								"type":      "user_prompt",
+								"id":        "u-tail",
+								"seq":       4,
+								"timestamp": "2026-12-20T12:00:00Z",
+								"text":      "hello",
+								"textSlice": map[string]any{"offsetBytes": 0, "lengthBytes": 5, "totalBytes": 5, "isComplete": true},
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+					resp.NodeID = "worker-arch-nocursor-cat"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				}
+			}
+		})
+
+		entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+		if !stopped.Load() || len(entries) != 1 {
+			t.Fatalf("expected worker stopped with 1 entry, stopped=%v len=%d", stopped.Load(), len(entries))
+		}
+		if !entries[0].ArchiveIncomplete || entries[0].ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonMissingPageCursor {
+			t.Fatalf("expected missing_page_cursor, got incomplete=%v reason=%q",
+				entries[0].ArchiveIncomplete, entries[0].ArchiveIncompleteReason)
+		}
+	})
+
+	t.Run("detail_hasMore_without_cursor", func(t *testing.T) {
+		env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-nocursor-det", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+			for {
+				_, raw, err := ws.Read(ctx)
+				if err != nil {
+					return
+				}
+				var frame protocol.Envelope
+				if json.Unmarshal(raw, &frame) != nil {
+					continue
+				}
+				switch frame.Type {
+				case protocol.TypeSessionSubscribe:
+					snapPayload := map[string]any{
+						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-nocursor-det", "title": "Detail Cursor Test"},
+						"seq":              1,
+						"totalEntryCount":  1,
+						"hasMoreBefore":    false,
+						"nextBeforeCursor": nil,
+						"entries": []map[string]any{
+							{
+								"type":       "tool_call",
+								"id":         "tc-nc",
+								"seq":        0,
+								"timestamp":  "2026-12-20T12:00:00Z",
+								"toolCallId": "call-nc",
+								"title":      "Run",
+								"kind":       "execute",
+								"status":     "completed",
+								"details":    []map[string]any{{"kind": "tool_output", "byteSize": 50}},
+								"detailTag":  "sha256:nc",
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+					resp.NodeID = "worker-arch-nocursor-det"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				case protocol.TypeSessionEntryDetailGet:
+					req, _ := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](frame)
+					res := protocol.SessionEntryDetailResultPayload{
+						SessionID:  sessionID,
+						Target:     req.Target,
+						DetailTag:  "sha256:nc",
+						HasMore:    true,
+						NextCursor: nil,
+						Items: []protocol.DetailPageItem{
+							{
+								Kind:           protocol.DetailKindToolOutput,
+								PartIndex:      0,
+								PartGeneration: "g-1",
+								Origin:         protocol.ToolOutputOriginRawOutput,
+								Encoding:       "text",
+								Data:           "partial",
+								Slice:          json.RawMessage(`{"offsetBytes":0,"lengthBytes":7,"totalBytes":50,"isComplete":false}`),
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionEntryDetailResult, res)
+					resp.NodeID = "worker-arch-nocursor-det"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				}
+			}
+		})
+
+		entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+		if !stopped.Load() || len(entries) != 1 {
+			t.Fatalf("expected worker stopped with 1 entry, stopped=%v len=%d", stopped.Load(), len(entries))
+		}
+		if !entries[0].ArchiveIncomplete || entries[0].ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonMissingPageCursor {
+			t.Fatalf("expected missing_page_cursor on detail, got incomplete=%v reason=%q",
+				entries[0].ArchiveIncomplete, entries[0].ArchiveIncompleteReason)
+		}
+	})
+}
+
+// Item 5 regression: malformed/unparseable entry skipped during archival decode
+// MUST mark archiveIncomplete = true (malformed_entry).
+func TestWorkerArchivalMarksIncompleteOnMalformedEntry(t *testing.T) {
+	env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-malformed", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+		for {
+			_, raw, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame protocol.Envelope
+			if json.Unmarshal(raw, &frame) != nil {
+				continue
+			}
+			if frame.Type == protocol.TypeSessionSubscribe {
+				snapPayload := map[string]any{
+					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-malformed", "title": "Malformed Test"},
+					"seq":              2,
+					"totalEntryCount":  2,
+					"hasMoreBefore":    false,
+					"nextBeforeCursor": nil,
+					"entries": []any{
+						map[string]any{
+							"type":      "user_prompt",
+							"id":        "u-good",
+							"seq":       0,
+							"timestamp": "2026-12-20T12:00:00Z",
+							"text":      "valid prompt",
+							"textSlice": map[string]any{"offsetBytes": 0, "lengthBytes": 12, "totalBytes": 12, "isComplete": true},
+						},
+						map[string]any{
+							"type":      "user_prompt",
+							"id":        "u-bad-seq",
+							"seq":       "not-an-integer",
+							"timestamp": "2026-12-20T12:00:01Z",
+						},
+						map[string]any{
+							"type":      "user_prompt",
+							"id":        "",
+							"seq":       2,
+							"timestamp": "2026-12-20T12:00:02Z",
+						},
+					},
+				}
+				resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+				resp.NodeID = "worker-arch-malformed"
+				resp.CorrelationID = frame.ID
+				writeWorkerEnvelope(ctx, ws, resp)
+			}
+		}
+	})
+
+	entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+	if !stopped.Load() || len(entries) != 1 {
+		t.Fatalf("expected worker stopped with 1 surviving entry, stopped=%v len=%d", stopped.Load(), len(entries))
+	}
+	if !entries[0].ArchiveIncomplete || entries[0].ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonMalformedEntry {
+		t.Fatalf("expected malformed_entry, got incomplete=%v reason=%q",
+			entries[0].ArchiveIncomplete, entries[0].ArchiveIncompleteReason)
+	}
+}
+
+// Item 6 regression: in-cap image fetch failure MUST mark archiveIncomplete = true
+// (`image_fetch_failed`), while strictly over-per-image-cap (> 4 MiB) intentionally
+// retains image_asset_ref WITHOUT marking archiveIncomplete.
+func TestWorkerArchivalImageFetchFailureMarksIncompleteWhileOverCapRemainsComplete(t *testing.T) {
+	t.Run("in_cap_fetch_failure_marks_incomplete", func(t *testing.T) {
+		var pullCount atomic.Int32
+		env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-img-fail", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+			for {
+				_, raw, err := ws.Read(ctx)
+				if err != nil {
+					return
+				}
+				var frame protocol.Envelope
+				if json.Unmarshal(raw, &frame) != nil {
+					continue
+				}
+				switch frame.Type {
+				case protocol.TypeSessionSubscribe:
+					snapPayload := map[string]any{
+						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-img-fail", "title": "Img Fail"},
+						"seq":              1,
+						"totalEntryCount":  1,
+						"hasMoreBefore":    false,
+						"nextBeforeCursor": nil,
+						"entries": []map[string]any{
+							{
+								"type":       "tool_call",
+								"id":         "tc-img-fail",
+								"seq":        0,
+								"timestamp":  "2026-12-20T12:00:00Z",
+								"toolCallId": "call-img-fail",
+								"title":      "Generate image",
+								"kind":       "other",
+								"status":     "completed",
+								"details":    []map[string]any{{"kind": "image", "byteSize": 1024, "count": 1}},
+								"detailTag":  "sha256:img-fail",
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+					resp.NodeID = "worker-arch-img-fail"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				case protocol.TypeSessionEntryDetailGet:
+					req, _ := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](frame)
+					res := protocol.SessionEntryDetailResultPayload{
+						SessionID: sessionID,
+						Target:    req.Target,
+						DetailTag: "sha256:img-fail",
+						HasMore:   false,
+						Items: []protocol.DetailPageItem{
+							{
+								Kind:           protocol.DetailKindImage,
+								PartIndex:      0,
+								PartGeneration: "g-img",
+								AssetID:        "asset-1",
+								MimeType:       "image/png",
+								ByteSize:       1024,
+								SHA256:         "deadbeef",
+								Source: &protocol.EntryAssetSource{
+									Kind:      protocol.FileStreamSourceKindEntryAsset,
+									SessionID: sessionID,
+									EntryID:   "tc-img-fail",
+									AssetID:   "asset-1",
+								},
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionEntryDetailResult, res)
+					resp.NodeID = "worker-arch-img-fail"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				case protocol.TypeNodeFileStreamPull:
+					pullCount.Add(1)
+					pull, _ := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](frame)
+					errEnv, _ := protocol.NewEnvelope(protocol.TypeNodeFileStreamError, protocol.NodeFileStreamErrorPayload{
+						NodeID:     "worker-arch-img-fail",
+						StreamID:   pull.StreamID,
+						Code:       "asset_not_found",
+						Message:    "synthetic missing asset",
+						StatusCode: http.StatusNotFound,
+					})
+					errEnv.NodeID = "worker-arch-img-fail"
+					writeWorkerEnvelope(ctx, ws, errEnv)
+				}
+			}
+		})
+
+		entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+		if !stopped.Load() || len(entries) != 1 {
+			t.Fatalf("expected stopped worker with 1 entry, stopped=%v len=%d", stopped.Load(), len(entries))
+		}
+		if pullCount.Load() != 1 {
+			t.Fatalf("expected 1 entry_asset pull attempt, got %d", pullCount.Load())
+		}
+		e := entries[0]
+		if !e.ArchiveIncomplete || e.ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonImageFetchFailed {
+			t.Fatalf("expected image_fetch_failed on in-cap fetch error, got incomplete=%v reason=%q",
+				e.ArchiveIncomplete, e.ArchiveIncompleteReason)
+		}
+		if len(e.Content) != 1 || !strings.Contains(string(e.Content[0]), `"type":"image_asset_ref"`) {
+			t.Fatalf("expected image_asset_ref retained on failure, got %v", e.Content)
+		}
+	})
+
+	t.Run("over_single_image_cap_retains_ref_without_marking_incomplete", func(t *testing.T) {
+		var pullCount atomic.Int32
+		env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-img-overcap", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+			for {
+				_, raw, err := ws.Read(ctx)
+				if err != nil {
+					return
+				}
+				var frame protocol.Envelope
+				if json.Unmarshal(raw, &frame) != nil {
+					continue
+				}
+				switch frame.Type {
+				case protocol.TypeSessionSubscribe:
+					snapPayload := map[string]any{
+						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-img-overcap", "title": "Img Overcap"},
+						"seq":              1,
+						"totalEntryCount":  1,
+						"hasMoreBefore":    false,
+						"nextBeforeCursor": nil,
+						"entries": []map[string]any{
+							{
+								"type":       "tool_call",
+								"id":         "tc-img-huge",
+								"seq":        0,
+								"timestamp":  "2026-12-20T12:00:00Z",
+								"toolCallId": "call-img-huge",
+								"title":      "Generate huge image",
+								"kind":       "other",
+								"status":     "completed",
+								"details":    []map[string]any{{"kind": "image", "byteSize": 5 << 20, "count": 1}},
+								"detailTag":  "sha256:img-huge",
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+					resp.NodeID = "worker-arch-img-overcap"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				case protocol.TypeSessionEntryDetailGet:
+					req, _ := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](frame)
+					res := protocol.SessionEntryDetailResultPayload{
+						SessionID: sessionID,
+						Target:    req.Target,
+						DetailTag: "sha256:img-huge",
+						HasMore:   false,
+						Items: []protocol.DetailPageItem{
+							{
+								Kind:           protocol.DetailKindImage,
+								PartIndex:      0,
+								PartGeneration: "g-img-huge",
+								AssetID:        "asset-huge",
+								MimeType:       "image/png",
+								ByteSize:       5 << 20, // > 4 MiB per-image cap
+								SHA256:         "cafebabe",
+								Source: &protocol.EntryAssetSource{
+									Kind:      protocol.FileStreamSourceKindEntryAsset,
+									SessionID: sessionID,
+									EntryID:   "tc-img-huge",
+									AssetID:   "asset-huge",
+								},
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionEntryDetailResult, res)
+					resp.NodeID = "worker-arch-img-overcap"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				case protocol.TypeNodeFileStreamPull:
+					pullCount.Add(1)
+				}
+			}
+		})
+
+		entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+		if !stopped.Load() || len(entries) != 1 {
+			t.Fatalf("expected stopped worker with 1 entry, stopped=%v len=%d", stopped.Load(), len(entries))
+		}
+		if pullCount.Load() != 0 {
+			t.Fatalf("over-cap image must not trigger entry_asset pull, got %d", pullCount.Load())
+		}
+		e := entries[0]
+		if e.ArchiveIncomplete || e.ArchiveIncompleteReason != "" {
+			t.Fatalf("over-per-image-cap ref retention must NOT set archiveIncomplete, got incomplete=%v reason=%q",
+				e.ArchiveIncomplete, e.ArchiveIncompleteReason)
+		}
+		if len(e.Content) != 1 || !strings.Contains(string(e.Content[0]), `"type":"image_asset_ref"`) {
+			t.Fatalf("expected image_asset_ref retained, got %v", e.Content)
+		}
+	})
+}
+
+// Item 7 regression: a tool_call with ONLY content[] text (origin="content_text") and NO rawOutput
+// MUST archive that text into content[] and keep rawOutput empty.
+func TestWorkerArchivalContentOnlyToolOutputPreservesContentAndKeepsRawOutputEmpty(t *testing.T) {
+	env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-content-only", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+		for {
+			_, raw, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame protocol.Envelope
+			if json.Unmarshal(raw, &frame) != nil {
+				continue
+			}
+			switch frame.Type {
+			case protocol.TypeSessionSubscribe:
+				snapPayload := map[string]any{
+					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-content-only", "title": "Content Only"},
+					"seq":              1,
+					"totalEntryCount":  1,
+					"hasMoreBefore":    false,
+					"nextBeforeCursor": nil,
+					"entries": []map[string]any{
+						{
+							"type":       "tool_call",
+							"id":         "tc-content-only",
+							"seq":        0,
+							"timestamp":  "2026-12-20T12:00:00Z",
+							"toolCallId": "call-content-only",
+							"title":      "Inspect file",
+							"kind":       "read",
+							"status":     "completed",
+							"details":    []map[string]any{{"kind": "tool_output", "byteSize": 26}},
+							"detailTag":  "sha256:content-only",
+						},
+					},
+				}
+				resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+				resp.NodeID = "worker-arch-content-only"
+				resp.CorrelationID = frame.ID
+				writeWorkerEnvelope(ctx, ws, resp)
+			case protocol.TypeSessionEntryDetailGet:
+				req, _ := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](frame)
+				res := protocol.SessionEntryDetailResultPayload{
+					SessionID: sessionID,
+					Target:    req.Target,
+					DetailTag: "sha256:content-only",
+					HasMore:   false,
+					Items: []protocol.DetailPageItem{
+						{
+							Kind:           protocol.DetailKindToolOutput,
+							PartIndex:      0,
+							PartGeneration: "g-ct-0",
+							Origin:         protocol.ToolOutputOriginContentText,
+							Encoding:       "text",
+							Data:           "rendered content text only",
+							Slice:          json.RawMessage(`{"offsetBytes":0,"lengthBytes":26,"totalBytes":26,"isComplete":true}`),
+						},
+					},
+				}
+				resp, _ := protocol.NewEnvelope(protocol.TypeSessionEntryDetailResult, res)
+				resp.NodeID = "worker-arch-content-only"
+				resp.CorrelationID = frame.ID
+				writeWorkerEnvelope(ctx, ws, resp)
+			}
+		}
+	})
+
+	entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+	if !stopped.Load() || len(entries) != 1 {
+		t.Fatalf("expected stopped worker with 1 entry, stopped=%v len=%d", stopped.Load(), len(entries))
+	}
+	e := entries[0]
+	if e.ArchiveIncomplete {
+		t.Fatalf("expected complete archival, got incomplete reason=%q", e.ArchiveIncompleteReason)
+	}
+	if len(e.RawOutput) != 0 {
+		t.Fatalf("content_text-only tool_call must keep RawOutput empty, got %s", string(e.RawOutput))
+	}
+	if len(e.Content) != 1 || !strings.Contains(string(e.Content[0]), `"text":"rendered content text only"`) {
+		t.Fatalf("expected content[] text block preserved, got %v", e.Content)
+	}
+}
+
+// Item 8 regression: total inline image byte budget shared across the archival drain bounds Hub
+// memory; images beyond budget are NOT fetched, retain image_asset_ref, mark image_budget_exceeded,
+// and do NOT abort subsequent non-image entries.
+func TestWorkerArchivalTotalImageBudgetCapsHubMemoryAndMarksOverflowIncomplete(t *testing.T) {
+	imgBytes := bytes.Repeat([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D}, 200) // 1000 bytes
+	expectedB64 := base64.StdEncoding.EncodeToString(imgBytes)
+
+	limits := &ArchiveLimits{
+		MaxInlineImageBytes: 1024, // each 1000-byte image is within per-image cap
+		MaxTotalImageBytes:  1500, // total budget fits only 1 image (1000 <= 1500, 2000 > 1500)
+		DrainDeadline:       5 * time.Second,
+	}
+	var pullCount atomic.Int32
+
+	env, mgr, sid, stopped := setupWorkerArchiveTestWithAuth(t, limits, "worker-arch-img-budget", func(ctx context.Context, ws *websocket.Conn, sessionID, srvURL, workerToken string) {
+		for {
+			_, raw, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame protocol.Envelope
+			if json.Unmarshal(raw, &frame) != nil {
+				continue
+			}
+			switch frame.Type {
+			case protocol.TypeSessionSubscribe:
+				snapPayload := map[string]any{
+					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-img-budget", "title": "Img Budget"},
+					"seq":              3,
+					"totalEntryCount":  3,
+					"hasMoreBefore":    false,
+					"nextBeforeCursor": nil,
+					"entries": []map[string]any{
+						{
+							"type":       "tool_call",
+							"id":         "tc-img-1",
+							"seq":        0,
+							"timestamp":  "2026-12-20T12:00:00Z",
+							"toolCallId": "call-img-1",
+							"title":      "Image 1",
+							"kind":       "other",
+							"status":     "completed",
+							"details":    []map[string]any{{"kind": "image", "byteSize": len(imgBytes), "count": 1}},
+							"detailTag":  "sha256:img-1",
+						},
+						{
+							"type":       "tool_call",
+							"id":         "tc-img-2",
+							"seq":        1,
+							"timestamp":  "2026-12-20T12:00:01Z",
+							"toolCallId": "call-img-2",
+							"title":      "Image 2",
+							"kind":       "other",
+							"status":     "completed",
+							"details":    []map[string]any{{"kind": "image", "byteSize": len(imgBytes), "count": 1}},
+							"detailTag":  "sha256:img-2",
+						},
+						{
+							"type":       "tool_call",
+							"id":         "tc-after",
+							"seq":        2,
+							"timestamp":  "2026-12-20T12:00:02Z",
+							"toolCallId": "call-after",
+							"title":      "Text tool after budget",
+							"kind":       "read",
+							"status":     "completed",
+							"details":    []map[string]any{{"kind": "tool_output", "byteSize": 11}},
+							"detailTag":  "sha256:after",
+						},
+					},
+				}
+				resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+				resp.NodeID = "worker-arch-img-budget"
+				resp.CorrelationID = frame.ID
+				writeWorkerEnvelope(ctx, ws, resp)
+
+			case protocol.TypeSessionEntryDetailGet:
+				req, _ := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](frame)
+				var res protocol.SessionEntryDetailResultPayload
+				res.SessionID = sessionID
+				res.Target = req.Target
+				switch req.Target.EntryID {
+				case "tc-img-1", "tc-img-2":
+					assetID := "asset-" + req.Target.EntryID
+					res.DetailTag = "sha256:" + req.Target.EntryID
+					res.Items = []protocol.DetailPageItem{
+						{
+							Kind:           protocol.DetailKindImage,
+							PartIndex:      0,
+							PartGeneration: "g-" + assetID,
+							AssetID:        assetID,
+							MimeType:       "image/png",
+							ByteSize:       int64(len(imgBytes)),
+							SHA256:         "0123456789abcdef",
+							Source: &protocol.EntryAssetSource{
+								Kind:      protocol.FileStreamSourceKindEntryAsset,
+								SessionID: sessionID,
+								EntryID:   req.Target.EntryID,
+								AssetID:   assetID,
+							},
+						},
+					}
+				case "tc-after":
+					res.DetailTag = "sha256:after"
+					res.Items = []protocol.DetailPageItem{
+						{
+							Kind:           protocol.DetailKindToolOutput,
+							PartIndex:      0,
+							PartGeneration: "g-after",
+							Origin:         protocol.ToolOutputOriginRawOutput,
+							Encoding:       "json",
+							Data:           `{"done":1}`,
+							Slice:          json.RawMessage(`{"offsetBytes":0,"lengthBytes":10,"totalBytes":10,"isComplete":true}`),
+						},
+					}
+				}
+				resp, _ := protocol.NewEnvelope(protocol.TypeSessionEntryDetailResult, res)
+				resp.NodeID = "worker-arch-img-budget"
+				resp.CorrelationID = frame.ID
+				writeWorkerEnvelope(ctx, ws, resp)
+
+			case protocol.TypeNodeFileStreamPull:
+				pullCount.Add(1)
+				pull, _ := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](frame)
+				go func(streamID string) {
+					uploadURL := fmt.Sprintf("%s/v1/nodes/worker-arch-img-budget/file-streams/%s", srvURL, streamID)
+					httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(imgBytes))
+					if err != nil {
+						return
+					}
+					httpReq.Header.Set("Authorization", "Bearer "+workerToken)
+					httpReq.Header.Set("Content-Type", "image/png")
+					httpReq.ContentLength = int64(len(imgBytes))
+					httpResp, err := http.DefaultClient.Do(httpReq)
+					if err == nil {
+						_ = httpResp.Body.Close()
+					}
+				}(pull.StreamID)
+			}
+		}
+	})
+
+	entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+	if !stopped.Load() || len(entries) != 3 {
+		t.Fatalf("expected stopped worker with 3 entries, stopped=%v len=%d", stopped.Load(), len(entries))
+	}
+	if pullCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 image streamed before hitting total budget, got %d", pullCount.Load())
+	}
+	// First image: inlined completely.
+	if entries[0].ArchiveIncomplete {
+		t.Fatalf("entries[0] should archive completely, got reason=%q", entries[0].ArchiveIncompleteReason)
+	}
+	if len(entries[0].Content) != 1 || !strings.Contains(string(entries[0].Content[0]), expectedB64) {
+		t.Fatalf("entries[0] expected inline base64 image, got %v", entries[0].Content)
+	}
+	// Second image: over total budget -> image_asset_ref + image_budget_exceeded.
+	if !entries[1].ArchiveIncomplete || entries[1].ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonImageBudgetExceeded {
+		t.Fatalf("entries[1] expected image_budget_exceeded, got incomplete=%v reason=%q",
+			entries[1].ArchiveIncomplete, entries[1].ArchiveIncompleteReason)
+	}
+	if len(entries[1].Content) != 1 || !strings.Contains(string(entries[1].Content[0]), `"type":"image_asset_ref"`) {
+		t.Fatalf("entries[1] expected image_asset_ref, got %v", entries[1].Content)
+	}
+	// Third entry: non-image text detail still archived completely.
+	if entries[2].ArchiveIncomplete || string(entries[2].RawOutput) != `{"done":1}` {
+		t.Fatalf("entries[2] expected complete non-image archival, got %+v", entries[2])
+	}
+}
+
+// Item 9 regression: an unresponsive daemon MUST fail fast under InitialSnapshotTimeout (4s default),
+// not stall for the full 30s DrainDeadline reserved for post-snapshot pagination.
+func TestWorkerArchivalUnresponsiveDaemonFailsFastOnInitialSnapshotTimeout(t *testing.T) {
+	limits := &ArchiveLimits{
+		InitialSnapshotTimeout: 150 * time.Millisecond,
+		DrainDeadline:          5 * time.Second,
+	}
+	env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, limits, "worker-arch-unresponsive", func(ctx context.Context, ws *websocket.Conn, _ string) {
+		for {
+			if _, _, err := ws.Read(ctx); err != nil {
+				return
+			}
+			// Intentionally never reply to session.subscribe.
+		}
+	})
+
+	start := time.Now()
+	_ = switchWorkerToDirectAndReload(t, env, mgr, sid)
+	elapsed := time.Since(start)
+	if !stopped.Load() {
+		t.Fatalf("expected StopWorker to proceed after initial snapshot timeout")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("unresponsive daemon waited %v (expected fast failure near InitialSnapshotTimeout=150ms, not DrainDeadline=5s)", elapsed)
+	}
+}
+
+// Item 5 regression (detail slice gap + empty detail items + empty aborted snapshot fail-closed).
+func TestWorkerArchivalDetailSliceGapEmptyItemsAndEmptyAbortFailClosed(t *testing.T) {
+	t.Run("detail_text_slice_truncated_without_abort", func(t *testing.T) {
+		env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-det-gap", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+			for {
+				_, raw, err := ws.Read(ctx)
+				if err != nil {
+					return
+				}
+				var frame protocol.Envelope
+				if json.Unmarshal(raw, &frame) != nil {
+					continue
+				}
+				switch frame.Type {
+				case protocol.TypeSessionSubscribe:
+					snapPayload := map[string]any{
+						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-det-gap", "title": "Det Gap"},
+						"seq":              1,
+						"totalEntryCount":  1,
+						"hasMoreBefore":    false,
+						"nextBeforeCursor": nil,
+						"entries": []map[string]any{
+							{
+								"type":       "tool_call",
+								"id":         "tc-det-gap",
+								"seq":        0,
+								"timestamp":  "2026-12-20T12:00:00Z",
+								"toolCallId": "call-det-gap",
+								"title":      "Truncated detail",
+								"kind":       "execute",
+								"status":     "completed",
+								"details":    []map[string]any{{"kind": "tool_output", "byteSize": 50}},
+								"detailTag":  "sha256:det-gap",
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+					resp.NodeID = "worker-arch-det-gap"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				case protocol.TypeSessionEntryDetailGet:
+					req, _ := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](frame)
+					res := protocol.SessionEntryDetailResultPayload{
+						SessionID: sessionID,
+						Target:    req.Target,
+						DetailTag: "sha256:det-gap",
+						HasMore:   false,
+						Items: []protocol.DetailPageItem{
+							{
+								Kind:           protocol.DetailKindToolOutput,
+								PartIndex:      0,
+								PartGeneration: "g-1",
+								Origin:         protocol.ToolOutputOriginRawOutput,
+								Encoding:       "text",
+								Data:           "partial",
+								Slice:          json.RawMessage(`{"offsetBytes":0,"lengthBytes":7,"totalBytes":50,"isComplete":false}`),
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionEntryDetailResult, res)
+					resp.NodeID = "worker-arch-det-gap"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				}
+			}
+		})
+
+		entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+		if !stopped.Load() || len(entries) != 1 {
+			t.Fatalf("expected stopped worker with 1 entry, stopped=%v len=%d", stopped.Load(), len(entries))
+		}
+		if !entries[0].ArchiveIncomplete || entries[0].ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonProseSliceIncomplete {
+			t.Fatalf("expected prose_slice_incomplete on truncated detail slice, got incomplete=%v reason=%q",
+				entries[0].ArchiveIncomplete, entries[0].ArchiveIncompleteReason)
+		}
+	})
+
+	t.Run("detail_empty_items_for_non_empty_details", func(t *testing.T) {
+		env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-det-empty", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+			for {
+				_, raw, err := ws.Read(ctx)
+				if err != nil {
+					return
+				}
+				var frame protocol.Envelope
+				if json.Unmarshal(raw, &frame) != nil {
+					continue
+				}
+				switch frame.Type {
+				case protocol.TypeSessionSubscribe:
+					snapPayload := map[string]any{
+						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-det-empty", "title": "Det Empty"},
+						"seq":              1,
+						"totalEntryCount":  1,
+						"hasMoreBefore":    false,
+						"nextBeforeCursor": nil,
+						"entries": []map[string]any{
+							{
+								"type":       "tool_call",
+								"id":         "tc-det-empty",
+								"seq":        0,
+								"timestamp":  "2026-12-20T12:00:00Z",
+								"toolCallId": "call-det-empty",
+								"title":      "Empty detail",
+								"kind":       "execute",
+								"status":     "completed",
+								"details":    []map[string]any{{"kind": "tool_output", "byteSize": 100}},
+								"detailTag":  "sha256:det-empty",
+							},
+						},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+					resp.NodeID = "worker-arch-det-empty"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				case protocol.TypeSessionEntryDetailGet:
+					req, _ := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](frame)
+					res := protocol.SessionEntryDetailResultPayload{
+						SessionID: sessionID,
+						Target:    req.Target,
+						DetailTag: "sha256:det-empty",
+						HasMore:   false,
+						Items:     []protocol.DetailPageItem{},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionEntryDetailResult, res)
+					resp.NodeID = "worker-arch-det-empty"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				}
+			}
+		})
+
+		entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
+		if !stopped.Load() || len(entries) != 1 {
+			t.Fatalf("expected stopped worker with 1 entry, stopped=%v len=%d", stopped.Load(), len(entries))
+		}
+		if !entries[0].ArchiveIncomplete || entries[0].ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonMalformedEntry {
+			t.Fatalf("expected malformed_entry on empty detail items, got incomplete=%v reason=%q",
+				entries[0].ArchiveIncomplete, entries[0].ArchiveIncompleteReason)
+		}
+	})
+
+	t.Run("empty_aborted_snapshot_fails_closed", func(t *testing.T) {
+		env, mgr, sid, _, _ := setupWorkerArchiveTest(t, nil, "worker-arch-empty-abort", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+			for {
+				_, raw, err := ws.Read(ctx)
+				if err != nil {
+					return
+				}
+				var frame protocol.Envelope
+				if json.Unmarshal(raw, &frame) != nil {
+					continue
+				}
+				if frame.Type == protocol.TypeSessionSubscribe {
+					snapPayload := map[string]any{
+						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-empty-abort", "title": "Empty Abort"},
+						"seq":              10,
+						"totalEntryCount":  50,
+						"hasMoreBefore":    true,
+						"nextBeforeCursor": nil,
+						"entries":          []map[string]any{},
+					}
+					resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
+					resp.NodeID = "worker-arch-empty-abort"
+					resp.CorrelationID = frame.ID
+					writeWorkerEnvelope(ctx, ws, resp)
+				}
+			}
+		})
+
+		entries, ok := mgr.fetchWorkerEntriesBeforeStop(env.ctx, "worker-arch-empty-abort", sid)
+		if ok || len(entries) != 0 {
+			t.Fatalf("expected empty aborted snapshot to fail closed (ok=false, len=0), got ok=%v len=%d", ok, len(entries))
+		}
+	})
 }

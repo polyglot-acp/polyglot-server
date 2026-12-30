@@ -190,6 +190,7 @@ func (e *chatTestEnv) startServer(mgr *Manager) {
 		NewHandler(mgr, e.authStore).RegisterRoutes(mux, auth.RequireBearer(e.authStore))
 	}
 	mux.Handle("/v1/ws", auth.RequireBearerOrWorker(e.authStore)(http.HandlerFunc(e.hub.ServeWS)))
+	mux.Handle("/v1/nodes/{nodeId}/file-streams/{streamId}", auth.RequireBearerOrWorker(e.authStore)(http.HandlerFunc(e.hub.ServeNodeFileStreamUpload)))
 	e.srv = httptest.NewServer(mux)
 	e.wsURL = "ws" + strings.TrimPrefix(e.srv.URL, "http") + "/v1/ws"
 	e.t.Cleanup(e.srv.Close)

@@ -20,12 +20,20 @@ const (
 	DetailKindShellStderr = "shell_stderr"
 	DetailKindImage       = "image"
 
+	ToolOutputOriginRawOutput   = "raw_output"
+	ToolOutputOriginContentText = "content_text"
+
 	FileStreamSourceKindPath       = "path"
 	FileStreamSourceKindEntryAsset = "entry_asset"
 
-	ArchiveIncompleteReasonPageLimitExceeded  = "page_limit_exceeded"
-	ArchiveIncompleteReasonDeadlineExceeded   = "deadline_exceeded"
-	ArchiveIncompleteReasonWorkerDisconnected = "worker_disconnected"
+	ArchiveIncompleteReasonPageLimitExceeded    = "page_limit_exceeded"
+	ArchiveIncompleteReasonDeadlineExceeded     = "deadline_exceeded"
+	ArchiveIncompleteReasonWorkerDisconnected   = "worker_disconnected"
+	ArchiveIncompleteReasonProseSliceIncomplete = "prose_slice_incomplete"
+	ArchiveIncompleteReasonMissingPageCursor    = "missing_page_cursor"
+	ArchiveIncompleteReasonMalformedEntry       = "malformed_entry"
+	ArchiveIncompleteReasonImageFetchFailed     = "image_fetch_failed"
+	ArchiveIncompleteReasonImageBudgetExceeded  = "image_budget_exceeded"
 )
 
 // CatalogPageCursor identifies a reverse-pagination position across session entries
@@ -206,6 +214,7 @@ type DetailPageItem struct {
 	PartIndex      int               `json:"partIndex"`
 	PartGeneration string            `json:"partGeneration"`
 	Replaced       bool              `json:"replaced"`
+	Origin         string            `json:"origin,omitempty"`
 	Encoding       string            `json:"encoding,omitempty"`
 	Data           string            `json:"data,omitempty"`
 	Text           string            `json:"text,omitempty"`
@@ -227,6 +236,18 @@ type DetailPageItem struct {
 	SHA256         string            `json:"sha256,omitempty"`
 	Source         *EntryAssetSource `json:"source,omitempty"`
 	Slice          json.RawMessage   `json:"slice,omitempty"`
+}
+
+// DecodeTextSlice decodes Slice as a TextByteSlice.
+func (d DetailPageItem) DecodeTextSlice() (TextByteSlice, error) {
+	var out TextByteSlice
+	if len(d.Slice) == 0 {
+		return out, fmt.Errorf("detail item missing text slice")
+	}
+	if err := json.Unmarshal(d.Slice, &out); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 // DecodeDiffSlice decodes Slice as a DiffTextSlice.
