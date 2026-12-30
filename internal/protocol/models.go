@@ -287,7 +287,7 @@ type SideBranchRecord struct {
 	ReturnPolicy             string     `json:"returnPolicy,omitempty"` // "direct" | "manual" | "agent_decided"
 	LandedBy                 string     `json:"landedBy,omitempty"`     // "user" | "agent" | "auto"
 	MergeGroupID             string     `json:"mergeGroupId,omitempty"`
-	TurnStatus               string     `json:"turnStatus,omitempty"`   // "idle" | "running" | "error"
+	TurnStatus               string     `json:"turnStatus,omitempty"` // "idle" | "running" | "error"
 	SuppressedQuestionsCount int        `json:"suppressedQuestionsCount,omitempty"`
 	HasUnlandedUpdates       bool       `json:"hasUnlandedUpdates,omitempty"`
 	CreatedAt                time.Time  `json:"createdAt"`
@@ -408,21 +408,21 @@ type NodeCapabilities struct {
 
 // AgentDescriptor mirrors AgentDescriptor in hub-protocol-v1.schema.json.
 type AgentDescriptor struct {
-	ID                        string                       `json:"id"`
-	Name                      string                       `json:"name"`
-	ProviderKind              string                       `json:"providerKind"`
-	IsBuiltIn                 bool                         `json:"isBuiltIn,omitempty"`
-	Installed                 bool                         `json:"installed"`
-	Version                   *string                      `json:"version,omitempty"`
-	AuthStatus                string                       `json:"authStatus"`
-	TierLabel                 *string                      `json:"tierLabel,omitempty"`
+	ID                               string                       `json:"id"`
+	Name                             string                       `json:"name"`
+	ProviderKind                     string                       `json:"providerKind"`
+	IsBuiltIn                        bool                         `json:"isBuiltIn,omitempty"`
+	Installed                        bool                         `json:"installed"`
+	Version                          *string                      `json:"version,omitempty"`
+	AuthStatus                       string                       `json:"authStatus"`
+	TierLabel                        *string                      `json:"tierLabel,omitempty"`
 	SupportsSubscriptionQuota        bool                         `json:"supportsSubscriptionQuota,omitempty"`
 	SupportsNativeSteer              bool                         `json:"supportsNativeSteer,omitempty"`
 	NativeAutoCompactEnvVar          *string                      `json:"nativeAutoCompactEnvVar,omitempty"`
 	NativeAutoCompactSupportsPercent bool                         `json:"nativeAutoCompactSupportsPercent,omitempty"`
 	ConfigOptions                    []json.RawMessage            `json:"configOptions,omitempty"`
-	AvailableCommands         []json.RawMessage            `json:"availableCommands,omitempty"`
-	ModelConfigOptions        map[string][]json.RawMessage `json:"modelConfigOptions,omitempty"`
+	AvailableCommands                []json.RawMessage            `json:"availableCommands,omitempty"`
+	ModelConfigOptions               map[string][]json.RawMessage `json:"modelConfigOptions,omitempty"`
 }
 
 // NodeInfo is the live presence snapshot exposed by GET /v1/nodes.

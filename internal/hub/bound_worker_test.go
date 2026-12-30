@@ -160,6 +160,7 @@ func TestBoundWorkerRealWSBackboneAndProtocolRewriting(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    boundID,
 		SessionID: sessionID,
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	writeEnvelope(t, clientWS, subEnv)
 	_ = readUntilType(t, clientWS, protocol.TypeAck)
@@ -435,6 +436,7 @@ func TestBoundWorkerRewritesKnowledgeChangedAndSessionDeltaPayload(t *testing.T)
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    boundID,
 		SessionID: sessionID,
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = boundID
 	writeEnvelope(t, clientWS, subEnv)

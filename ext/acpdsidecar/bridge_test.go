@@ -17,8 +17,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/ext/acpdsidecar"
+	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
@@ -225,6 +225,7 @@ func TestBridgeManagedRealRustAcpdOverUDS(t *testing.T) {
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "rust-acpd-e2e",
 		SessionID: ackPayload.Session.ID,
+		Trigger:   protocol.SubscribeTriggerManual,
 	})
 	subEnv.NodeID = "rust-acpd-e2e"
 	writeWS(t, ws, subEnv)

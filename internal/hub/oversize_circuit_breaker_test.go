@@ -159,6 +159,7 @@ func TestOversizeCircuitBreakerTripsNotifiesAndIsolatesNodes(t *testing.T) {
 		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 			NodeID:    pair.node,
 			SessionID: pair.sess,
+			Trigger:   protocol.SubscribeTriggerManual,
 		})
 		writeEnvelope(t, clientWS, subEnv)
 		_ = readUntilType(t, clientWS, protocol.TypeAck)
@@ -259,6 +260,7 @@ func TestOversizeCircuitBreakerRecoversOnExplicitSubscribeAndStableUptime(t *tes
 		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 			NodeID:    "node-r",
 			SessionID: "sess-r1",
+			Trigger:   protocol.SubscribeTriggerManual,
 		})
 		writeEnvelope(t, clientWS, subEnv)
 		_ = readUntilType(t, clientWS, protocol.TypeAck)
@@ -542,32 +544,21 @@ func TestOversizeCircuitBreakerTriggerSemanticsAutoVsManual(t *testing.T) {
 		_ = readUntilType(t, client1WS, protocol.TypeSessionDelta)
 	}
 
-	// 1. Auto, missing, and unknown triggers MUST NOT clear breaker and MUST NOT forward to node,
-	//    while preserving subscription + deltaCache replay and returning auto_resubscribe_paused.
+	// 1. Missing and unknown triggers MUST be rejected with invalid_payload (no default),
+	//    without clearing the breaker or forwarding to the node.
 	for _, tc := range []struct {
 		name    string
 		payload map[string]any
-		wantSeq int64
 	}{
 		{
-			name: "explicit_auto_with_cache_replay",
-			payload: map[string]any{
-				"nodeId":    "node-t",
-				"sessionId": "sess-t1",
-				"fromSeq":   1,
-				"trigger":   "auto",
-			},
-			wantSeq: 2,
-		},
-		{
-			name: "missing_trigger_treated_as_auto",
+			name: "missing_trigger_returns_invalid_payload",
 			payload: map[string]any{
 				"nodeId":    "node-t",
 				"sessionId": "sess-t1",
 			},
 		},
 		{
-			name: "unknown_trigger_treated_as_auto",
+			name: "unknown_trigger_returns_invalid_payload",
 			payload: map[string]any{
 				"nodeId":    "node-t",
 				"sessionId": "sess-t1",
@@ -577,45 +568,67 @@ func TestOversizeCircuitBreakerTriggerSemanticsAutoVsManual(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := sendRawSubscribe(client2WS, tc.payload)
-			var gotErr bool
-			var gotCachedSeq int64
-			deadline := time.Now().Add(3 * time.Second)
-			for !gotErr || (tc.wantSeq > 0 && gotCachedSeq != tc.wantSeq) {
-				ctx, cancel := context.WithDeadline(context.Background(), deadline)
-				var env protocol.Envelope
-				err := wsjson.Read(ctx, client2WS, &env)
-				cancel()
-				if err != nil {
-					t.Fatalf("reading response for %s: gotErr=%v gotCachedSeq=%d err=%v", tc.name, gotErr, gotCachedSeq, err)
-				}
-				switch env.Type {
-				case protocol.TypeError:
-					var ep protocol.ErrorPayload
-					if err := json.Unmarshal(env.Payload, &ep); err != nil {
-						t.Fatalf("unmarshal error payload: %v", err)
-					}
-					if env.CorrelationID != req.ID {
-						t.Fatalf("error correlationId = %q, want %q", env.CorrelationID, req.ID)
-					}
-					if ep.Code != "auto_resubscribe_paused" {
-						t.Fatalf("error code = %q, want auto_resubscribe_paused", ep.Code)
-					}
-					gotErr = true
-				case protocol.TypeSessionDelta:
-					var dp protocol.SessionDeltaPayload
-					if err := json.Unmarshal(env.Payload, &dp); err == nil && dp.SessionID == "sess-t1" {
-						gotCachedSeq = dp.Seq
-					}
-				case protocol.TypeAck:
-					if env.CorrelationID == req.ID {
-						t.Fatalf("auto/missing/unknown subscribe while tripped must return auto_resubscribe_paused, got ack %s", string(env.Payload))
-					}
-				}
+			errEnv := readUntilType(t, client2WS, protocol.TypeError)
+			if errEnv.CorrelationID != req.ID {
+				t.Fatalf("error correlationId = %q, want %q", errEnv.CorrelationID, req.ID)
 			}
-			// Node must not have received a forwarded session.subscribe.
+			var ep protocol.ErrorPayload
+			if err := json.Unmarshal(errEnv.Payload, &ep); err != nil {
+				t.Fatalf("unmarshal error payload: %v", err)
+			}
+			if ep.Code != "invalid_payload" {
+				t.Fatalf("error code = %q, want invalid_payload", ep.Code)
+			}
 			assertNoAutoResubscribe(t, nTripped, "node-t")
 		})
 	}
+
+	// 2. Explicit trigger="auto" while tripped MUST NOT clear breaker and MUST NOT forward
+	//    to node, while preserving subscription + deltaCache replay and returning auto_resubscribe_paused.
+	t.Run("explicit_auto_with_cache_replay", func(t *testing.T) {
+		req := sendRawSubscribe(client2WS, map[string]any{
+			"nodeId":    "node-t",
+			"sessionId": "sess-t1",
+			"fromSeq":   1,
+			"trigger":   "auto",
+		})
+		var gotErr bool
+		var gotCachedSeq int64
+		deadline := time.Now().Add(3 * time.Second)
+		for !gotErr || gotCachedSeq != 2 {
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
+			var env protocol.Envelope
+			err := wsjson.Read(ctx, client2WS, &env)
+			cancel()
+			if err != nil {
+				t.Fatalf("reading auto subscribe response: gotErr=%v gotCachedSeq=%d err=%v", gotErr, gotCachedSeq, err)
+			}
+			switch env.Type {
+			case protocol.TypeError:
+				var ep protocol.ErrorPayload
+				if err := json.Unmarshal(env.Payload, &ep); err != nil {
+					t.Fatalf("unmarshal error payload: %v", err)
+				}
+				if env.CorrelationID != req.ID {
+					t.Fatalf("error correlationId = %q, want %q", env.CorrelationID, req.ID)
+				}
+				if ep.Code != "auto_resubscribe_paused" {
+					t.Fatalf("error code = %q, want auto_resubscribe_paused", ep.Code)
+				}
+				gotErr = true
+			case protocol.TypeSessionDelta:
+				var dp protocol.SessionDeltaPayload
+				if err := json.Unmarshal(env.Payload, &dp); err == nil && dp.SessionID == "sess-t1" {
+					gotCachedSeq = dp.Seq
+				}
+			case protocol.TypeAck:
+				if env.CorrelationID == req.ID {
+					t.Fatalf("auto subscribe while tripped must return auto_resubscribe_paused, got ack %s", string(env.Payload))
+				}
+			}
+		}
+		assertNoAutoResubscribe(t, nTripped, "node-t")
+	})
 
 	// Prove subscription for client2 was retained while paused: live delta seq=3 reaches client2.
 	liveDelta, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{

@@ -19,14 +19,14 @@ const (
 	TypeAck   = "ack"
 	TypeError = "error"
 
-	TypeNodeRegister           = "node.register"
-	TypeNodeHeartbeat          = "node.heartbeat"
-	TypeNodeInventory          = "node.inventory"
-	TypeNodePresence           = "node.presence"
-	TypeNodeSessionsList       = "node.sessions.list"
-	TypeNodeSkillsList         = "node.skills.list"
-	TypeNodeFileRead           = "node.file.read"
-	TypeNodeFileWrite          = "node.file.write"
+	TypeNodeRegister     = "node.register"
+	TypeNodeHeartbeat    = "node.heartbeat"
+	TypeNodeInventory    = "node.inventory"
+	TypeNodePresence     = "node.presence"
+	TypeNodeSessionsList = "node.sessions.list"
+	TypeNodeSkillsList   = "node.skills.list"
+	TypeNodeFileRead     = "node.file.read"
+	TypeNodeFileWrite    = "node.file.write"
 	// TypeNodeFileStreamPull instructs a target Node to upload raw file bytes to the Hub's HTTP file-stream endpoint.
 	TypeNodeFileStreamPull = "node.file.stream.pull"
 	// TypeNodeFileStreamError reports a Node-side error for a pending HTTP file stream before streaming starts.

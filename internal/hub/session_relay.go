@@ -21,10 +21,14 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.subscribe requires nodeId and sessionId"))
 		return
 	}
+	trigger, validTrigger := payload.ParseTrigger()
+	if !validTrigger {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", `session.subscribe requires trigger to be "manual" or "auto"`))
+		return
+	}
 
 	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
-	effectiveTrigger := payload.EffectiveTrigger()
-	isManual := effectiveTrigger == protocol.SubscribeTriggerManual
+	isManual := trigger == protocol.SubscribeTriggerManual
 
 	var nodePeer *Peer
 	var pendingToReplay []protocol.Envelope
@@ -136,7 +140,7 @@ func (h *Hub) handleSessionSubscribe(peer *Peer, env protocol.Envelope) {
 	// Notify the owning Node so it can start streaming deltas / send an initial snapshot.
 	if nodePeer != nil && nodePeer != peer {
 		payload.NodeID = nodeID
-		payload.Trigger = effectiveTrigger
+		payload.Trigger = trigger
 		fwd, err := protocol.NewEnvelope(protocol.TypeSessionSubscribe, payload)
 		if err != nil || !nodePeer.SendPriority(fwdWithCorrelation(fwd, nodeID, env.ID)) {
 			if env.ID != "" {

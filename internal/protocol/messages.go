@@ -100,13 +100,17 @@ type SessionSubscribePayload struct {
 	Trigger         string `json:"trigger,omitempty"`
 }
 
-// EffectiveTrigger returns SubscribeTriggerManual only when Trigger is
-// explicitly "manual". Missing or unknown values are treated as "auto".
-func (p SessionSubscribePayload) EffectiveTrigger() string {
-	if strings.TrimSpace(p.Trigger) == SubscribeTriggerManual {
-		return SubscribeTriggerManual
+// ParseTrigger validates that SessionSubscribePayload.Trigger is explicitly
+// "manual" or "auto". Missing or unknown values return ("", false) with no default.
+func (p SessionSubscribePayload) ParseTrigger() (string, bool) {
+	switch strings.TrimSpace(p.Trigger) {
+	case SubscribeTriggerManual:
+		return SubscribeTriggerManual, true
+	case SubscribeTriggerAuto:
+		return SubscribeTriggerAuto, true
+	default:
+		return "", false
 	}
-	return SubscribeTriggerAuto
 }
 
 // SessionEntriesPagePayload requests an older page of transcript entries before a cursor seq.

@@ -164,7 +164,7 @@ type HookRunner interface {
 // lifecycle events they participate in.
 type BaseHookRunner struct{}
 
-func (BaseHookRunner) Enabled() bool                                  { return true }
+func (BaseHookRunner) Enabled() bool                                      { return true }
 func (BaseHookRunner) ProtocolSubscriptions() []protocol.HookSubscription { return nil }
 func (BaseHookRunner) OnSessionStart(context.Context, SessionStartHookContext) (SessionStartHookResult, error) {
 	return SessionStartHookResult{}, nil
