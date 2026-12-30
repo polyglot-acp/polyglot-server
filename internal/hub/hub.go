@@ -272,13 +272,30 @@ func (h *Hub) ServeBoundNodeConn(ctx context.Context, ws *websocket.Conn, device
 	h.serveTransport(ctx, newWSTransport(ws, h.maxMessageBytes), device, strings.TrimSpace(boundNodeID))
 }
 
+// TransportSessionOutcome reports how a transport session terminated so
+// reconnecting callers (such as acpdsidecar.Bridge) can distinguish confirmed
+// business progress from control-plane handshakes and detect local read-limit
+// or peer-1009 oversize disconnects.
+type TransportSessionOutcome struct {
+	ReadLimitExceeded   bool
+	HadBusinessProgress bool
+	Err                 error
+}
+
 // ServeTransport runs the Hub read/write lifecycle over any FrameTransport
 // (WebSocket for remote devices, AF_UNIX UDS or loopback WS for local polyglot-acpd).
 func (h *Hub) ServeTransport(ctx context.Context, transport FrameTransport, device auth.DeviceRecord) {
-	h.serveTransport(ctx, transport, device, "")
+	_ = h.serveTransport(ctx, transport, device, "")
 }
 
-func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, device auth.DeviceRecord, boundNodeID string) {
+// ServeTransportWithOutcome runs the Hub read/write lifecycle over any FrameTransport
+// and returns a structured summary of whether business traffic succeeded or a
+// frame read-limit / oversize disconnect occurred.
+func (h *Hub) ServeTransportWithOutcome(ctx context.Context, transport FrameTransport, device auth.DeviceRecord) TransportSessionOutcome {
+	return h.serveTransport(ctx, transport, device, "")
+}
+
+func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, device auth.DeviceRecord, boundNodeID string) TransportSessionOutcome {
 	connCtx, cancel := context.WithCancel(ctx)
 	peerID := fmt.Sprintf("peer_%d", h.peerSeq.Add(1))
 	peer := newPeer(peerID, device, transport, cancel, h.writeTimeout, h.now())
@@ -345,6 +362,7 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 	}
 
 	oversizedDisconnect := false
+	hadBusinessProgress := false
 	defer func() {
 		nodeID := peer.NodeID()
 		h.unregisterPeer(peer, oversizedDisconnect)
@@ -373,10 +391,18 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 				if nodeID != "" {
 					h.recordOversizedDisconnect(peer, nodeID)
 				}
-				return
+				return TransportSessionOutcome{
+					ReadLimitExceeded:   true,
+					HadBusinessProgress: false,
+					Err:                 err,
+				}
 			}
 			h.logger.Info("hub peer read ended", "peerId", peer.id, "deviceId", device.ID, "nodeId", peer.NodeID(), "boundNodeId", boundNodeID, "err", err)
-			return
+			return TransportSessionOutcome{
+				ReadLimitExceeded:   false,
+				HadBusinessProgress: hadBusinessProgress,
+				Err:                 err,
+			}
 		}
 		peer.touchActivity(h.now())
 		if err := env.Validate(); err != nil {
@@ -404,7 +430,11 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 				select {
 				case <-connCtx.Done():
 					timer.Stop()
-					return
+					return TransportSessionOutcome{
+						ReadLimitExceeded:   false,
+						HadBusinessProgress: hadBusinessProgress,
+						Err:                 connCtx.Err(),
+					}
 				case <-timer.C:
 				}
 			}
@@ -413,6 +443,23 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 		_, finishDispatch := h.observer.StartDispatch(connCtx, env.Type, peer.id, firstNonEmpty(env.NodeID, peer.NodeID()))
 		h.dispatch(peer, env)
 		finishDispatch(time.Since(start))
+		if isBusinessProgressEnvelope(env.Type) {
+			hadBusinessProgress = true
+		}
+	}
+}
+
+// isBusinessProgressEnvelope reports whether an inbound protocol envelope
+// represents real business work rather than connection/lifecycle chatter.
+func isBusinessProgressEnvelope(envType string) bool {
+	switch envType {
+	case protocol.TypeNodeRegister,
+		protocol.TypeNodeInventory,
+		protocol.TypeNodeHeartbeat,
+		protocol.TypeError:
+		return false
+	default:
+		return true
 	}
 }
 

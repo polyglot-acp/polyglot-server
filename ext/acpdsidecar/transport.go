@@ -21,16 +21,27 @@ import (
 
 const (
 	defaultMaxFrameBytes = 16 << 20 // 16 MiB matching hub defaultMaxMessageSize
+	// DefaultMaxOutboundFrameBytes caps outbound sidecar frames strictly below
+	// the 16 MiB inbound limit so the Hub never emits an oversized wire frame.
+	DefaultMaxOutboundFrameBytes = 12 << 20
 )
+
+func resolveOutboundLimit(maxMessageBytes int64) int64 {
+	if maxMessageBytes > 0 && maxMessageBytes < DefaultMaxOutboundFrameBytes {
+		return maxMessageBytes
+	}
+	return DefaultMaxOutboundFrameBytes
+}
 
 // udsTransport speaks newline-delimited JSON (NDJSON) Polyglot Node/Hub Protocol v1
 // frames over an AF_UNIX Unix domain socket (supported on Linux, macOS, and Windows 10/11).
 type udsTransport struct {
-	conn     net.Conn
-	reader   *bufio.Reader
-	maxBytes int64
-	writeMu  sync.Mutex
-	closeMu  sync.Once
+	conn             net.Conn
+	reader           *bufio.Reader
+	maxBytes         int64
+	maxOutboundBytes int64
+	writeMu          sync.Mutex
+	closeMu          sync.Once
 }
 
 // DialUDS opens an AF_UNIX connection to a running polyglot-acpd daemon.
@@ -44,9 +55,10 @@ func DialUDS(ctx context.Context, socketPath string, maxMessageBytes int64) (hub
 		return nil, fmt.Errorf("dial acpd UDS %q: %w", socketPath, err)
 	}
 	return &udsTransport{
-		conn:     conn,
-		reader:   bufio.NewReaderSize(conn, 64*1024),
-		maxBytes: maxMessageBytes,
+		conn:             conn,
+		reader:           bufio.NewReaderSize(conn, 64*1024),
+		maxBytes:         maxMessageBytes,
+		maxOutboundBytes: resolveOutboundLimit(maxMessageBytes),
 	}, nil
 }
 
@@ -87,6 +99,9 @@ func (t *udsTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope)
 	if err != nil {
 		return fmt.Errorf("encode acpd UDS envelope: %w", err)
 	}
+	if int64(len(payload)) > t.maxOutboundBytes {
+		return fmt.Errorf("%w: outbound UDS %s frame (%d bytes) exceeds limit (%d bytes)", hub.ErrMessageTooLarge, env.Type, len(payload), t.maxOutboundBytes)
+	}
 	payload = append(payload, '\n')
 
 	t.writeMu.Lock()
@@ -119,7 +134,7 @@ func readLineBounded(r *bufio.Reader, maxBytes int64) ([]byte, error) {
 			return nil, err
 		}
 		if int64(len(buf)+len(frag)) > maxBytes {
-			return nil, fmt.Errorf("UDS frame exceeded max size (%d bytes)", maxBytes)
+			return nil, fmt.Errorf("%w: UDS frame exceeded max size (%d bytes)", hub.ErrMessageTooLarge, maxBytes)
 		}
 		buf = append(buf, frag...)
 		if !isPrefix {
@@ -129,7 +144,8 @@ func readLineBounded(r *bufio.Reader, maxBytes int64) ([]byte, error) {
 }
 
 type wsClientTransport struct {
-	ws *websocket.Conn
+	ws               *websocket.Conn
+	maxOutboundBytes int64
 }
 
 // DialWS opens a loopback WebSocket fallback connection to polyglot-acpd.
@@ -142,7 +158,10 @@ func DialWS(ctx context.Context, wsURL string, maxMessageBytes int64) (hub.Frame
 		return nil, fmt.Errorf("dial acpd WS %q: %w", wsURL, err)
 	}
 	ws.SetReadLimit(maxMessageBytes)
-	return &wsClientTransport{ws: ws}, nil
+	return &wsClientTransport{
+		ws:               ws,
+		maxOutboundBytes: resolveOutboundLimit(maxMessageBytes),
+	}, nil
 }
 
 func (t *wsClientTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope, error) {
@@ -152,7 +171,14 @@ func (t *wsClientTransport) ReadEnvelope(ctx context.Context) (protocol.Envelope
 }
 
 func (t *wsClientTransport) WriteEnvelope(ctx context.Context, env protocol.Envelope) error {
-	return wsjson.Write(ctx, t.ws, env)
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("encode acpd WS envelope: %w", err)
+	}
+	if int64(len(payload)) > t.maxOutboundBytes {
+		return fmt.Errorf("%w: outbound WS %s frame (%d bytes) exceeds limit (%d bytes)", hub.ErrMessageTooLarge, env.Type, len(payload), t.maxOutboundBytes)
+	}
+	return t.ws.Write(ctx, websocket.MessageText, payload)
 }
 
 func (t *wsClientTransport) Close(reason string) error {

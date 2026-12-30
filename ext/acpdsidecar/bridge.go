@@ -37,6 +37,10 @@ type Config struct {
 	NodeName string
 	// Logger for bridge and sidecar lifecycle diagnostics.
 	Logger *slog.Logger
+	// MaxFrameBytes optionally overrides the per-frame read limit (default 16 MiB).
+	MaxFrameBytes int64
+	// SleepFunc optionally overrides reconnect backoff sleeping (primarily for deterministic tests).
+	SleepFunc func(ctx context.Context, d time.Duration) bool
 }
 
 // Enabled reports whether either external UDS/WS or managed sidecar mode is configured.
@@ -259,9 +263,20 @@ func (b *Bridge) buildDaemonArgs() []string {
 	return args
 }
 
+func (b *Bridge) sleep(ctx context.Context, d time.Duration) bool {
+	if b.cfg.SleepFunc != nil {
+		return b.cfg.SleepFunc(ctx, d)
+	}
+	return sleepWithContext(ctx, d)
+}
+
 func (b *Bridge) connectLoop(ctx context.Context) {
-	backoff := 100 * time.Millisecond
+	const initialBackoff = 100 * time.Millisecond
 	const maxBackoff = 5 * time.Second
+	// Long-lived sidecar bridge keeps reconnecting to the local acpd process,
+	// with exponential backoff that only refills on confirmed business progress
+	// and never refills on connect success, node registration, or read-limit errors.
+	backoff := initialBackoff
 
 	for ctx.Err() == nil {
 		dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -273,45 +288,78 @@ func (b *Bridge) connectLoop(ctx context.Context) {
 			if !errors.Is(err, context.Canceled) {
 				b.logger.Debug("acpd backend dial attempt failed", "endpoint", endpoint, "err", err)
 			}
-			if !sleepWithContext(ctx, backoff) {
+			if !b.sleep(ctx, backoff) {
 				return
 			}
 			backoff = minDuration(backoff*2, maxBackoff)
 			continue
 		}
 
-		backoff = 100 * time.Millisecond
 		b.setConnected(endpoint)
 		b.logger.Info("connected to polyglot-acpd backend", "endpoint", endpoint, "nodeId", b.cfg.NodeID)
 
-		// ServeTransport blocks until the connection drops or ctx cancels.
-		b.hub.ServeTransport(ctx, transport, b.device)
-		b.setDisconnected("disconnected")
+		// ServeTransportWithOutcome blocks until the connection drops or ctx cancels.
+		outcome := b.hub.ServeTransportWithOutcome(ctx, transport, b.device)
 		if ctx.Err() != nil {
+			b.setDisconnected("disconnected")
 			return
 		}
-		b.logger.Warn("lost connection to polyglot-acpd backend; reconnecting", "endpoint", endpoint)
-		if !sleepWithContext(ctx, backoff) {
+
+		if outcome.ReadLimitExceeded {
+			// Local read limit exceeded (UDS or WS SetReadLimit) or peer 1009:
+			// never reset backoff even if earlier business traffic succeeded.
+			reason := "frame size limit exceeded"
+			if outcome.Err != nil {
+				reason = fmt.Sprintf("frame size limit exceeded: %v", outcome.Err)
+			}
+			b.setDisconnected(reason)
+			b.logger.Warn("polyglot-acpd backend exceeded frame size limit; backing off before reconnect",
+				"endpoint", endpoint,
+				"nodeId", b.cfg.NodeID,
+				"backoff", backoff,
+				"err", outcome.Err,
+			)
+		} else if outcome.HadBusinessProgress {
+			// Refill backoff only after confirmed non-lifecycle business traffic.
+			backoff = initialBackoff
+			b.setDisconnected("disconnected")
+			b.logger.Warn("lost connection to polyglot-acpd backend; reconnecting", "endpoint", endpoint, "backoff", backoff)
+		} else {
+			b.setDisconnected("disconnected without business progress")
+			b.logger.Warn("lost connection to polyglot-acpd backend without business progress; backing off",
+				"endpoint", endpoint,
+				"nodeId", b.cfg.NodeID,
+				"backoff", backoff,
+				"err", outcome.Err,
+			)
+		}
+
+		if !b.sleep(ctx, backoff) {
 			return
 		}
+		backoff = minDuration(backoff*2, maxBackoff)
 	}
 }
 
 func (b *Bridge) dialOnce(ctx context.Context) (hub.FrameTransport, string, error) {
+	maxBytes := b.cfg.MaxFrameBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxFrameBytes
+	}
 	if uds := strings.TrimSpace(b.cfg.UDSPath); uds != "" {
-		tr, err := DialUDS(ctx, uds, defaultMaxFrameBytes)
+		tr, err := DialUDS(ctx, uds, maxBytes)
 		if err == nil {
 			return tr, "unix://" + uds, nil
 		}
 		if ws := strings.TrimSpace(b.cfg.WSURL); ws != "" {
-			if wsTr, wsErr := DialWS(ctx, ws, defaultMaxFrameBytes); wsErr == nil {
+			if wsTr, wsErr := DialWS(ctx, ws, maxBytes); wsErr == nil {
 				return wsTr, ws, nil
 			}
 		}
 		return nil, "unix://" + uds, err
 	}
 	ws := strings.TrimSpace(b.cfg.WSURL)
-	tr, err := DialWS(ctx, ws, defaultMaxFrameBytes)
+	tr, err := DialWS(ctx, ws, maxBytes)
 	return tr, ws, err
 }
 
