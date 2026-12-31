@@ -165,6 +165,7 @@ type SessionHydratePayload struct {
 	Title                  string                         `json:"title,omitempty"`
 	WorkspacePath          string                         `json:"workspacePath,omitempty"`
 	Entries                []TranscriptEntry              `json:"entries"`
+	Subagents              []SubagentRecord               `json:"subagents,omitempty"`
 	History                []SessionHydrateHistoryMessage `json:"history,omitempty"`
 	EnvOverrides           map[string]string              `json:"envOverrides,omitempty"`
 	SystemPrompt           string                         `json:"systemPrompt,omitempty"`
@@ -183,6 +184,7 @@ type SessionSnapshotPayload struct {
 	MainlineEpoch      int64                      `json:"mainlineEpoch,omitempty"`
 	SideBranches       []SideBranchRecord         `json:"sideBranches,omitempty"`
 	BranchHandles      []BranchHandleRecord       `json:"branchHandles,omitempty"`
+	Subagents          []SubagentRecord           `json:"subagents,omitempty"`
 	Entries            []json.RawMessage          `json:"entries"`
 	TotalEntryCount    int64                      `json:"totalEntryCount"`
 	HasMoreBefore      bool                       `json:"hasMoreBefore"`
@@ -347,6 +349,7 @@ type TranscriptDeltaOp struct {
 	RestoredBranchIDs []string                `json:"restoredBranchIds,omitzero"`
 	SideBranches      []SideBranchRecord      `json:"sideBranches,omitzero"`
 	BranchHandles     []BranchHandleRecord    `json:"branchHandles,omitzero"`
+	Subagents         []SubagentRecord        `json:"subagents,omitzero"`
 	BranchID          *string                 `json:"branchId,omitempty"`
 	Raw               json.RawMessage         `json:"-"`
 }
