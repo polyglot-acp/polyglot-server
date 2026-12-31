@@ -8,6 +8,10 @@ import (
 )
 
 func (h *Hub) handleApprovalRequest(peer *Peer, env protocol.Envelope) {
+	if err := protocol.ValidatePayload(env.Type, env.Payload); err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
 	payload, err := protocol.DecodePayload[protocol.ApprovalRequestPayload](env)
 	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))

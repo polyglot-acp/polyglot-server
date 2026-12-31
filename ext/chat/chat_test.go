@@ -468,17 +468,27 @@ func TestDirectWorkerDirectRoundTripContinuityAndPersistence(t *testing.T) {
 						sessionIDMu.Lock()
 						sid := sessionID
 						sessionIDMu.Unlock()
-						streamingTrue := true
-						sideBranchID := "br_side_1"
+						ts1 := env.now.Add(time.Second).Format(time.RFC3339)
+						ts2 := env.now.Add(2 * time.Second).Format(time.RFC3339)
+						ts3 := env.now.Add(3 * time.Second).Format(time.RFC3339)
+						ts4 := env.now.Add(4 * time.Second).Format(time.RFC3339)
 						snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
-							Header: protocol.SessionSummary{ID: sid, NodeID: "worker-roundtrip-1"},
-							Seq:    5,
-							Entries: []protocol.TranscriptEntry{
-								{ID: "wrk_u_1", Timestamp: env.now.Add(time.Second), Type: protocol.EntryTypeUserPrompt, Text: "Create /tmp/test.txt inside sandbox"},
-								{ID: "wrk_a_1", Timestamp: env.now.Add(2 * time.Second), Type: protocol.EntryTypeAssistantMessage, Text: "Created /tmp/test.txt successfully.", IsStreaming: &streamingTrue},
-								{ID: "wrk_detached_1", Timestamp: env.now.Add(3 * time.Second), Type: protocol.EntryTypeAssistantMessage, Text: "Detached turn should be excluded", Detached: true},
-								{ID: "wrk_branch_1", Timestamp: env.now.Add(4 * time.Second), Type: protocol.EntryTypeAssistantMessage, Text: "Side-branch turn should be excluded", BranchID: &sideBranchID},
+							Header: protocol.SessionSummary{
+								ID: sid, NodeID: "worker-roundtrip-1", Title: "Worker Roundtrip",
+								WorkspacePath: "/workspace", HasWorkspace: true, AgentID: "gemini",
+								Pinned: false, Status: "idle", EntryCount: 4,
 							},
+							Seq: 5,
+							Entries: []json.RawMessage{
+								json.RawMessage(`{"type":"user_prompt","id":"wrk_u_1","seq":0,"timestamp":"` + ts1 + `","text":"Create /tmp/test.txt inside sandbox","textSlice":{"offsetBytes":0,"lengthBytes":35,"totalBytes":35,"isComplete":true}}`),
+								json.RawMessage(`{"type":"assistant_message","id":"wrk_a_1","seq":1,"timestamp":"` + ts2 + `","text":"Created /tmp/test.txt successfully.","textSlice":{"offsetBytes":0,"lengthBytes":35,"totalBytes":35,"isComplete":true},"isStreaming":true}`),
+								json.RawMessage(`{"type":"assistant_message","id":"wrk_detached_1","seq":2,"timestamp":"` + ts3 + `","text":"Detached turn should be excluded","textSlice":{"offsetBytes":0,"lengthBytes":32,"totalBytes":32,"isComplete":true},"isStreaming":false,"detached":true}`),
+								json.RawMessage(`{"type":"assistant_message","id":"wrk_branch_1","seq":3,"timestamp":"` + ts4 + `","text":"Side-branch turn should be excluded","textSlice":{"offsetBytes":0,"lengthBytes":35,"totalBytes":35,"isComplete":true},"isStreaming":false,"branchId":"br_side_1"}`),
+							},
+							TotalEntryCount:    4,
+							HasMoreBefore:      false,
+							NextBeforeCursor:   nil,
+							PendingApprovalIDs: []string{},
 						})
 						rawSnap, _ := json.Marshal(snapEnv)
 						_ = ws.Write(readCtx, websocket.MessageText, rawSnap)
@@ -709,13 +719,22 @@ func TestWorkerCreateC2CHandoffAndOfflineFallback(t *testing.T) {
 				activeSessMu.Lock()
 				sid := activeSessID
 				activeSessMu.Unlock()
+				ts := env.now.Format(time.RFC3339)
 				snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
-					Header: protocol.SessionSummary{ID: sid, NodeID: "worker-handoff-1"},
-					Seq:    2,
-					Entries: []protocol.TranscriptEntry{
-						{ID: "c2c_u_1", Timestamp: env.now, Type: protocol.EntryTypeUserPrompt, Text: "sandbox prompt"},
-						{ID: "c2c_a_1", Timestamp: env.now, Type: protocol.EntryTypeAssistantMessage, Text: "sandbox answer"},
+					Header: protocol.SessionSummary{
+						ID: sid, NodeID: "worker-handoff-1", Title: "Worker Handoff",
+						WorkspacePath: "/workspace", HasWorkspace: true, AgentID: "gemini",
+						Pinned: false, Status: "idle", EntryCount: 2,
 					},
+					Seq: 2,
+					Entries: []json.RawMessage{
+						json.RawMessage(`{"type":"user_prompt","id":"c2c_u_1","seq":0,"timestamp":"` + ts + `","text":"sandbox prompt","textSlice":{"offsetBytes":0,"lengthBytes":14,"totalBytes":14,"isComplete":true}}`),
+						json.RawMessage(`{"type":"assistant_message","id":"c2c_a_1","seq":1,"timestamp":"` + ts + `","text":"sandbox answer","textSlice":{"offsetBytes":0,"lengthBytes":14,"totalBytes":14,"isComplete":true},"isStreaming":false}`),
+					},
+					TotalEntryCount:    2,
+					HasMoreBefore:      false,
+					NextBeforeCursor:   nil,
+					PendingApprovalIDs: []string{},
 				})
 				raw, _ := json.Marshal(snapEnv)
 				_ = workerWS.Write(readCtx, websocket.MessageText, raw)

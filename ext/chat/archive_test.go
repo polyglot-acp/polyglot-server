@@ -130,6 +130,20 @@ func writeWorkerEnvelope(ctx context.Context, ws *websocket.Conn, env protocol.E
 	_ = wsjson.Write(ctx, ws, env)
 }
 
+func archiveTestHeader(sessionID, nodeID, title string, entryCount int) map[string]any {
+	return map[string]any{
+		"id":            sessionID,
+		"nodeId":        nodeID,
+		"title":         title,
+		"workspacePath": "/workspace",
+		"hasWorkspace":  true,
+		"agentId":       "agy",
+		"pinned":        false,
+		"status":        "idle",
+		"entryCount":    entryCount,
+	}
+}
+
 func TestWorkerArchivalCompleteCatalogAndDetailDrain(t *testing.T) {
 	// Multi-byte UTF-8 prose split cleanly across two catalog pages ("你好，" = 9 bytes, "世界!" = 7 bytes).
 	fullProse := "你好，世界!"
@@ -149,14 +163,11 @@ func TestWorkerArchivalCompleteCatalogAndDetailDrain(t *testing.T) {
 			switch frame.Type {
 			case protocol.TypeSessionSubscribe:
 				snapPayload := map[string]any{
-					"header": map[string]any{
-						"id":     sessionID,
-						"nodeId": "worker-arch-complete",
-						"title":  "Complete Archival",
-					},
-					"seq":             10,
-					"totalEntryCount": 4,
-					"hasMoreBefore":   true,
+					"header":             archiveTestHeader(sessionID, "worker-arch-complete", "Complete Archival", 4),
+					"seq":                10,
+					"totalEntryCount":    4,
+					"hasMoreBefore":      true,
+					"pendingApprovalIds": []string{},
 					"nextBeforeCursor": map[string]any{
 						"entrySeq":    1,
 						"textEndByte": 9,
@@ -177,13 +188,15 @@ func TestWorkerArchivalCompleteCatalogAndDetailDrain(t *testing.T) {
 							"isStreaming": false,
 							"landedTrace": []map[string]any{
 								{
-									"type":      "thought",
-									"id":        "trace-th-1",
-									"seq":       0,
-									"timestamp": "2026-12-20T12:00:01Z",
-									"startedAt": "2026-12-20T12:00:01Z",
-									"details":   []map[string]any{{"kind": "thought", "byteSize": 22}},
-									"detailTag": "sha256:trace-th-1",
+									"type":        "thought",
+									"id":          "trace-th-1",
+									"seq":         0,
+									"timestamp":   "2026-12-20T12:00:01Z",
+									"startedAt":   "2026-12-20T12:00:01Z",
+									"completedAt": "2026-12-20T12:00:01Z",
+									"durationMs":  12,
+									"details":     []map[string]any{{"kind": "thought", "byteSize": 22, "count": 1}},
+									"detailTag":   "sha256:trace-th-1",
 								},
 							},
 						},
@@ -196,13 +209,14 @@ func TestWorkerArchivalCompleteCatalogAndDetailDrain(t *testing.T) {
 							"title":      "Edit app.go",
 							"kind":       "edit",
 							"status":     "completed",
+							"durationMs": 15,
 							"changedFiles": []map[string]any{
 								{"path": "src/app.go", "addedLines": 2, "removedLines": 1, "isDeleted": false},
 							},
 							"details": []map[string]any{
-								{"kind": "tool_input", "byteSize": 20},
-								{"kind": "diff", "byteSize": 18},
-								{"kind": "tool_output", "byteSize": 16},
+								{"kind": "tool_input", "byteSize": 20, "count": 1},
+								{"kind": "diff", "byteSize": 18, "count": 1},
+								{"kind": "tool_output", "byteSize": 16, "count": 2},
 							},
 							"detailTag": "sha256:tc-1",
 						},
@@ -215,9 +229,12 @@ func TestWorkerArchivalCompleteCatalogAndDetailDrain(t *testing.T) {
 							"workingDirectory": "/workspace",
 							"exitCode":         0,
 							"isRunning":        false,
+							"durationMs":       100,
+							"sharedWithAgent":  false,
+							"contextDelivered": false,
 							"details": []map[string]any{
-								{"kind": "shell_stdout", "byteSize": 6},
-								{"kind": "shell_stderr", "byteSize": 4},
+								{"kind": "shell_stdout", "byteSize": 6, "count": 1},
+								{"kind": "shell_stderr", "byteSize": 4, "count": 1},
 							},
 							"detailTag": "sha256:sh-1",
 						},
@@ -462,23 +479,26 @@ func TestWorkerArchivalPageLimitExceededCommitsPartialAndStopsWorker(t *testing.
 			switch frame.Type {
 			case protocol.TypeSessionSubscribe:
 				snapPayload := map[string]any{
-					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-pagelimit", "title": "Cap Test"},
-					"seq":              2,
-					"totalEntryCount":  1,
-					"hasMoreBefore":    false,
-					"nextBeforeCursor": nil,
+					"header":             archiveTestHeader(sessionID, "worker-arch-pagelimit", "Cap Test", 1),
+					"seq":                2,
+					"totalEntryCount":    1,
+					"hasMoreBefore":      false,
+					"nextBeforeCursor":   nil,
+					"pendingApprovalIds": []string{},
 					"entries": []map[string]any{
 						{
-							"type":       "tool_call",
-							"id":         "tc-huge",
-							"seq":        0,
-							"timestamp":  "2026-12-20T12:00:00Z",
-							"toolCallId": "call-huge",
-							"title":      "Huge log",
-							"kind":       "execute",
-							"status":     "completed",
-							"details":    []map[string]any{{"kind": "tool_output", "byteSize": 9999999}},
-							"detailTag":  "sha256:huge",
+							"type":         "tool_call",
+							"id":           "tc-huge",
+							"seq":          0,
+							"timestamp":    "2026-12-20T12:00:00Z",
+							"toolCallId":   "call-huge",
+							"title":        "Huge log",
+							"kind":         "execute",
+							"status":       "completed",
+							"durationMs":   10,
+							"changedFiles": []any{},
+							"details":      []map[string]any{{"kind": "tool_output", "byteSize": 9999999, "count": 1}},
+							"detailTag":    "sha256:huge",
 						},
 					},
 				}
@@ -561,11 +581,12 @@ func TestWorkerArchivalDeadlineExceededCommitsPartialAndStopsWorker(t *testing.T
 			}
 			if frame.Type == protocol.TypeSessionSubscribe {
 				snapPayload := map[string]any{
-					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-deadline", "title": "Deadline Test"},
-					"seq":              2,
-					"totalEntryCount":  2,
-					"hasMoreBefore":    false,
-					"nextBeforeCursor": nil,
+					"header":             archiveTestHeader(sessionID, "worker-arch-deadline", "Deadline Test", 2),
+					"seq":                2,
+					"totalEntryCount":    2,
+					"hasMoreBefore":      false,
+					"nextBeforeCursor":   nil,
+					"pendingApprovalIds": []string{},
 					"entries": []map[string]any{
 						{
 							"type":      "user_prompt",
@@ -576,16 +597,18 @@ func TestWorkerArchivalDeadlineExceededCommitsPartialAndStopsWorker(t *testing.T
 							"textSlice": map[string]any{"offsetBytes": 0, "lengthBytes": 16, "totalBytes": 16, "isComplete": true},
 						},
 						{
-							"type":       "tool_call",
-							"id":         "tc-stall",
-							"seq":        1,
-							"timestamp":  "2026-12-20T12:00:01Z",
-							"toolCallId": "call-stall",
-							"title":      "Stalled tool",
-							"kind":       "execute",
-							"status":     "completed",
-							"details":    []map[string]any{{"kind": "tool_output", "byteSize": 4096}},
-							"detailTag":  "sha256:stall",
+							"type":         "tool_call",
+							"id":           "tc-stall",
+							"seq":          1,
+							"timestamp":    "2026-12-20T12:00:01Z",
+							"toolCallId":   "call-stall",
+							"title":        "Stalled tool",
+							"kind":         "execute",
+							"status":       "completed",
+							"durationMs":   10,
+							"changedFiles": []any{},
+							"details":      []map[string]any{{"kind": "tool_output", "byteSize": 4096, "count": 1}},
+							"detailTag":    "sha256:stall",
 						},
 					},
 				}
@@ -635,35 +658,40 @@ func TestWorkerArchivalMidDrainWorkerDisconnectedCommitsPartialAndStopsWorker(t 
 			switch frame.Type {
 			case protocol.TypeSessionSubscribe:
 				snapPayload := map[string]any{
-					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-drop", "title": "Drop Test"},
-					"seq":              2,
-					"totalEntryCount":  2,
-					"hasMoreBefore":    false,
-					"nextBeforeCursor": nil,
+					"header":             archiveTestHeader(sessionID, "worker-arch-drop", "Drop Test", 2),
+					"seq":                2,
+					"totalEntryCount":    2,
+					"hasMoreBefore":      false,
+					"nextBeforeCursor":   nil,
+					"pendingApprovalIds": []string{},
 					"entries": []map[string]any{
 						{
-							"type":       "tool_call",
-							"id":         "tc-ok",
-							"seq":        0,
-							"timestamp":  "2026-12-20T12:00:00Z",
-							"toolCallId": "call-ok",
-							"title":      "Fast tool",
-							"kind":       "read",
-							"status":     "completed",
-							"details":    []map[string]any{{"kind": "tool_output", "byteSize": 9}},
-							"detailTag":  "sha256:ok",
+							"type":         "tool_call",
+							"id":           "tc-ok",
+							"seq":          0,
+							"timestamp":    "2026-12-20T12:00:00Z",
+							"toolCallId":   "call-ok",
+							"title":        "Fast tool",
+							"kind":         "read",
+							"status":       "completed",
+							"durationMs":   5,
+							"changedFiles": []any{},
+							"details":      []map[string]any{{"kind": "tool_output", "byteSize": 9, "count": 1}},
+							"detailTag":    "sha256:ok",
 						},
 						{
-							"type":       "tool_call",
-							"id":         "tc-drop",
-							"seq":        1,
-							"timestamp":  "2026-12-20T12:00:01Z",
-							"toolCallId": "call-drop",
-							"title":      "Dropped tool",
-							"kind":       "execute",
-							"status":     "completed",
-							"details":    []map[string]any{{"kind": "tool_output", "byteSize": 8192}},
-							"detailTag":  "sha256:drop",
+							"type":         "tool_call",
+							"id":           "tc-drop",
+							"seq":          1,
+							"timestamp":    "2026-12-20T12:00:01Z",
+							"toolCallId":   "call-drop",
+							"title":        "Dropped tool",
+							"kind":         "execute",
+							"status":       "completed",
+							"durationMs":   12,
+							"changedFiles": []any{},
+							"details":      []map[string]any{{"kind": "tool_output", "byteSize": 8192, "count": 1}},
+							"detailTag":    "sha256:drop",
 						},
 					},
 				}
@@ -724,11 +752,16 @@ func TestWorkerArchivalMidDrainWorkerDisconnectedCommitsPartialAndStopsWorker(t 
 	}
 }
 
-func TestWorkerArchivalLegacyFullEntriesPersistedVerbatimWithoutArchiveIncomplete(t *testing.T) {
+func TestWorkerArchivalRejectsLegacyNonCatalogSnapshotAndFailsClosed(t *testing.T) {
 	var detailRequests atomic.Int32
 	var pageRequests atomic.Int32
+	var rejectedInvalidPayload atomic.Bool
 
-	env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-legacy", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+	limits := &ArchiveLimits{
+		InitialSnapshotTimeout: 200 * time.Millisecond,
+		DrainDeadline:          5 * time.Second,
+	}
+	env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, limits, "worker-arch-legacy", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
 		for {
 			_, raw, err := ws.Read(ctx)
 			if err != nil {
@@ -742,7 +775,7 @@ func TestWorkerArchivalLegacyFullEntriesPersistedVerbatimWithoutArchiveIncomplet
 			case protocol.TypeSessionSubscribe:
 				// Pre-ADR-0007 daemon snapshot: full inline entries, no totalEntryCount/details/detailTag.
 				snapPayload := map[string]any{
-					"header": map[string]any{"id": sessionID, "nodeId": "worker-arch-legacy", "title": "Legacy Worker"},
+					"header": archiveTestHeader(sessionID, "worker-arch-legacy", "Legacy Worker", 3),
 					"seq":    3,
 					"entries": []map[string]any{
 						{
@@ -780,6 +813,11 @@ func TestWorkerArchivalLegacyFullEntriesPersistedVerbatimWithoutArchiveIncomplet
 				resp.NodeID = "worker-arch-legacy"
 				resp.CorrelationID = frame.ID
 				writeWorkerEnvelope(ctx, ws, resp)
+			case protocol.TypeError:
+				ep, err := protocol.DecodePayload[protocol.ErrorPayload](frame)
+				if err == nil && ep.Code == "invalid_payload" {
+					rejectedInvalidPayload.Store(true)
+				}
 			case protocol.TypeSessionEntriesPage:
 				pageRequests.Add(1)
 			case protocol.TypeSessionEntryDetailGet:
@@ -790,27 +828,16 @@ func TestWorkerArchivalLegacyFullEntriesPersistedVerbatimWithoutArchiveIncomplet
 
 	entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
 	if !stopped.Load() {
-		t.Fatalf("expected StopWorker after legacy archival")
+		t.Fatalf("expected StopWorker to proceed even when legacy snapshot is rejected")
+	}
+	if !rejectedInvalidPayload.Load() {
+		t.Fatalf("expected Hub strict gate to reject legacy non-catalog snapshot with invalid_payload")
 	}
 	if detailRequests.Load() != 0 || pageRequests.Load() != 0 {
-		t.Fatalf("legacy snapshot must not issue detail/page RPCs (got detail=%d page=%d)", detailRequests.Load(), pageRequests.Load())
+		t.Fatalf("rejected legacy snapshot must not issue detail/page RPCs (got detail=%d page=%d)", detailRequests.Load(), pageRequests.Load())
 	}
-	if len(entries) != 3 {
-		t.Fatalf("expected 3 legacy entries persisted verbatim, got %d", len(entries))
-	}
-	for i, e := range entries {
-		if e.ArchiveIncomplete || e.ArchiveIncompleteReason != "" {
-			t.Fatalf("legacy entry[%d] must NOT set archiveIncomplete: %+v", i, e)
-		}
-	}
-	if entries[0].Text != "legacy inline reasoning text" {
-		t.Fatalf("legacy thought text lost: %q", entries[0].Text)
-	}
-	if string(entries[1].RawInput) != `{"path":"config.yaml"}` || string(entries[1].RawOutput) != `{"lines":42}` || len(entries[1].Content) != 1 {
-		t.Fatalf("legacy tool_call fields lost: input=%s output=%s content=%v", string(entries[1].RawInput), string(entries[1].RawOutput), entries[1].Content)
-	}
-	if entries[2].Stdout != "ok\n" {
-		t.Fatalf("legacy local_shell stdout lost: %q", entries[2].Stdout)
+	if len(entries) != 0 {
+		t.Fatalf("legacy non-catalog snapshot must fail closed without persisting unvalidated entries, got %d", len(entries))
 	}
 }
 
@@ -899,11 +926,12 @@ func TestWorkerArchivalMarksIncompleteOnProseSliceGapWithoutAbort(t *testing.T) 
 			}
 			if frame.Type == protocol.TypeSessionSubscribe {
 				snapPayload := map[string]any{
-					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-gap", "title": "Gap Test"},
-					"seq":              1,
-					"totalEntryCount":  1,
-					"hasMoreBefore":    false,
-					"nextBeforeCursor": nil,
+					"header":             archiveTestHeader(sessionID, "worker-arch-gap", "Gap Test", 1),
+					"seq":                1,
+					"totalEntryCount":    1,
+					"hasMoreBefore":      false,
+					"nextBeforeCursor":   nil,
+					"pendingApprovalIds": []string{},
 					"entries": []map[string]any{
 						{
 							"type":      "assistant_message",
@@ -958,11 +986,12 @@ func TestWorkerArchivalMarksIncompleteOnMissingPageCursor(t *testing.T) {
 				}
 				if frame.Type == protocol.TypeSessionSubscribe {
 					snapPayload := map[string]any{
-						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-nocursor-cat", "title": "Cursor Test"},
-						"seq":              2,
-						"totalEntryCount":  5,
-						"hasMoreBefore":    true,
-						"nextBeforeCursor": nil,
+						"header":             archiveTestHeader(sessionID, "worker-arch-nocursor-cat", "Cursor Test", 5),
+						"seq":                2,
+						"totalEntryCount":    5,
+						"hasMoreBefore":      true,
+						"nextBeforeCursor":   nil,
+						"pendingApprovalIds": []string{},
 						"entries": []map[string]any{
 							{
 								"type":      "user_prompt",
@@ -1006,23 +1035,26 @@ func TestWorkerArchivalMarksIncompleteOnMissingPageCursor(t *testing.T) {
 				switch frame.Type {
 				case protocol.TypeSessionSubscribe:
 					snapPayload := map[string]any{
-						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-nocursor-det", "title": "Detail Cursor Test"},
-						"seq":              1,
-						"totalEntryCount":  1,
-						"hasMoreBefore":    false,
-						"nextBeforeCursor": nil,
+						"header":             archiveTestHeader(sessionID, "worker-arch-nocursor-det", "Detail Cursor Test", 1),
+						"seq":                1,
+						"totalEntryCount":    1,
+						"hasMoreBefore":      false,
+						"nextBeforeCursor":   nil,
+						"pendingApprovalIds": []string{},
 						"entries": []map[string]any{
 							{
-								"type":       "tool_call",
-								"id":         "tc-nc",
-								"seq":        0,
-								"timestamp":  "2026-12-20T12:00:00Z",
-								"toolCallId": "call-nc",
-								"title":      "Run",
-								"kind":       "execute",
-								"status":     "completed",
-								"details":    []map[string]any{{"kind": "tool_output", "byteSize": 50}},
-								"detailTag":  "sha256:nc",
+								"type":         "tool_call",
+								"id":           "tc-nc",
+								"seq":          0,
+								"timestamp":    "2026-12-20T12:00:00Z",
+								"toolCallId":   "call-nc",
+								"title":        "Run",
+								"kind":         "execute",
+								"status":       "completed",
+								"durationMs":   5,
+								"changedFiles": []any{},
+								"details":      []map[string]any{{"kind": "tool_output", "byteSize": 50, "count": 1}},
+								"detailTag":    "sha256:nc",
 							},
 						},
 					}
@@ -1069,10 +1101,16 @@ func TestWorkerArchivalMarksIncompleteOnMissingPageCursor(t *testing.T) {
 	})
 }
 
-// Item 5 regression: malformed/unparseable entry skipped during archival decode
-// MUST mark archiveIncomplete = true (malformed_entry).
-func TestWorkerArchivalMarksIncompleteOnMalformedEntry(t *testing.T) {
-	env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, nil, "worker-arch-malformed", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
+// ADR 0007 PR S2 regression: malformed entries inside a worker snapshot are rejected
+// at the Hub strict schema gate with invalid_payload, failing archival closed without
+// persisting corrupt entries or blocking teardown.
+func TestWorkerArchivalRejectsMalformedCatalogSnapshotAtHubGate(t *testing.T) {
+	var rejectedInvalidPayload atomic.Bool
+	limits := &ArchiveLimits{
+		InitialSnapshotTimeout: 200 * time.Millisecond,
+		DrainDeadline:          5 * time.Second,
+	}
+	env, mgr, sid, stopped, _ := setupWorkerArchiveTest(t, limits, "worker-arch-malformed", func(ctx context.Context, ws *websocket.Conn, sessionID string) {
 		for {
 			_, raw, err := ws.Read(ctx)
 			if err != nil {
@@ -1082,13 +1120,15 @@ func TestWorkerArchivalMarksIncompleteOnMalformedEntry(t *testing.T) {
 			if json.Unmarshal(raw, &frame) != nil {
 				continue
 			}
-			if frame.Type == protocol.TypeSessionSubscribe {
+			switch frame.Type {
+			case protocol.TypeSessionSubscribe:
 				snapPayload := map[string]any{
-					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-malformed", "title": "Malformed Test"},
-					"seq":              2,
-					"totalEntryCount":  2,
-					"hasMoreBefore":    false,
-					"nextBeforeCursor": nil,
+					"header":             archiveTestHeader(sessionID, "worker-arch-malformed", "Malformed Test", 2),
+					"seq":                2,
+					"totalEntryCount":    2,
+					"hasMoreBefore":      false,
+					"nextBeforeCursor":   nil,
+					"pendingApprovalIds": []string{},
 					"entries": []any{
 						map[string]any{
 							"type":      "user_prompt",
@@ -1116,17 +1156,24 @@ func TestWorkerArchivalMarksIncompleteOnMalformedEntry(t *testing.T) {
 				resp.NodeID = "worker-arch-malformed"
 				resp.CorrelationID = frame.ID
 				writeWorkerEnvelope(ctx, ws, resp)
+			case protocol.TypeError:
+				ep, err := protocol.DecodePayload[protocol.ErrorPayload](frame)
+				if err == nil && ep.Code == "invalid_payload" {
+					rejectedInvalidPayload.Store(true)
+				}
 			}
 		}
 	})
 
 	entries := switchWorkerToDirectAndReload(t, env, mgr, sid)
-	if !stopped.Load() || len(entries) != 1 {
-		t.Fatalf("expected worker stopped with 1 surviving entry, stopped=%v len=%d", stopped.Load(), len(entries))
+	if !stopped.Load() {
+		t.Fatalf("expected worker stopped after malformed snapshot rejection")
 	}
-	if !entries[0].ArchiveIncomplete || entries[0].ArchiveIncompleteReason != protocol.ArchiveIncompleteReasonMalformedEntry {
-		t.Fatalf("expected malformed_entry, got incomplete=%v reason=%q",
-			entries[0].ArchiveIncomplete, entries[0].ArchiveIncompleteReason)
+	if !rejectedInvalidPayload.Load() {
+		t.Fatalf("expected Hub strict gate to reject malformed snapshot with invalid_payload")
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected malformed snapshot to fail closed with 0 persisted entries, got %d", len(entries))
 	}
 }
 
@@ -1149,23 +1196,26 @@ func TestWorkerArchivalImageFetchFailureMarksIncompleteWhileOverCapRemainsComple
 				switch frame.Type {
 				case protocol.TypeSessionSubscribe:
 					snapPayload := map[string]any{
-						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-img-fail", "title": "Img Fail"},
-						"seq":              1,
-						"totalEntryCount":  1,
-						"hasMoreBefore":    false,
-						"nextBeforeCursor": nil,
+						"header":             archiveTestHeader(sessionID, "worker-arch-img-fail", "Img Fail", 1),
+						"seq":                1,
+						"totalEntryCount":    1,
+						"hasMoreBefore":      false,
+						"nextBeforeCursor":   nil,
+						"pendingApprovalIds": []string{},
 						"entries": []map[string]any{
 							{
-								"type":       "tool_call",
-								"id":         "tc-img-fail",
-								"seq":        0,
-								"timestamp":  "2026-12-20T12:00:00Z",
-								"toolCallId": "call-img-fail",
-								"title":      "Generate image",
-								"kind":       "other",
-								"status":     "completed",
-								"details":    []map[string]any{{"kind": "image", "byteSize": 1024, "count": 1}},
-								"detailTag":  "sha256:img-fail",
+								"type":         "tool_call",
+								"id":           "tc-img-fail",
+								"seq":          0,
+								"timestamp":    "2026-12-20T12:00:00Z",
+								"toolCallId":   "call-img-fail",
+								"title":        "Generate image",
+								"kind":         "other",
+								"status":       "completed",
+								"durationMs":   10,
+								"changedFiles": []any{},
+								"details":      []map[string]any{{"kind": "image", "byteSize": 1024, "count": 1}},
+								"detailTag":    "sha256:img-fail",
 							},
 						},
 					}
@@ -1188,7 +1238,7 @@ func TestWorkerArchivalImageFetchFailureMarksIncompleteWhileOverCapRemainsComple
 								AssetID:        "asset-1",
 								MimeType:       "image/png",
 								ByteSize:       1024,
-								SHA256:         "deadbeef",
+								SHA256:         strings.Repeat("ab", 32),
 								Source: &protocol.EntryAssetSource{
 									Kind:      protocol.FileStreamSourceKindEntryAsset,
 									SessionID: sessionID,
@@ -1250,23 +1300,26 @@ func TestWorkerArchivalImageFetchFailureMarksIncompleteWhileOverCapRemainsComple
 				switch frame.Type {
 				case protocol.TypeSessionSubscribe:
 					snapPayload := map[string]any{
-						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-img-overcap", "title": "Img Overcap"},
-						"seq":              1,
-						"totalEntryCount":  1,
-						"hasMoreBefore":    false,
-						"nextBeforeCursor": nil,
+						"header":             archiveTestHeader(sessionID, "worker-arch-img-overcap", "Img Overcap", 1),
+						"seq":                1,
+						"totalEntryCount":    1,
+						"hasMoreBefore":      false,
+						"nextBeforeCursor":   nil,
+						"pendingApprovalIds": []string{},
 						"entries": []map[string]any{
 							{
-								"type":       "tool_call",
-								"id":         "tc-img-huge",
-								"seq":        0,
-								"timestamp":  "2026-12-20T12:00:00Z",
-								"toolCallId": "call-img-huge",
-								"title":      "Generate huge image",
-								"kind":       "other",
-								"status":     "completed",
-								"details":    []map[string]any{{"kind": "image", "byteSize": 5 << 20, "count": 1}},
-								"detailTag":  "sha256:img-huge",
+								"type":         "tool_call",
+								"id":           "tc-img-huge",
+								"seq":          0,
+								"timestamp":    "2026-12-20T12:00:00Z",
+								"toolCallId":   "call-img-huge",
+								"title":        "Generate huge image",
+								"kind":         "other",
+								"status":       "completed",
+								"durationMs":   10,
+								"changedFiles": []any{},
+								"details":      []map[string]any{{"kind": "image", "byteSize": 5 << 20, "count": 1}},
+								"detailTag":    "sha256:img-huge",
 							},
 						},
 					}
@@ -1289,7 +1342,7 @@ func TestWorkerArchivalImageFetchFailureMarksIncompleteWhileOverCapRemainsComple
 								AssetID:        "asset-huge",
 								MimeType:       "image/png",
 								ByteSize:       5 << 20, // > 4 MiB per-image cap
-								SHA256:         "cafebabe",
+								SHA256:         strings.Repeat("cd", 32),
 								Source: &protocol.EntryAssetSource{
 									Kind:      protocol.FileStreamSourceKindEntryAsset,
 									SessionID: sessionID,
@@ -1343,23 +1396,26 @@ func TestWorkerArchivalContentOnlyToolOutputPreservesContentAndKeepsRawOutputEmp
 			switch frame.Type {
 			case protocol.TypeSessionSubscribe:
 				snapPayload := map[string]any{
-					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-content-only", "title": "Content Only"},
-					"seq":              1,
-					"totalEntryCount":  1,
-					"hasMoreBefore":    false,
-					"nextBeforeCursor": nil,
+					"header":             archiveTestHeader(sessionID, "worker-arch-content-only", "Content Only", 1),
+					"seq":                1,
+					"totalEntryCount":    1,
+					"hasMoreBefore":      false,
+					"nextBeforeCursor":   nil,
+					"pendingApprovalIds": []string{},
 					"entries": []map[string]any{
 						{
-							"type":       "tool_call",
-							"id":         "tc-content-only",
-							"seq":        0,
-							"timestamp":  "2026-12-20T12:00:00Z",
-							"toolCallId": "call-content-only",
-							"title":      "Inspect file",
-							"kind":       "read",
-							"status":     "completed",
-							"details":    []map[string]any{{"kind": "tool_output", "byteSize": 26}},
-							"detailTag":  "sha256:content-only",
+							"type":         "tool_call",
+							"id":           "tc-content-only",
+							"seq":          0,
+							"timestamp":    "2026-12-20T12:00:00Z",
+							"toolCallId":   "call-content-only",
+							"title":        "Inspect file",
+							"kind":         "read",
+							"status":       "completed",
+							"durationMs":   5,
+							"changedFiles": []any{},
+							"details":      []map[string]any{{"kind": "tool_output", "byteSize": 26, "count": 1}},
+							"detailTag":    "sha256:content-only",
 						},
 					},
 				}
@@ -1437,47 +1493,54 @@ func TestWorkerArchivalTotalImageBudgetCapsHubMemoryAndMarksOverflowIncomplete(t
 			switch frame.Type {
 			case protocol.TypeSessionSubscribe:
 				snapPayload := map[string]any{
-					"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-img-budget", "title": "Img Budget"},
-					"seq":              3,
-					"totalEntryCount":  3,
-					"hasMoreBefore":    false,
-					"nextBeforeCursor": nil,
+					"header":             archiveTestHeader(sessionID, "worker-arch-img-budget", "Img Budget", 3),
+					"seq":                3,
+					"totalEntryCount":    3,
+					"hasMoreBefore":      false,
+					"nextBeforeCursor":   nil,
+					"pendingApprovalIds": []string{},
 					"entries": []map[string]any{
 						{
-							"type":       "tool_call",
-							"id":         "tc-img-1",
-							"seq":        0,
-							"timestamp":  "2026-12-20T12:00:00Z",
-							"toolCallId": "call-img-1",
-							"title":      "Image 1",
-							"kind":       "other",
-							"status":     "completed",
-							"details":    []map[string]any{{"kind": "image", "byteSize": len(imgBytes), "count": 1}},
-							"detailTag":  "sha256:img-1",
+							"type":         "tool_call",
+							"id":           "tc-img-1",
+							"seq":          0,
+							"timestamp":    "2026-12-20T12:00:00Z",
+							"toolCallId":   "call-img-1",
+							"title":        "Image 1",
+							"kind":         "other",
+							"status":       "completed",
+							"durationMs":   10,
+							"changedFiles": []any{},
+							"details":      []map[string]any{{"kind": "image", "byteSize": len(imgBytes), "count": 1}},
+							"detailTag":    "sha256:img-1",
 						},
 						{
-							"type":       "tool_call",
-							"id":         "tc-img-2",
-							"seq":        1,
-							"timestamp":  "2026-12-20T12:00:01Z",
-							"toolCallId": "call-img-2",
-							"title":      "Image 2",
-							"kind":       "other",
-							"status":     "completed",
-							"details":    []map[string]any{{"kind": "image", "byteSize": len(imgBytes), "count": 1}},
-							"detailTag":  "sha256:img-2",
+							"type":         "tool_call",
+							"id":           "tc-img-2",
+							"seq":          1,
+							"timestamp":    "2026-12-20T12:00:01Z",
+							"toolCallId":   "call-img-2",
+							"title":        "Image 2",
+							"kind":         "other",
+							"status":       "completed",
+							"durationMs":   10,
+							"changedFiles": []any{},
+							"details":      []map[string]any{{"kind": "image", "byteSize": len(imgBytes), "count": 1}},
+							"detailTag":    "sha256:img-2",
 						},
 						{
-							"type":       "tool_call",
-							"id":         "tc-after",
-							"seq":        2,
-							"timestamp":  "2026-12-20T12:00:02Z",
-							"toolCallId": "call-after",
-							"title":      "Text tool after budget",
-							"kind":       "read",
-							"status":     "completed",
-							"details":    []map[string]any{{"kind": "tool_output", "byteSize": 11}},
-							"detailTag":  "sha256:after",
+							"type":         "tool_call",
+							"id":           "tc-after",
+							"seq":          2,
+							"timestamp":    "2026-12-20T12:00:02Z",
+							"toolCallId":   "call-after",
+							"title":        "Text tool after budget",
+							"kind":         "read",
+							"status":       "completed",
+							"durationMs":   5,
+							"changedFiles": []any{},
+							"details":      []map[string]any{{"kind": "tool_output", "byteSize": 11, "count": 1}},
+							"detailTag":    "sha256:after",
 						},
 					},
 				}
@@ -1503,7 +1566,7 @@ func TestWorkerArchivalTotalImageBudgetCapsHubMemoryAndMarksOverflowIncomplete(t
 							AssetID:        assetID,
 							MimeType:       "image/png",
 							ByteSize:       int64(len(imgBytes)),
-							SHA256:         "0123456789abcdef",
+							SHA256:         strings.Repeat("ef", 32),
 							Source: &protocol.EntryAssetSource{
 								Kind:      protocol.FileStreamSourceKindEntryAsset,
 								SessionID: sessionID,
@@ -1623,23 +1686,26 @@ func TestWorkerArchivalDetailSliceGapEmptyItemsAndEmptyAbortFailClosed(t *testin
 				switch frame.Type {
 				case protocol.TypeSessionSubscribe:
 					snapPayload := map[string]any{
-						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-det-gap", "title": "Det Gap"},
-						"seq":              1,
-						"totalEntryCount":  1,
-						"hasMoreBefore":    false,
-						"nextBeforeCursor": nil,
+						"header":             archiveTestHeader(sessionID, "worker-arch-det-gap", "Det Gap", 1),
+						"seq":                1,
+						"totalEntryCount":    1,
+						"hasMoreBefore":      false,
+						"nextBeforeCursor":   nil,
+						"pendingApprovalIds": []string{},
 						"entries": []map[string]any{
 							{
-								"type":       "tool_call",
-								"id":         "tc-det-gap",
-								"seq":        0,
-								"timestamp":  "2026-12-20T12:00:00Z",
-								"toolCallId": "call-det-gap",
-								"title":      "Truncated detail",
-								"kind":       "execute",
-								"status":     "completed",
-								"details":    []map[string]any{{"kind": "tool_output", "byteSize": 50}},
-								"detailTag":  "sha256:det-gap",
+								"type":         "tool_call",
+								"id":           "tc-det-gap",
+								"seq":          0,
+								"timestamp":    "2026-12-20T12:00:00Z",
+								"toolCallId":   "call-det-gap",
+								"title":        "Truncated detail",
+								"kind":         "execute",
+								"status":       "completed",
+								"durationMs":   5,
+								"changedFiles": []any{},
+								"details":      []map[string]any{{"kind": "tool_output", "byteSize": 50, "count": 1}},
+								"detailTag":    "sha256:det-gap",
 							},
 						},
 					}
@@ -1698,23 +1764,26 @@ func TestWorkerArchivalDetailSliceGapEmptyItemsAndEmptyAbortFailClosed(t *testin
 				switch frame.Type {
 				case protocol.TypeSessionSubscribe:
 					snapPayload := map[string]any{
-						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-det-empty", "title": "Det Empty"},
-						"seq":              1,
-						"totalEntryCount":  1,
-						"hasMoreBefore":    false,
-						"nextBeforeCursor": nil,
+						"header":             archiveTestHeader(sessionID, "worker-arch-det-empty", "Det Empty", 1),
+						"seq":                1,
+						"totalEntryCount":    1,
+						"hasMoreBefore":      false,
+						"nextBeforeCursor":   nil,
+						"pendingApprovalIds": []string{},
 						"entries": []map[string]any{
 							{
-								"type":       "tool_call",
-								"id":         "tc-det-empty",
-								"seq":        0,
-								"timestamp":  "2026-12-20T12:00:00Z",
-								"toolCallId": "call-det-empty",
-								"title":      "Empty detail",
-								"kind":       "execute",
-								"status":     "completed",
-								"details":    []map[string]any{{"kind": "tool_output", "byteSize": 100}},
-								"detailTag":  "sha256:det-empty",
+								"type":         "tool_call",
+								"id":           "tc-det-empty",
+								"seq":          0,
+								"timestamp":    "2026-12-20T12:00:00Z",
+								"toolCallId":   "call-det-empty",
+								"title":        "Empty detail",
+								"kind":         "execute",
+								"status":       "completed",
+								"durationMs":   5,
+								"changedFiles": []any{},
+								"details":      []map[string]any{{"kind": "tool_output", "byteSize": 100, "count": 1}},
+								"detailTag":    "sha256:det-empty",
 							},
 						},
 					}
@@ -1762,12 +1831,13 @@ func TestWorkerArchivalDetailSliceGapEmptyItemsAndEmptyAbortFailClosed(t *testin
 				}
 				if frame.Type == protocol.TypeSessionSubscribe {
 					snapPayload := map[string]any{
-						"header":           map[string]any{"id": sessionID, "nodeId": "worker-arch-empty-abort", "title": "Empty Abort"},
-						"seq":              10,
-						"totalEntryCount":  50,
-						"hasMoreBefore":    true,
-						"nextBeforeCursor": nil,
-						"entries":          []map[string]any{},
+						"header":             archiveTestHeader(sessionID, "worker-arch-empty-abort", "Empty Abort", 50),
+						"seq":                10,
+						"totalEntryCount":    50,
+						"hasMoreBefore":      true,
+						"nextBeforeCursor":   nil,
+						"pendingApprovalIds": []string{},
+						"entries":            []map[string]any{},
 					}
 					resp, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, snapPayload)
 					resp.NodeID = "worker-arch-empty-abort"

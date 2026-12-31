@@ -28,7 +28,6 @@ func TestHubSyncFromSeqDeltaReplayAndPromptIdempotency(t *testing.T) {
 	// Node emits 3 sequential deltas (seq 1, 2, 3) into Hub's sync ring buffer.
 	for seq := int64(1); seq <= 3; seq++ {
 		deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-			NodeID:    "node-sync",
 			SessionID: "sess-1",
 			Seq:       seq,
 			Ops: []protocol.TranscriptDeltaOp{
@@ -151,13 +150,16 @@ func TestHubPaginationRPCRelayAndInventoryCounts(t *testing.T) {
 		t.Fatalf("expected tailLimit=50 forwarded to node, got %+v (err=%v)", subPayload, err)
 	}
 
-	// 3. Client sends session.entries.page -> Hub relays correlated RPC to Node and routes ack back to Client.
-	before := 40
+	// 3. Client sends ADR 0007 session.entries.page -> Hub relays correlated RPC to Node and routes session.entries.page.result back to Client.
+	maxEntries := 25
 	pageReq, _ := protocol.NewEnvelope(protocol.TypeSessionEntriesPage, protocol.SessionEntriesPagePayload{
 		NodeID:    "node-page",
 		SessionID: "sess-a",
-		BeforeSeq: &before,
-		Limit:     25,
+		BeforeCursor: &protocol.CatalogPageCursor{
+			EntrySeq:    40,
+			TextEndByte: nil,
+		},
+		MaxEntries: &maxEntries,
 	})
 	writeEnvelope(t, clientWS, pageReq)
 
@@ -165,19 +167,20 @@ func TestHubPaginationRPCRelayAndInventoryCounts(t *testing.T) {
 	if pageFwd.CorrelationID != pageReq.ID {
 		t.Fatalf("session.entries.page corr=%q, want %q", pageFwd.CorrelationID, pageReq.ID)
 	}
-	pageReply, _ := protocol.NewEnvelope(protocol.TypeAck, map[string]any{
-		"ok":            true,
-		"sessionId":     "sess-a",
-		"entries":       []any{},
-		"hasMoreBefore": false,
+	pageReply, _ := protocol.NewEnvelope(protocol.TypeSessionEntriesPageResult, protocol.SessionEntriesPageResultPayload{
+		SessionID:        "sess-a",
+		Entries:          []json.RawMessage{},
+		TotalEntryCount:  40,
+		HasMoreBefore:    false,
+		NextBeforeCursor: nil,
 	})
 	pageReply.CorrelationID = pageFwd.CorrelationID
 	pageReply.NodeID = "node-page"
 	writeEnvelope(t, nodeWS, pageReply)
 
-	clientPageAck := readUntilType(t, clientWS, protocol.TypeAck)
-	if clientPageAck.CorrelationID != pageReq.ID {
-		t.Fatalf("client page ack corr=%q, want %q", clientPageAck.CorrelationID, pageReq.ID)
+	clientPageRes := readUntilType(t, clientWS, protocol.TypeSessionEntriesPageResult)
+	if clientPageRes.CorrelationID != pageReq.ID {
+		t.Fatalf("client page result corr=%q, want %q", clientPageRes.CorrelationID, pageReq.ID)
 	}
 
 	// 4. Client sends node.sessions.list -> Hub relays correlated RPC to Node and routes ack back to Client.
@@ -311,7 +314,6 @@ func TestHubUnsubscribeInvalidatesDeltaCacheAndResumesNodeRelay(t *testing.T) {
 	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
 
 	delta1, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:    "node-resume",
 		SessionID: "sess-1",
 		Seq:       1,
 		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "a"}},
@@ -330,7 +332,6 @@ func TestHubUnsubscribeInvalidatesDeltaCacheAndResumesNodeRelay(t *testing.T) {
 
 	// Simulate an in-flight delta emitted by Node right before processing session.unsubscribe.
 	inflightDelta, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:    "node-resume",
 		SessionID: "sess-1",
 		Seq:       2,
 		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "b"}},
@@ -530,10 +531,25 @@ func TestHubCorrelatedSnapshotUnicastAndUncorrelatedBroadcast(t *testing.T) {
 	_ = readUntilType(t, phoneWS, protocol.TypeAck)
 	fwdSubPhone := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
 
+	snapHeader := map[string]any{
+		"id":            "sess-1",
+		"nodeId":        "node-snap-uni",
+		"title":         "Snapshot Unicast",
+		"workspacePath": "/repo",
+		"hasWorkspace":  true,
+		"agentId":       "agy",
+		"pinned":        false,
+		"status":        "running",
+		"entryCount":    0,
+	}
 	snapPhone, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
-		"header":  map[string]any{"id": "sess-1", "nodeId": "node-snap-uni", "status": "running"},
-		"seq":     10,
-		"entries": []any{},
+		"header":             snapHeader,
+		"seq":                10,
+		"entries":            []any{},
+		"totalEntryCount":    0,
+		"hasMoreBefore":      false,
+		"nextBeforeCursor":   nil,
+		"pendingApprovalIds": []string{},
 	})
 	snapPhone.NodeID = "node-snap-uni"
 	snapPhone.CorrelationID = fwdSubPhone.CorrelationID
@@ -556,16 +572,19 @@ func TestHubCorrelatedSnapshotUnicastAndUncorrelatedBroadcast(t *testing.T) {
 	fwdSubWeb := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
 
 	snapWeb, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
-		"header":  map[string]any{"id": "sess-1", "nodeId": "node-snap-uni", "status": "running"},
-		"seq":     12,
-		"entries": []any{},
+		"header":             snapHeader,
+		"seq":                12,
+		"entries":            []any{},
+		"totalEntryCount":    0,
+		"hasMoreBefore":      false,
+		"nextBeforeCursor":   nil,
+		"pendingApprovalIds": []string{},
 	})
 	snapWeb.NodeID = "node-snap-uni"
 	snapWeb.CorrelationID = fwdSubWeb.CorrelationID
 	writeEnvelope(t, nodeWS, snapWeb)
 
 	delta13, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:    "node-snap-uni",
 		SessionID: "sess-1",
 		Seq:       13,
 		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "live"}},
@@ -592,9 +611,13 @@ func TestHubCorrelatedSnapshotUnicastAndUncorrelatedBroadcast(t *testing.T) {
 
 	// 3. Uncorrelated snapshot (e.g. node-reconnect resync) still broadcasts to all subscribers.
 	broadcastSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
-		"header":  map[string]any{"id": "sess-1", "nodeId": "node-snap-uni", "status": "running"},
-		"seq":     14,
-		"entries": []any{},
+		"header":             snapHeader,
+		"seq":                14,
+		"entries":            []any{},
+		"totalEntryCount":    0,
+		"hasMoreBefore":      false,
+		"nextBeforeCursor":   nil,
+		"pendingApprovalIds": []string{},
 	})
 	broadcastSnap.NodeID = "node-snap-uni"
 	writeEnvelope(t, nodeWS, broadcastSnap)
@@ -611,7 +634,6 @@ func TestHubCorrelatedSnapshotUnicastAndUncorrelatedBroadcast(t *testing.T) {
 	_ = readUntilType(t, webWS, protocol.TypeAck)
 
 	delta15, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:    "node-snap-uni",
 		SessionID: "sess-1",
 		Seq:       15,
 		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "still-here"}},

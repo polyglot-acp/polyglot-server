@@ -578,6 +578,10 @@ func (h *Hub) handleNodeSessionsList(peer *Peer, env protocol.Envelope) {
 }
 
 func (h *Hub) handleSessionEntriesPage(peer *Peer, env protocol.Envelope) {
+	if err := protocol.ValidatePayload(protocol.TypeSessionEntriesPage, env.Payload); err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
 	payload, err := protocol.DecodePayload[protocol.SessionEntriesPagePayload](env)
 	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
@@ -598,6 +602,10 @@ func (h *Hub) handleSessionEntriesPage(peer *Peer, env protocol.Envelope) {
 }
 
 func (h *Hub) handleSessionEntryDetailGet(peer *Peer, env protocol.Envelope) {
+	if err := protocol.ValidatePayload(protocol.TypeSessionEntryDetailGet, env.Payload); err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
 	payload, err := protocol.DecodePayload[protocol.SessionEntryDetailGetPayload](env)
 	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
@@ -740,9 +748,26 @@ func (h *Hub) handleNodeMcpCall(peer *Peer, env protocol.Envelope) {
 	nodePeer.SendPriority(fwd)
 }
 
+func isStrictCatalogReplyType(msgType string) bool {
+	switch msgType {
+	case protocol.TypeSessionEntriesPageResult,
+		protocol.TypeSessionEntryDetailResult,
+		protocol.TypeSessionBranchPeekResult:
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *Hub) tryRoutePendingCorrelatedReply(peer *Peer, env protocol.Envelope) bool {
 	corr := strings.TrimSpace(env.CorrelationID)
 	if corr == "" {
+		if isStrictCatalogReplyType(env.Type) {
+			if err := protocol.ValidatePayload(env.Type, env.Payload); err != nil {
+				peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+				return true
+			}
+		}
 		return false
 	}
 	// Errors, acks, and session streaming events have dedicated routing semantics
@@ -750,6 +775,11 @@ func (h *Hub) tryRoutePendingCorrelatedReply(peer *Peer, env protocol.Envelope) 
 	switch env.Type {
 	case protocol.TypeError, protocol.TypeAck, protocol.TypeSessionDelta, protocol.TypeSessionSnapshot:
 		return false
+	}
+
+	var validationErr error
+	if isStrictCatalogReplyType(env.Type) {
+		validationErr = protocol.ValidatePayload(env.Type, env.Payload)
 	}
 
 	h.mu.Lock()
@@ -761,6 +791,15 @@ func (h *Hub) tryRoutePendingCorrelatedReply(peer *Peer, env protocol.Envelope) 
 		}
 		delete(h.pendingRequests, corr)
 		h.mu.Unlock()
+		if validationErr != nil {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", validationErr.Error()))
+			if pending.requester != nil && pending.requester != peer {
+				reqErr := protocol.NewErrorEnvelope(corr, "invalid_payload", validationErr.Error())
+				reqErr.NodeID = firstNonEmpty(env.NodeID, peer.NodeID())
+				pending.requester.SendPriority(reqErr)
+			}
+			return true
+		}
 		if pending.requester != nil && pending.requester != peer {
 			out := env
 			out.Version = protocol.ProtocolVersion
@@ -779,6 +818,16 @@ func (h *Hub) tryRoutePendingCorrelatedReply(peer *Peer, env protocol.Envelope) 
 		}
 		delete(h.pendingHTTPRPC, corr)
 		h.mu.Unlock()
+		if validationErr != nil {
+			peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", validationErr.Error()))
+			reqErr := protocol.NewErrorEnvelope(corr, "invalid_payload", validationErr.Error())
+			reqErr.NodeID = firstNonEmpty(env.NodeID, peer.NodeID())
+			select {
+			case httpWaiter.ch <- reqErr:
+			default:
+			}
+			return true
+		}
 		out := env
 		out.Version = protocol.ProtocolVersion
 		if out.NodeID == "" {
@@ -791,6 +840,10 @@ func (h *Hub) tryRoutePendingCorrelatedReply(peer *Peer, env protocol.Envelope) 
 		return true
 	}
 	h.mu.Unlock()
+	if validationErr != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", validationErr.Error()))
+		return true
+	}
 	return false
 }
 

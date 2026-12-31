@@ -272,8 +272,6 @@ func TestPaginatedApprovalRequestedPreservesAllFieldsOnFanoutAndReplay(t *testin
 	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
 
 	// Node sends ADR 0007 paginated approval.requested (with empty changedFiles, hasMoreDetail:false, nextDetailCursor:null, totalDetailBytes:0).
-	hasMoreFalse := false
-	totalZero := int64(0)
 	apprEnv, err := protocol.NewEnvelope(protocol.TypeApprovalRequested, protocol.ApprovalRequestPayload{
 		ApprovalID: "appr-paginated-1",
 		NodeID:     "node-appr-a",
@@ -286,9 +284,9 @@ func TestPaginatedApprovalRequestedPreservesAllFieldsOnFanoutAndReplay(t *testin
 			ChangedFiles:     json.RawMessage(`[]`),
 			Details:          json.RawMessage(`[]`),
 			InlineDetail:     json.RawMessage(`[]`),
-			HasMoreDetail:    &hasMoreFalse,
-			NextDetailCursor: json.RawMessage(`null`),
-			TotalDetailBytes: &totalZero,
+			HasMoreDetail:    false,
+			NextDetailCursor: nil,
+			TotalDetailBytes: 0,
 		},
 	})
 	if err != nil {
@@ -362,8 +360,8 @@ func TestFileStreamEntryAssetModeEndToEndAndErrors(t *testing.T) {
 			nodeErrCh <- err
 			return
 		}
-		if pull.Path != "" {
-			nodeErrCh <- fmt.Errorf("entry_asset pull must not set legacy path, got %q", pull.Path)
+		if err := protocol.ValidatePayload(env.Type, env.Payload); err != nil {
+			nodeErrCh <- fmt.Errorf("entry_asset pull failed SoT schema validation: %w", err)
 			return
 		}
 		if pull.Source == nil ||
@@ -376,7 +374,7 @@ func TestFileStreamEntryAssetModeEndToEndAndErrors(t *testing.T) {
 			return
 		}
 
-		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, env.NodeID, pull.StreamID)
 		putReq, _ := http.NewRequest(http.MethodPut, putURL, bytes.NewReader(rawPNG))
 		putReq.Header.Set("Authorization", "Bearer "+aliceNodeTok)
 		putReq.Header.Set("Content-Type", "image/png")

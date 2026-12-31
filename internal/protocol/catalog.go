@@ -142,7 +142,7 @@ type ToolFileChangeSummary struct {
 	Path         string `json:"path"`
 	AddedLines   int    `json:"addedLines"`
 	RemovedLines int    `json:"removedLines"`
-	IsDeleted    bool   `json:"isDeleted,omitempty"`
+	IsDeleted    bool   `json:"isDeleted"`
 }
 
 // EntryAssetSource locates an image binary asset on its owning node for HTTP streaming.
@@ -236,6 +236,162 @@ type DetailPageItem struct {
 	SHA256         string            `json:"sha256,omitempty"`
 	Source         *EntryAssetSource `json:"source,omitempty"`
 	Slice          json.RawMessage   `json:"slice,omitempty"`
+}
+
+// MarshalJSON emits the closed per-kind shape required by `DetailPageItem` in
+// `hub-protocol-v1.schema.json` so required zero values (such as `isDeleted: false`,
+// `addedLines: 0`, `newText: ""`, or `exitCode: null`) are preserved without leaking
+// fields belonging to other variants.
+func (d DetailPageItem) MarshalJSON() ([]byte, error) {
+	switch strings.TrimSpace(d.Kind) {
+	case DetailKindToolInput:
+		return json.Marshal(struct {
+			Kind           string          `json:"kind"`
+			PartIndex      int             `json:"partIndex"`
+			PartGeneration string          `json:"partGeneration"`
+			Replaced       bool            `json:"replaced"`
+			Encoding       string          `json:"encoding"`
+			Data           string          `json:"data"`
+			Slice          json.RawMessage `json:"slice"`
+		}{
+			Kind:           d.Kind,
+			PartIndex:      d.PartIndex,
+			PartGeneration: d.PartGeneration,
+			Replaced:       d.Replaced,
+			Encoding:       d.Encoding,
+			Data:           d.Data,
+			Slice:          d.Slice,
+		})
+	case DetailKindToolOutput:
+		return json.Marshal(struct {
+			Kind           string          `json:"kind"`
+			PartIndex      int             `json:"partIndex"`
+			PartGeneration string          `json:"partGeneration"`
+			Replaced       bool            `json:"replaced"`
+			Origin         string          `json:"origin"`
+			Encoding       string          `json:"encoding"`
+			Data           string          `json:"data"`
+			Slice          json.RawMessage `json:"slice"`
+		}{
+			Kind:           d.Kind,
+			PartIndex:      d.PartIndex,
+			PartGeneration: d.PartGeneration,
+			Replaced:       d.Replaced,
+			Origin:         d.Origin,
+			Encoding:       d.Encoding,
+			Data:           d.Data,
+			Slice:          d.Slice,
+		})
+	case DetailKindDiff:
+		return json.Marshal(struct {
+			Kind           string          `json:"kind"`
+			PartIndex      int             `json:"partIndex"`
+			PartGeneration string          `json:"partGeneration"`
+			Replaced       bool            `json:"replaced"`
+			Path           string          `json:"path"`
+			IsDeleted      bool            `json:"isDeleted"`
+			AddedLines     int             `json:"addedLines"`
+			RemovedLines   int             `json:"removedLines"`
+			OldText        *string         `json:"oldText"`
+			NewText        string          `json:"newText"`
+			Slice          json.RawMessage `json:"slice"`
+		}{
+			Kind:           d.Kind,
+			PartIndex:      d.PartIndex,
+			PartGeneration: d.PartGeneration,
+			Replaced:       d.Replaced,
+			Path:           d.Path,
+			IsDeleted:      d.IsDeleted,
+			AddedLines:     d.AddedLines,
+			RemovedLines:   d.RemovedLines,
+			OldText:        d.OldText,
+			NewText:        d.NewText,
+			Slice:          d.Slice,
+		})
+	case DetailKindTerminal:
+		return json.Marshal(struct {
+			Kind           string          `json:"kind"`
+			PartIndex      int             `json:"partIndex"`
+			PartGeneration string          `json:"partGeneration"`
+			Replaced       bool            `json:"replaced"`
+			TerminalID     string          `json:"terminalId"`
+			Command        *string         `json:"command"`
+			ExitCode       *int            `json:"exitCode"`
+			Output         string          `json:"output"`
+			Slice          json.RawMessage `json:"slice"`
+		}{
+			Kind:           d.Kind,
+			PartIndex:      d.PartIndex,
+			PartGeneration: d.PartGeneration,
+			Replaced:       d.Replaced,
+			TerminalID:     d.TerminalID,
+			Command:        d.Command,
+			ExitCode:       d.ExitCode,
+			Output:         d.Output,
+			Slice:          d.Slice,
+		})
+	case DetailKindThought:
+		return json.Marshal(struct {
+			Kind           string          `json:"kind"`
+			PartIndex      int             `json:"partIndex"`
+			PartGeneration string          `json:"partGeneration"`
+			Replaced       bool            `json:"replaced"`
+			Text           string          `json:"text"`
+			Slice          json.RawMessage `json:"slice"`
+		}{
+			Kind:           d.Kind,
+			PartIndex:      d.PartIndex,
+			PartGeneration: d.PartGeneration,
+			Replaced:       d.Replaced,
+			Text:           d.Text,
+			Slice:          d.Slice,
+		})
+	case DetailKindShellStdout, DetailKindShellStderr:
+		return json.Marshal(struct {
+			Kind           string          `json:"kind"`
+			PartIndex      int             `json:"partIndex"`
+			PartGeneration string          `json:"partGeneration"`
+			Replaced       bool            `json:"replaced"`
+			Data           string          `json:"data"`
+			Slice          json.RawMessage `json:"slice"`
+		}{
+			Kind:           d.Kind,
+			PartIndex:      d.PartIndex,
+			PartGeneration: d.PartGeneration,
+			Replaced:       d.Replaced,
+			Data:           d.Data,
+			Slice:          d.Slice,
+		})
+	case DetailKindImage:
+		return json.Marshal(struct {
+			Kind           string            `json:"kind"`
+			PartIndex      int               `json:"partIndex"`
+			PartGeneration string            `json:"partGeneration"`
+			Replaced       bool              `json:"replaced"`
+			AssetID        string            `json:"assetId"`
+			MimeType       string            `json:"mimeType"`
+			ByteSize       int64             `json:"byteSize"`
+			Width          *int              `json:"width,omitempty"`
+			Height         *int              `json:"height,omitempty"`
+			SHA256         string            `json:"sha256,omitempty"`
+			Source         *EntryAssetSource `json:"source"`
+		}{
+			Kind:           d.Kind,
+			PartIndex:      d.PartIndex,
+			PartGeneration: d.PartGeneration,
+			Replaced:       d.Replaced,
+			AssetID:        d.AssetID,
+			MimeType:       d.MimeType,
+			ByteSize:       d.ByteSize,
+			Width:          d.Width,
+			Height:         d.Height,
+			SHA256:         d.SHA256,
+			Source:         d.Source,
+		})
+	default:
+		type rawAlias DetailPageItem
+		return json.Marshal(rawAlias(d))
+	}
 }
 
 // DecodeTextSlice decodes Slice as a TextByteSlice.

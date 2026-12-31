@@ -372,45 +372,41 @@ type PermissionOption struct {
 	Kind     string `json:"kind"` // "allow_once" | "allow_always" | "reject_once" | "reject_always"
 }
 
-// PendingPermissionPayload mirrors PendingPermissionPayload in hub-protocol-v1.schema.json.
-// Preserves both legacy full `toolCall` payloads (Wave 1) and ADR 0007 paginated inline detail fields.
+// PendingPermissionPayload mirrors PaginatedPendingPermissionPayload in hub-protocol-v1.schema.json.
 type PendingPermissionPayload struct {
 	ToolCallID       *string            `json:"toolCallId,omitempty"`
 	ToolName         *string            `json:"toolName,omitempty"`
 	Title            *string            `json:"title,omitempty"`
 	Kind             *string            `json:"kind,omitempty"`
 	CommandPreview   *string            `json:"commandPreview,omitempty"`
-	ToolCall         map[string]any     `json:"toolCall,omitempty"`
 	Options          []PermissionOption `json:"options"`
-	ChangedFiles     json.RawMessage    `json:"changedFiles,omitempty"`
-	Details          json.RawMessage    `json:"details,omitempty"`
-	InlineDetail     json.RawMessage    `json:"inlineDetail,omitempty"`
-	HasMoreDetail    *bool              `json:"hasMoreDetail,omitempty"`
-	NextDetailCursor json.RawMessage    `json:"nextDetailCursor,omitempty"`
-	TotalDetailBytes *int64             `json:"totalDetailBytes,omitempty"`
+	ChangedFiles     json.RawMessage    `json:"changedFiles"`
+	Details          json.RawMessage    `json:"details"`
+	InlineDetail     json.RawMessage    `json:"inlineDetail"`
+	HasMoreDetail    bool               `json:"hasMoreDetail"`
+	NextDetailCursor *DetailPageCursor  `json:"nextDetailCursor"`
+	TotalDetailBytes int64              `json:"totalDetailBytes"`
 }
 
-// PendingCrossSessionDispatch mirrors PendingCrossSessionDispatch in hub-protocol-v1.schema.json and polyglot-client.
-// Preserves both legacy and ADR 0007 paginated prompt slice fields.
+// PendingCrossSessionDispatch mirrors PaginatedPendingCrossSessionDispatch in hub-protocol-v1.schema.json.
 type PendingCrossSessionDispatch struct {
-	ID                  string          `json:"id"`
-	CallerSessionID     *string         `json:"callerSessionId,omitempty"`
-	CallerSessionTitle  *string         `json:"callerSessionTitle,omitempty"`
-	TargetSessionID     *string         `json:"targetSessionId,omitempty"`
-	TargetSessionTitle  string          `json:"targetSessionTitle"`
-	TargetWorkspacePath *string         `json:"targetWorkspacePath,omitempty"`
-	TargetProjectName   *string         `json:"targetProjectName,omitempty"`
-	Prompt              string          `json:"prompt"`
-	PromptSlice         json.RawMessage `json:"promptSlice,omitempty"`
-	DelegationChain     []string        `json:"delegationChain"`
-	DelegationDepth     int             `json:"delegationDepth"`
-	MaxDelegationDepth  int             `json:"maxDelegationDepth"`
-	IsSameProject       bool            `json:"isSameProject"`
-	WillCreateSession   bool            `json:"willCreateSession"`
-	HasMoreDetail       *bool           `json:"hasMoreDetail,omitempty"`
-	NextDetailCursor    json.RawMessage `json:"nextDetailCursor,omitempty"`
-	TotalDetailBytes    *int64          `json:"totalDetailBytes,omitempty"`
-	CreatedAt           *time.Time      `json:"createdAt,omitempty"`
+	ID                  string            `json:"id"`
+	CallerSessionID     *string           `json:"callerSessionId,omitempty"`
+	CallerSessionTitle  *string           `json:"callerSessionTitle,omitempty"`
+	TargetSessionID     *string           `json:"targetSessionId,omitempty"`
+	TargetSessionTitle  string            `json:"targetSessionTitle"`
+	TargetWorkspacePath *string           `json:"targetWorkspacePath,omitempty"`
+	TargetProjectName   *string           `json:"targetProjectName,omitempty"`
+	Prompt              string            `json:"prompt"`
+	PromptSlice         json.RawMessage   `json:"promptSlice"`
+	DelegationChain     []string          `json:"delegationChain"`
+	DelegationDepth     int               `json:"delegationDepth"`
+	MaxDelegationDepth  int               `json:"maxDelegationDepth"`
+	IsSameProject       bool              `json:"isSameProject"`
+	WillCreateSession   bool              `json:"willCreateSession"`
+	HasMoreDetail       bool              `json:"hasMoreDetail"`
+	NextDetailCursor    *DetailPageCursor `json:"nextDetailCursor"`
+	TotalDetailBytes    int64             `json:"totalDetailBytes"`
 }
 
 // NodeCapabilities mirrors NodeCapabilities in hub-protocol-v1.schema.json.

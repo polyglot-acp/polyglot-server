@@ -167,11 +167,11 @@ func TestBoundWorkerRealWSBackboneAndProtocolRewriting(t *testing.T) {
 	_ = waitWorker(protocol.TypeSessionSubscribe)
 
 	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:    "acpd-local",
 		SessionID: sessionID,
 		Seq:       1,
 		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "hello"}},
 	})
+	deltaEnv.NodeID = "acpd-local"
 	workerOutbound <- deltaEnv
 	gotDelta := readUntilType(t, clientWS, protocol.TypeSessionDelta)
 	if gotDelta.NodeID != boundID {
@@ -184,6 +184,15 @@ func TestBoundWorkerRealWSBackboneAndProtocolRewriting(t *testing.T) {
 		SessionID:  sessionID,
 		Kind:       "permission",
 		ReceivedAt: time.Now().UTC(),
+		Permission: &protocol.PendingPermissionPayload{
+			Options:          []protocol.PermissionOption{{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"}},
+			ChangedFiles:     json.RawMessage(`[]`),
+			Details:          json.RawMessage(`[]`),
+			InlineDetail:     json.RawMessage(`[]`),
+			HasMoreDetail:    false,
+			NextDetailCursor: nil,
+			TotalDetailBytes: 0,
+		},
 	})
 	workerOutbound <- apprEnv
 	gotAppr := readUntilType(t, clientWS, protocol.TypeApprovalRequested)
@@ -255,17 +264,21 @@ func TestBoundWorkerRealWSBackboneAndProtocolRewriting(t *testing.T) {
 	const fetchSessionID = "cs_fetch_only"
 	go func() {
 		fwdSub := waitWorker(protocol.TypeSessionSubscribe)
-		now := time.Now().UTC()
+		ts := time.Now().UTC().Format(time.RFC3339)
 		snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
 			Header: protocol.SessionSummary{
 				ID: fetchSessionID, NodeID: "acpd-local", Title: "Sync",
 				WorkspacePath: "/workspace", HasWorkspace: true, AgentID: "gemini", Status: "idle", EntryCount: 2,
 			},
 			Seq: 2,
-			Entries: []protocol.TranscriptEntry{
-				protocol.NewUserPromptEntry("u_1", "run ls in /tmp", now),
-				protocol.NewAssistantMessageEntry("a_1", "found /tmp/test.txt", now, "gemini", "gemini-4-hydrogen", nil, nil),
+			Entries: []json.RawMessage{
+				json.RawMessage(`{"type":"user_prompt","id":"u_1","seq":0,"timestamp":"` + ts + `","text":"run ls in /tmp","textSlice":{"offsetBytes":0,"lengthBytes":14,"totalBytes":14,"isComplete":true}}`),
+				json.RawMessage(`{"type":"assistant_message","id":"a_1","seq":1,"timestamp":"` + ts + `","text":"found /tmp/test.txt","textSlice":{"offsetBytes":0,"lengthBytes":19,"totalBytes":19,"isComplete":true},"isStreaming":false,"agentId":"gemini","modelId":"gemini-4-hydrogen"}`),
 			},
+			TotalEntryCount:    2,
+			HasMoreBefore:      false,
+			NextBeforeCursor:   nil,
+			PendingApprovalIDs: []string{},
 		})
 		snapEnv.CorrelationID = fwdSub.ID
 		workerOutbound <- snapEnv
@@ -456,12 +469,11 @@ func TestBoundWorkerRewritesKnowledgeChangedAndSessionDeltaPayload(t *testing.T)
 	}
 subscribed:
 
-	// 1. Worker emits session.delta with internal payload.nodeId="acpd-local" -> client must receive boundID in both envelope & payload.
+	// 1. Worker emits session.delta with outer env.NodeID="acpd-local" -> client must receive boundID on envelope.
 	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:    "acpd-local",
 		SessionID: sessionID,
 		Seq:       1,
-		Ops:       []protocol.TranscriptDeltaOp{{Op: "append_entry"}},
+		Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "bound"}},
 	})
 	deltaEnv.NodeID = "acpd-local"
 	workerOutbound <- deltaEnv
@@ -471,8 +483,8 @@ subscribed:
 	if err != nil {
 		t.Fatalf("decode session.delta: %v", err)
 	}
-	if gotDelta.NodeID != boundID || gotDeltaPayload.NodeID != boundID {
-		t.Fatalf("session.delta nodeId rewrite failed: env.NodeID=%q payload.NodeID=%q want %q", gotDelta.NodeID, gotDeltaPayload.NodeID, boundID)
+	if gotDelta.NodeID != boundID || gotDeltaPayload.SessionID != sessionID {
+		t.Fatalf("session.delta nodeId rewrite failed: env.NodeID=%q sessionId=%q want nodeId=%q", gotDelta.NodeID, gotDeltaPayload.SessionID, boundID)
 	}
 
 	// 2. Worker emits knowledge.changed with authorityNodeId="acpd-local" -> Hub must rewrite to boundID & fan out cleanly.

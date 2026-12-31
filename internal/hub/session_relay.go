@@ -211,12 +211,16 @@ func (h *Hub) handleSessionUnsubscribe(peer *Peer, env protocol.Envelope) {
 }
 
 func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
+	if err := protocol.ValidatePayload(protocol.TypeSessionDelta, env.Payload); err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
 	payload, err := protocol.DecodePayload[protocol.SessionDeltaPayload](env)
 	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
 		return
 	}
-	nodeID := firstNonEmpty(peer.BoundNodeID(), payload.NodeID, env.NodeID, peer.NodeID())
+	nodeID := firstNonEmpty(peer.BoundNodeID(), env.NodeID, peer.NodeID())
 	sessionID := strings.TrimSpace(payload.SessionID)
 	if nodeID == "" || sessionID == "" {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.delta requires nodeId and sessionId"))
@@ -269,6 +273,10 @@ func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
 }
 
 func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
+	if err := protocol.ValidatePayload(protocol.TypeSessionSnapshot, env.Payload); err != nil {
+		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		return
+	}
 	snap, err := protocol.DecodePayload[protocol.SessionSnapshotPayload](env)
 	if err != nil {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
@@ -276,37 +284,23 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 	}
 
 	nodeID := firstNonEmpty(peer.BoundNodeID(), env.NodeID, snap.Header.NodeID, peer.NodeID())
-	sessionID := firstNonEmpty(snap.Header.ID, snap.SessionID)
+	sessionID := strings.TrimSpace(snap.Header.ID)
 	if nodeID == "" || sessionID == "" {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.snapshot requires nodeId and session header id"))
 		return
 	}
 
-	// Collect any pending approvals embedded in the authoritative session snapshot
-	// so approvals created before a client subscribed (or across Hub restarts / Node
-	// reconnects) are immediately hydrated into Hub arbitration state.
-	incomingApprovals := make(map[string]protocol.ApprovalRequestPayload)
-	if snap.PendingApproval != nil {
-		if id := strings.TrimSpace(snap.PendingApproval.ApprovalID); id != "" {
-			appr := *snap.PendingApproval
-			appr.ApprovalID = id
-			appr.NodeID = nodeID
-			appr.SessionID = firstNonEmpty(appr.SessionID, sessionID)
-			incomingApprovals[id] = appr
-		}
-	}
-	for _, appr := range snap.PendingApprovals {
-		if id := strings.TrimSpace(appr.ApprovalID); id != "" {
-			appr.ApprovalID = id
-			appr.NodeID = nodeID
-			appr.SessionID = firstNonEmpty(appr.SessionID, sessionID)
-			incomingApprovals[id] = appr
+	// ADR 0007 §4.5: `approval.requested` events are decoupled from `session.snapshot`.
+	// `pendingApprovalIds` carries the authoritative active set for pruning stale Hub entries.
+	activeApprovalIDs := make(map[string]struct{}, len(snap.PendingApprovalIDs))
+	for _, rawID := range snap.PendingApprovalIDs {
+		if id := strings.TrimSpace(rawID); id != "" {
+			activeApprovalIDs[id] = struct{}{}
 		}
 	}
 
 	key := sessionKey{nodeID: nodeID, sessionID: sessionID}
 	corr := strings.TrimSpace(env.CorrelationID)
-	now := h.now().UTC()
 	var allSubs []*Peer
 	var targets []*Peer
 	approvalsChanged := false
@@ -347,44 +341,13 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 		targets = allSubs
 	}
 
-	for id, appr := range incomingApprovals {
-		if h.resolvedApprovals.Contains(id) {
-			continue
-		}
-		if existing, exists := h.approvals[id]; exists {
-			for _, sub := range allSubs {
-				existing.recipients[sub.id] = sub
-			}
-			continue
-		}
-		if appr.ReceivedAt.IsZero() {
-			appr.ReceivedAt = now
-		}
-		recipients := make(map[string]*Peer, len(allSubs))
-		for _, sub := range allSubs {
-			recipients[sub.id] = sub
-		}
-		h.approvals[id] = &pendingApproval{
-			msgType:    protocol.TypeApprovalRequested,
-			request:    appr,
-			nodeID:     nodeID,
-			sessionID:  appr.SessionID,
-			createdAt:  now,
-			recipients: recipients,
-		}
-		approvalsChanged = true
-	}
-
-	// When the snapshot explicitly includes the authoritative `pendingApprovals`
-	// list (even when empty), prune any stale Hub approvals for this session that
-	// the owning Node no longer reports as pending.
-	if snap.PendingApprovals != nil {
-		for id, pending := range h.approvals {
-			if pending.nodeID == nodeID && pending.sessionID == sessionID {
-				if _, stillPending := incomingApprovals[id]; !stillPending {
-					delete(h.approvals, id)
-					approvalsChanged = true
-				}
+	// Prune any stale Hub approvals for this session that the owning Node no longer
+	// reports in the authoritative `pendingApprovalIds` list.
+	for id, pending := range h.approvals {
+		if pending.nodeID == nodeID && pending.sessionID == sessionID {
+			if _, stillPending := activeApprovalIDs[id]; !stillPending {
+				delete(h.approvals, id)
+				approvalsChanged = true
 			}
 		}
 	}

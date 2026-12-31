@@ -489,9 +489,9 @@ func TestBridgeConnectLoopRefillsBackoffAfterConfirmedBusinessProgress(t *testin
 		switch n {
 		case 2:
 			delta, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-				NodeID:    "acpd-recover",
 				SessionID: "sess-1",
 				Seq:       1,
+				Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "a"}},
 			})
 			delta.NodeID = "acpd-recover"
 			_ = wsjson.Write(r.Context(), ws, delta)
@@ -508,9 +508,9 @@ func TestBridgeConnectLoopRefillsBackoffAfterConfirmedBusinessProgress(t *testin
 			advance(65 * time.Second)
 		case 4:
 			delta, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-				NodeID:    "acpd-recover",
 				SessionID: "sess-1",
 				Seq:       2,
+				Ops:       []protocol.TranscriptDeltaOp{{Op: "text_append", EntryID: "e1", Field: "text", Delta: "b"}},
 			})
 			delta.NodeID = "acpd-recover"
 			_ = wsjson.Write(r.Context(), ws, delta)

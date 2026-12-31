@@ -189,7 +189,6 @@ func TestC2CDeltaStreamingAndPromptForwarding(t *testing.T) {
 
 	// Node A streams a 16 ms coalesced transcript delta; Client B receives it.
 	deltaEnv, err := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:           "node-a",
 		SessionID:        "sess-1",
 		Seq:              1,
 		CoalesceWindowMs: 16,
@@ -267,6 +266,7 @@ func TestSingleWinnerApprovalArbitration(t *testing.T) {
 	}
 
 	// Node A emits an approval request.
+	cmdPreview := "rm -rf /tmp/test"
 	reqEnv, err := protocol.NewEnvelope(protocol.TypeApprovalRequest, protocol.ApprovalRequestPayload{
 		ApprovalID: "appr-1",
 		NodeID:     "node-a",
@@ -274,11 +274,18 @@ func TestSingleWinnerApprovalArbitration(t *testing.T) {
 		Kind:       "permission",
 		ReceivedAt: time.Now().UTC(),
 		Permission: &protocol.PendingPermissionPayload{
-			ToolCall: map[string]any{"name": "run_command", "command": "rm -rf /tmp/test"},
+			Title:          strPtr("run_command"),
+			CommandPreview: &cmdPreview,
 			Options: []protocol.PermissionOption{
 				{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
 				{OptionID: "reject_once", Name: "Reject", Kind: "reject_once"},
 			},
+			ChangedFiles:     json.RawMessage(`[]`),
+			Details:          json.RawMessage(`[]`),
+			InlineDetail:     json.RawMessage(`[]`),
+			HasMoreDetail:    false,
+			NextDetailCursor: nil,
+			TotalDetailBytes: 0,
 		},
 	})
 	if err != nil {
@@ -413,6 +420,17 @@ func TestNodeDisconnectCleanup(t *testing.T) {
 		SessionID:  "sess-drop",
 		Kind:       "permission",
 		ReceivedAt: time.Now().UTC(),
+		Permission: &protocol.PendingPermissionPayload{
+			Options: []protocol.PermissionOption{
+				{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
+			},
+			ChangedFiles:     json.RawMessage(`[]`),
+			Details:          json.RawMessage(`[]`),
+			InlineDetail:     json.RawMessage(`[]`),
+			HasMoreDetail:    false,
+			NextDetailCursor: nil,
+			TotalDetailBytes: 0,
+		},
 	})
 	reqEnv.NodeID = "node-a"
 	writeEnvelope(t, nodeA, reqEnv)
@@ -993,7 +1011,7 @@ func TestHubSessionSwitchProviderForwarding(t *testing.T) {
 	}
 }
 
-func TestSnapshotHydratesPendingApprovalsForRemoteDecision(t *testing.T) {
+func TestSnapshotPendingApprovalIDsPrunesStaleAndRetainsActiveForRemoteDecision(t *testing.T) {
 	t.Parallel()
 
 	th := newTestHarness(t)
@@ -1002,8 +1020,6 @@ func TestSnapshotHydratesPendingApprovalsForRemoteDecision(t *testing.T) {
 
 	registerNode(t, nodeA, "node-mac", "MacBook", nil)
 
-	// Client B subscribes to a session whose approval already existed before subscribe
-	// (Hub never saw an earlier approval.requested).
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-mac",
 		SessionID: "sess-push",
@@ -1014,32 +1030,60 @@ func TestSnapshotHydratesPendingApprovalsForRemoteDecision(t *testing.T) {
 	_ = readUntilType(t, clientB, protocol.TypeAck)
 	_ = readUntilType(t, nodeA, protocol.TypeSessionSubscribe)
 
-	// Node sends session.snapshot carrying pendingApprovals.
+	// Node emits two decoupled approval.requested frames (ADR 0007): one stays active, one becomes stale.
 	cmdPreview := "git push origin main"
+	for _, apprID := range []string{"appr-snap-1", "appr-stale-2"} {
+		reqEnv, err := protocol.NewEnvelope(protocol.TypeApprovalRequested, protocol.ApprovalRequestPayload{
+			ApprovalID: apprID,
+			NodeID:     "node-mac",
+			SessionID:  "sess-push",
+			Kind:       "permission",
+			ReceivedAt: time.Now().UTC(),
+			Permission: &protocol.PendingPermissionPayload{
+				CommandPreview: &cmdPreview,
+				Options: []protocol.PermissionOption{
+					{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"},
+					{OptionID: "reject_once", Name: "Deny", Kind: "reject_once"},
+				},
+				ChangedFiles:     json.RawMessage(`[]`),
+				Details:          json.RawMessage(`[]`),
+				InlineDetail:     json.RawMessage(`[]`),
+				HasMoreDetail:    false,
+				NextDetailCursor: nil,
+				TotalDetailBytes: 0,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewEnvelope(approval.requested): %v", err)
+		}
+		reqEnv.NodeID = "node-mac"
+		writeEnvelope(t, nodeA, reqEnv)
+		_ = readUntilType(t, clientB, protocol.TypeApprovalRequested)
+	}
+	if th.hub.PendingApprovalCount() != 2 {
+		t.Fatalf("PendingApprovalCount() before snapshot = %d, want 2", th.hub.PendingApprovalCount())
+	}
+
+	// Node sends authoritative ADR 0007 session.snapshot carrying only pendingApprovalIds: ["appr-snap-1"].
+	// Hub must prune appr-stale-2 while keeping appr-snap-1 active for remote decision.
 	snapEnv, err := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
 		"header": map[string]any{
-			"id":     "sess-push",
-			"nodeId": "node-mac",
-			"status": "needs_permission",
+			"id":            "sess-push",
+			"nodeId":        "node-mac",
+			"title":         "Push Session",
+			"workspacePath": "/repo",
+			"hasWorkspace":  true,
+			"agentId":       "agy",
+			"pinned":        false,
+			"status":        "needs_permission",
+			"entryCount":    0,
 		},
-		"seq":     7,
-		"entries": []any{},
-		"pendingApprovals": []protocol.ApprovalRequestPayload{
-			{
-				ApprovalID: "appr-snap-1",
-				NodeID:     "node-mac",
-				SessionID:  "sess-push",
-				Kind:       "permission",
-				ReceivedAt: time.Now().UTC(),
-				Permission: &protocol.PendingPermissionPayload{
-					CommandPreview: &cmdPreview,
-					Options: []protocol.PermissionOption{
-						{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"},
-						{OptionID: "reject_once", Name: "Deny", Kind: "reject_once"},
-					},
-				},
-			},
-		},
+		"seq":                7,
+		"entries":            []any{},
+		"totalEntryCount":    0,
+		"hasMoreBefore":      false,
+		"nextBeforeCursor":   nil,
+		"pendingApprovalIds": []string{"appr-snap-1"},
 	})
 	if err != nil {
 		t.Fatalf("NewEnvelope(session.snapshot): %v", err)
@@ -1128,6 +1172,17 @@ func TestNodeLocalApprovalResolvedBroadcastsAndClearsHub(t *testing.T) {
 		SessionID:  "sess-local",
 		Kind:       "permission",
 		ReceivedAt: time.Now().UTC(),
+		Permission: &protocol.PendingPermissionPayload{
+			Options: []protocol.PermissionOption{
+				{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"},
+			},
+			ChangedFiles:     json.RawMessage(`[]`),
+			Details:          json.RawMessage(`[]`),
+			InlineDetail:     json.RawMessage(`[]`),
+			HasMoreDetail:    false,
+			NextDetailCursor: nil,
+			TotalDetailBytes: 0,
+		},
 	})
 	reqEnv.NodeID = "node-local-res"
 	writeEnvelope(t, nodeA, reqEnv)
@@ -1265,7 +1320,7 @@ func TestPromptQueueControlAndElicitationApprovalForwarding(t *testing.T) {
 		t.Fatalf("error correlationId = %q, want %q", errReply.CorrelationID, badEnv.ID)
 	}
 
-	// 2. Question (elicitation) approval hydrated from snapshot preserves content on approval.decide.
+	// 2. Question (elicitation) approval delivered via decoupled approval.requested preserves content on approval.decide.
 	subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
 		NodeID:    "node-q",
 		SessionID: "sess-q",
@@ -1276,23 +1331,41 @@ func TestPromptQueueControlAndElicitationApprovalForwarding(t *testing.T) {
 	_ = readUntilType(t, clientWS, protocol.TypeAck)
 	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
 
-	snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
-		"header":  map[string]any{"id": "sess-q", "nodeId": "node-q", "status": "needs_permission"},
-		"seq":     2,
-		"entries": []any{},
-		"pendingApprovals": []map[string]any{
-			{
-				"approvalId": "appr-q-1",
-				"nodeId":     "node-q",
-				"sessionId":  "sess-q",
-				"kind":       "question",
-				"receivedAt": time.Now().UTC().Format(time.RFC3339),
-				"question": map[string]any{
-					"mode":    "form",
-					"message": "Choose deploy target",
-				},
-			},
+	qReqEnv, _ := protocol.NewEnvelope(protocol.TypeApprovalRequested, map[string]any{
+		"approvalId": "appr-q-1",
+		"nodeId":     "node-q",
+		"sessionId":  "sess-q",
+		"kind":       "question",
+		"receivedAt": time.Now().UTC().Format(time.RFC3339),
+		"question": map[string]any{
+			"id":        "q-1",
+			"mode":      "elicitation_form",
+			"message":   "Choose deploy target",
+			"questions": []any{},
 		},
+	})
+	qReqEnv.NodeID = "node-q"
+	writeEnvelope(t, nodeWS, qReqEnv)
+	_ = readUntilType(t, clientWS, protocol.TypeApprovalRequested)
+
+	snapEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, map[string]any{
+		"header": map[string]any{
+			"id":            "sess-q",
+			"nodeId":        "node-q",
+			"title":         "Queue Session",
+			"workspacePath": "/repo",
+			"hasWorkspace":  true,
+			"agentId":       "agy",
+			"pinned":        false,
+			"status":        "needs_permission",
+			"entryCount":    0,
+		},
+		"seq":                2,
+		"entries":            []any{},
+		"totalEntryCount":    0,
+		"hasMoreBefore":      false,
+		"nextBeforeCursor":   nil,
+		"pendingApprovalIds": []string{"appr-q-1"},
 	})
 	snapEnv.NodeID = "node-q"
 	writeEnvelope(t, nodeWS, snapEnv)
@@ -1766,13 +1839,20 @@ func TestSessionBranchBroadcastLandBatchCancelAndSearchRouting(t *testing.T) {
 	_ = readUntilType(t, clientWS, protocol.TypeAck)
 	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
 
+	prevEpoch := int64(2)
 	nextEpoch := int64(3)
 	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:    "node-ops",
 		SessionID: "sess-ops",
 		Seq:       1,
 		Ops: []protocol.TranscriptDeltaOp{
-			{Op: "mainline_reset", AnchorEntryID: "u1", MainlineEpoch: &nextEpoch},
+			{
+				Op:                "mainline_reset",
+				AnchorEntryID:     "u1",
+				PreviousEpoch:     &prevEpoch,
+				MainlineEpoch:     &nextEpoch,
+				DetachedEntryIDs:  []string{},
+				DetachedBranchIDs: []string{},
+			},
 			{
 				Op: "side_branches_replace",
 				SideBranches: []protocol.SideBranchRecord{
@@ -1798,6 +1878,17 @@ func TestSessionBranchBroadcastLandBatchCancelAndSearchRouting(t *testing.T) {
 		BranchID:   "br_1",
 		Kind:       "permission",
 		ReceivedAt: time.Now().UTC(),
+		Permission: &protocol.PendingPermissionPayload{
+			Options: []protocol.PermissionOption{
+				{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"},
+			},
+			ChangedFiles:     json.RawMessage(`[]`),
+			Details:          json.RawMessage(`[]`),
+			InlineDetail:     json.RawMessage(`[]`),
+			HasMoreDetail:    false,
+			NextDetailCursor: nil,
+			TotalDetailBytes: 0,
+		},
 	})
 	apprEnv.NodeID = "node-ops"
 	writeEnvelope(t, nodeWS, apprEnv)
@@ -1991,16 +2082,19 @@ func TestADR0007V2BroadcastCapMergeGroupAndResetAnchorRouting(t *testing.T) {
 	_ = readUntilType(t, clientWS, protocol.TypeAck)
 	_ = readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
 
+	prevEpoch2 := int64(2)
 	epoch3 := int64(3)
 	deltaEnv, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
-		NodeID:    "node-v2",
 		SessionID: "sess-v2",
 		Seq:       1,
 		Ops: []protocol.TranscriptDeltaOp{
 			{
 				Op:                "mainline_reset",
 				AnchorEntryID:     "u_2",
+				PreviousEpoch:     &prevEpoch2,
 				MainlineEpoch:     &epoch3,
+				DetachedEntryIDs:  []string{},
+				DetachedBranchIDs: []string{},
 				UnlandedBranchIDs: []string{"br_1"},
 			},
 			{
@@ -2178,8 +2272,17 @@ func TestPendingSnapshotAntiSpoofingAndCallNodeReconnectFailFast(t *testing.T) {
 	fwdSub := readUntilType(t, nodeAWS, protocol.TypeSessionSubscribe)
 
 	spoofSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
-		SessionID: "sess-spoof",
-		Header:    protocol.SessionSummary{ID: "sess-spoof", NodeID: "node-snap-spoof"},
+		Header: protocol.SessionSummary{
+			ID:            "sess-spoof",
+			NodeID:        "node-snap-spoof",
+			Title:         "Spoof",
+			WorkspacePath: "/repo",
+			HasWorkspace:  true,
+			AgentID:       "agy",
+			Status:        "idle",
+		},
+		Entries:            []json.RawMessage{},
+		PendingApprovalIDs: []string{},
 	})
 	spoofSnap.NodeID = "node-snap-spoof"
 	spoofSnap.CorrelationID = fwdSub.CorrelationID
@@ -2187,8 +2290,17 @@ func TestPendingSnapshotAntiSpoofingAndCallNodeReconnectFailFast(t *testing.T) {
 
 	// Send legitimate snapshot from node-snap-a -> client MUST still receive it.
 	legitSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, protocol.SessionSnapshotPayload{
-		SessionID: "sess-1",
-		Header:    protocol.SessionSummary{ID: "sess-1", NodeID: "node-snap-a", Title: "Authoritative"},
+		Header: protocol.SessionSummary{
+			ID:            "sess-1",
+			NodeID:        "node-snap-a",
+			Title:         "Authoritative",
+			WorkspacePath: "/repo",
+			HasWorkspace:  true,
+			AgentID:       "agy",
+			Status:        "idle",
+		},
+		Entries:            []json.RawMessage{},
+		PendingApprovalIDs: []string{},
 	})
 	legitSnap.NodeID = "node-snap-a"
 	legitSnap.CorrelationID = fwdSub.CorrelationID

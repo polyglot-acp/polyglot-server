@@ -1112,7 +1112,7 @@ func (m *Manager) SwitchTrack(ctx context.Context, in SwitchTrackInput) (switche
 }
 
 // fetchWorkerEntriesBeforeStop is implemented in archive.go (ADR 0007 §4.8 bounded
-// catalog + detail drain with transitional pre-S2 legacy full-entry verbatim persistence).
+// catalog + detail drain).
 
 // persistSyncedWorkerEntries deduplicates active mainline entries under m.mu against live
 // session state, clears transient streaming flags, persists them to SQLite, and immediately
