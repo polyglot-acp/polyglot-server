@@ -55,7 +55,7 @@ COPY --from=builder /out/polyglot-server /polyglot-server
 COPY --from=acpd-fetcher /tmp/polyglot-acpd /usr/local/bin/polyglot-acpd
 
 # Build-time ABI check ensuring polyglot-acpd executes cleanly against base glibc.
-RUN /usr/local/bin/polyglot-acpd --check >/dev/null
+RUN /usr/local/bin/polyglot-acpd --version >/dev/null
 
 USER 65532:65532
 EXPOSE 8787
