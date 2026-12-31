@@ -162,8 +162,7 @@ var boundPayloadRewriteRules = map[string]boundNodeFieldRule{
 	protocol.TypeNodeHeartbeat:               {topLevelKeys: []string{"nodeId"}},
 	protocol.TypeNodePresence:                {topLevelKeys: []string{"nodeId"}},
 	protocol.TypeNodeFileStreamError:         {topLevelKeys: []string{"nodeId"}},
-	protocol.TypeSessionDelta:                {topLevelKeys: []string{"nodeId"}},
-	protocol.TypeSessionSnapshot:             {topLevelKeys: []string{"nodeId"}, nestedHeaderNodeID: true},
+	protocol.TypeSessionSnapshot:             {nestedHeaderNodeID: true},
 	protocol.TypeApprovalRequested:           {topLevelKeys: []string{"nodeId"}},
 	protocol.TypeApprovalRequest:             {topLevelKeys: []string{"nodeId"}},
 	protocol.TypeApprovalResolved:            {topLevelKeys: []string{"nodeId"}},
@@ -256,12 +255,19 @@ func (h *Hub) FetchSessionSnapshot(
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return nil, fmt.Errorf("decode session.snapshot payload: %w", err)
 	}
-	return snap.Entries, nil
+	entries := make([]protocol.TranscriptEntry, 0, len(snap.Entries))
+	for _, rawEntry := range snap.Entries {
+		var entry protocol.TranscriptEntry
+		if err := json.Unmarshal(rawEntry, &entry); err != nil {
+			return nil, fmt.Errorf("decode session.snapshot entry: %w", err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
 }
 
 // FetchSessionSnapshotRaw requests the raw JSON `session.snapshot` payload for
 // (nodeID, sessionID) over Hub Protocol v1 (`session.subscribe` -> `session.snapshot`).
-// Callers may inspect either ADR 0007 catalog fields or legacy inline entries verbatim.
 func (h *Hub) FetchSessionSnapshotRaw(
 	ctx context.Context,
 	nodeID string,
@@ -514,7 +520,6 @@ func (h *Hub) StreamEntryAsset(
 	defer h.releaseFileStream(stream)
 
 	pullEnv, err := protocol.NewEnvelope(protocol.TypeNodeFileStreamPull, protocol.NodeFileStreamPullPayload{
-		NodeID:   nodeID,
 		StreamID: streamID,
 		Source: &protocol.NodeFileStreamSource{
 			Kind:         protocol.FileStreamSourceKindEntryAsset,

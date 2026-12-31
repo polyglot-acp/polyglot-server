@@ -184,7 +184,6 @@ func (h *Hub) ServeNodeFileRawDownload(w http.ResponseWriter, r *http.Request) {
 	var (
 		workspacePath *string
 		streamSource  *protocol.NodeFileStreamSource
-		legacyPath    string
 	)
 	if hasEntryAssetParams {
 		if rawSessionID == "" || rawEntryID == "" || rawAssetID == "" {
@@ -218,7 +217,6 @@ func (h *Hub) ServeNodeFileRawDownload(w http.ResponseWriter, r *http.Request) {
 		if rawWorkspacePath != "" {
 			workspacePath = &rawWorkspacePath
 		}
-		legacyPath = rawPath
 		streamSource = &protocol.NodeFileStreamSource{
 			Kind:          protocol.FileStreamSourceKindPath,
 			Path:          rawPath,
@@ -300,13 +298,10 @@ func (h *Hub) ServeNodeFileRawDownload(w http.ResponseWriter, r *http.Request) {
 	ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
 
 	pullEnv, err := protocol.NewEnvelope(protocol.TypeNodeFileStreamPull, protocol.NodeFileStreamPullPayload{
-		NodeID:        nodeID,
-		StreamID:      streamID,
-		Source:        streamSource,
-		Path:          legacyPath,
-		WorkspacePath: workspacePath,
-		MaxWidth:      maxWidth,
-		IfNoneMatch:   ifNoneMatch,
+		StreamID:    streamID,
+		Source:      streamSource,
+		MaxWidth:    maxWidth,
+		IfNoneMatch: ifNoneMatch,
 	})
 	if err != nil {
 		writeHubJSON(w, http.StatusInternalServerError, map[string]any{

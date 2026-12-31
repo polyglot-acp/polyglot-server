@@ -11,40 +11,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
-
-// hubProtocolSchemaDoc captures the subset of JSON Schema Draft 2020-12 needed to
-// validate envelopes and TranscriptEntry payloads directly against the neutral SoT
-// without adding third-party dependencies to go.mod.
-type hubProtocolSchemaDoc struct {
-	Required             []string                 `json:"required"`
-	AdditionalProperties any                      `json:"additionalProperties"`
-	Properties           map[string]jsonSchemaDef `json:"properties"`
-	AllOf                []jsonSchemaIfThen       `json:"allOf"`
-	Defs                 map[string]jsonSchemaDef `json:"$defs"`
-}
-
-type jsonSchemaIfThen struct {
-	If   jsonSchemaDef `json:"if"`
-	Then jsonSchemaDef `json:"then"`
-}
-
-type jsonSchemaDef struct {
-	Type                 any                      `json:"type"`
-	Const                any                      `json:"const"`
-	Enum                 []any                    `json:"enum"`
-	Format               string                   `json:"format"`
-	Ref                  string                   `json:"$ref"`
-	OneOf                []jsonSchemaDef          `json:"oneOf"`
-	Required             []string                 `json:"required"`
-	AdditionalProperties any                      `json:"additionalProperties"`
-	Properties           map[string]jsonSchemaDef `json:"properties"`
-	Items                *jsonSchemaDef           `json:"items"`
-	MinItems             *int                     `json:"minItems"`
-	MaxItems             *int                     `json:"maxItems"`
-}
 
 type goldenHubFixtureBundle struct {
 	SchemaVersion int                        `json:"schemaVersion"`
@@ -111,18 +81,18 @@ func assertNoDuplicateJSONKeys(t *testing.T, raw []byte, label string) {
 	}
 }
 
-func loadPinnedSoTSchema(t *testing.T) hubProtocolSchemaDoc {
+func loadPinnedSoTSchema(t *testing.T) *compiledHubSchema {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("testdata", "hub-protocol-v1.schema.json"))
 	if err != nil {
 		t.Fatalf("read pinned SoT schema: %v", err)
 	}
 	assertNoDuplicateJSONKeys(t, raw, "testdata/hub-protocol-v1.schema.json")
-	var doc hubProtocolSchemaDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("parse pinned SoT schema: %v", err)
+	cs, err := loadCompiledHubSchema()
+	if err != nil {
+		t.Fatalf("compile embedded SoT schema: %v", err)
 	}
-	return doc
+	return cs
 }
 
 func loadPinnedGoldenFixtures(t *testing.T) map[string]json.RawMessage {
@@ -182,189 +152,6 @@ func TestPinnedGoldenFixturesMatchUpstreamSoT(t *testing.T) {
 	assertPinnedMatchesUpstream(t, filepath.Join("testdata", "hub_protocol_v1_golden.json"), "fixtures", "hub_protocol_v1_golden.json")
 }
 
-func validateTranscriptEntryObject(doc hubProtocolSchemaDoc, obj map[string]any) error {
-	teDef, ok := doc.Defs["TranscriptEntry"]
-	if !ok {
-		return fmt.Errorf("schema missing $defs.TranscriptEntry")
-	}
-	entryType, _ := obj["type"].(string)
-	for _, branch := range teDef.OneOf {
-		def := resolveSchemaRef(doc, branch)
-		typeProp, hasType := def.Properties["type"]
-		if !hasType || typeProp.Const != entryType {
-			continue
-		}
-		return validateObjectAgainstDef(doc, def, obj, "$")
-	}
-	return fmt.Errorf("unknown TranscriptEntry.type %q not found in hub-protocol-v1.schema.json", entryType)
-}
-
-func resolveSchemaRef(doc hubProtocolSchemaDoc, def jsonSchemaDef) jsonSchemaDef {
-	if def.Ref == "" {
-		return def
-	}
-	const prefix = "#/$defs/"
-	if len(def.Ref) > len(prefix) && def.Ref[:len(prefix)] == prefix {
-		if resolved, ok := doc.Defs[def.Ref[len(prefix):]]; ok {
-			return resolved
-		}
-	}
-	return def
-}
-
-func validateObjectAgainstDef(doc hubProtocolSchemaDoc, def jsonSchemaDef, obj map[string]any, path string) error {
-	def = resolveSchemaRef(doc, def)
-	for _, req := range def.Required {
-		if _, present := obj[req]; !present {
-			return fmt.Errorf("%s: missing required property %q", path, req)
-		}
-	}
-	if b, ok := def.AdditionalProperties.(bool); ok && !b {
-		for k := range obj {
-			if _, allowed := def.Properties[k]; !allowed {
-				return fmt.Errorf("%s: unexpected property %q (additionalProperties=false)", path, k)
-			}
-		}
-	}
-	for k, v := range obj {
-		propDef, ok := def.Properties[k]
-		if !ok {
-			continue
-		}
-		if err := validateValueAgainstDef(doc, propDef, v, path+"."+k); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validateValueAgainstDef(doc hubProtocolSchemaDoc, def jsonSchemaDef, val any, path string) error {
-	def = resolveSchemaRef(doc, def)
-	if len(def.OneOf) > 0 {
-		var lastErr error
-		for _, sub := range def.OneOf {
-			if err := validateValueAgainstDef(doc, sub, val, path); err == nil {
-				return nil
-			} else {
-				lastErr = err
-			}
-		}
-		return fmt.Errorf("%s: did not match any oneOf branch (%v)", path, lastErr)
-	}
-	if def.Const != nil && val != def.Const {
-		return fmt.Errorf("%s: got %v, want const %v", path, val, def.Const)
-	}
-	if len(def.Enum) > 0 {
-		matched := false
-		for _, allowed := range def.Enum {
-			if val == allowed {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return fmt.Errorf("%s: value %v not in enum %v", path, val, def.Enum)
-		}
-	}
-
-	allowedTypes := normalizeAllowedTypes(def.Type)
-	if len(allowedTypes) == 0 {
-		return nil
-	}
-	actualType := jsonValueType(val)
-	typeOK := false
-	for _, allowed := range allowedTypes {
-		if allowed == actualType || (allowed == "number" && actualType == "integer") {
-			typeOK = true
-			break
-		}
-	}
-	if !typeOK {
-		return fmt.Errorf("%s: type mismatch got %s (%v), want %v", path, actualType, val, allowedTypes)
-	}
-
-	if actualType == "string" && def.Format == "date-time" {
-		if _, err := time.Parse(time.RFC3339Nano, val.(string)); err != nil {
-			return fmt.Errorf("%s: invalid date-time %q: %w", path, val, err)
-		}
-	}
-	if actualType == "object" {
-		if m, ok := val.(map[string]any); ok {
-			return validateObjectAgainstDef(doc, def, m, path)
-		}
-	}
-	if actualType == "array" {
-		if arr, ok := val.([]any); ok {
-			if def.MinItems != nil && len(arr) < *def.MinItems {
-				return fmt.Errorf("%s: array length %d < minItems %d", path, len(arr), *def.MinItems)
-			}
-			if def.MaxItems != nil && len(arr) > *def.MaxItems {
-				return fmt.Errorf("%s: array length %d > maxItems %d", path, len(arr), *def.MaxItems)
-			}
-			if def.Items != nil {
-				for i, item := range arr {
-					if err := validateValueAgainstDef(doc, *def.Items, item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func normalizeAllowedTypes(raw any) []string {
-	switch t := raw.(type) {
-	case string:
-		return []string{t}
-	case []any:
-		out := make([]string, 0, len(t))
-		for _, item := range t {
-			if s, ok := item.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func jsonValueType(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return "null"
-	case bool:
-		return "boolean"
-	case string:
-		return "string"
-	case float64:
-		if x == float64(int64(x)) {
-			return "integer"
-		}
-		return "number"
-	case []any:
-		return "array"
-	case map[string]any:
-		return "object"
-	default:
-		return fmt.Sprintf("%T", v)
-	}
-}
-
-func lookupEnvelopePayloadDef(doc hubProtocolSchemaDoc, msgType string) (jsonSchemaDef, bool) {
-	for _, rule := range doc.AllOf {
-		typeCond, ok := rule.If.Properties["type"]
-		if !ok || typeCond.Const != msgType {
-			continue
-		}
-		if payloadDef, hasPayload := rule.Then.Properties["payload"]; hasPayload {
-			return payloadDef, true
-		}
-	}
-	return jsonSchemaDef{}, false
-}
-
 // assertPreservedNonNullFields checks that every non-null, non-false-zero-default field in
 // src (decoded from an upstream golden fixture) survives Go struct round-tripping in dst.
 func assertPreservedNonNullFields(src, dst any, path string) error {
@@ -407,6 +194,9 @@ func assertPreservedNonNullFields(src, dst any, path string) error {
 		return nil
 	default:
 		if !reflect.DeepEqual(src, dst) {
+			if jsonValuesEqual(src, dst) {
+				return nil
+			}
 			// Accept equivalent RFC3339 timestamps (e.g. "+00:00" vs "Z").
 			if sStr, ok1 := src.(string); ok1 {
 				if dStr, ok2 := dst.(string); ok2 {
@@ -429,6 +219,9 @@ func isOmitEmptyZero(v any) bool {
 		return !x
 	case float64:
 		return x == 0
+	case json.Number:
+		f, err := x.Float64()
+		return err == nil && f == 0
 	case string:
 		return x == ""
 	case []any:
@@ -440,19 +233,21 @@ func isOmitEmptyZero(v any) bool {
 	}
 }
 
-// payloadRegistry maps every typed Hub Protocol v1 envelope type to a fresh target struct
+// payloadRegistry maps every Hub-typed Hub Protocol v1 envelope type to a fresh target struct
 // so golden fixture validation automatically verifies Go wire parity without hand-rolled per-field assertions.
 var payloadRegistry = map[string]func() any{
 	TypeApprovalDecide:               func() any { return new(ApprovalDecisionPayload) },
 	TypeApprovalRequested:            func() any { return new(ApprovalRequestPayload) },
 	TypeHostHookInvoke:               func() any { return new(HostHookInvokePayload) },
 	TypeHostHookResult:               func() any { return new(HostHookResultPayload) },
+	TypeNodeFileStreamPull:           func() any { return new(NodeFileStreamPullPayload) },
 	TypeNodeFileTransferAbort:        func() any { return new(NodeFileTransferAbortPayload) },
 	TypeNodeFileTransferChunk:        func() any { return new(NodeFileTransferChunkPayload) },
 	TypeNodeFileTransferCommit:       func() any { return new(NodeFileTransferCommitPayload) },
 	TypeNodeFileTransferInit:         func() any { return new(NodeFileTransferInitPayload) },
 	TypeNodeInventory:                func() any { return new(NodeInventoryPayload) },
 	TypeOrchestrationChildCompleted:  func() any { return new(ChildCompletedPayload) },
+	TypePromptQueueControl:           func() any { return new(PromptQueueControlPayload) },
 	TypePromptSend:                   func() any { return new(SessionPromptPayload) },
 	TypeSendToSession:                func() any { return new(SessionDispatchPayload) },
 	TypeSessionBackgroundTaskCancel:  func() any { return new(SessionBackgroundTaskCancelPayload) },
@@ -475,6 +270,10 @@ var payloadRegistry = map[string]func() any{
 	TypeSessionCompact:               func() any { return new(SessionCompactPayload) },
 	TypeSessionCreate:                func() any { return new(SessionCreatePayload) },
 	TypeSessionDelta:                 func() any { return new(SessionDeltaPayload) },
+	TypeSessionEntriesPage:           func() any { return new(SessionEntriesPagePayload) },
+	TypeSessionEntriesPageResult:     func() any { return new(SessionEntriesPageResultPayload) },
+	TypeSessionEntryDetailGet:        func() any { return new(SessionEntryDetailGetPayload) },
+	TypeSessionEntryDetailResult:     func() any { return new(SessionEntryDetailResultPayload) },
 	TypeSessionList:                  func() any { return new(SessionListPayload) },
 	TypeSessionListResult:            func() any { return new(SessionListResultPayload) },
 	TypeSessionMainlineReset:         func() any { return new(SessionMainlineResetPayload) },
@@ -485,20 +284,26 @@ var payloadRegistry = map[string]func() any{
 	TypeSessionSubscribe:             func() any { return new(SessionSubscribePayload) },
 }
 
+// hubOpaqueEnvelopeTypes are valid Hub Protocol v1 frames emitted/consumed directly by
+// daemon/desktop peers that the Hub router does not decode into dedicated Go structs.
+// They are still fully validated against the embedded SoT schema.
+var hubOpaqueEnvelopeTypes = map[string]struct{}{
+	"engine.lagged":        {},
+	"provider.auth.cancel": {},
+	"provider.auth.stderr": {},
+	"provider.query":       {},
+	"session.evicted":      {},
+	"session.goal.control": {},
+}
+
 // TestAllGoldenHubFixturesValidateAndRoundTripAgainstSoTSchema validates EVERY golden fixture
-// against the SoT schema AND round-trips every typed payload through its Go struct to guarantee
-// zero dropped/renamed fields or schema drift.
+// against the embedded SoT schema AND round-trips every Hub-typed payload through its Go struct
+// to guarantee zero dropped/renamed fields or schema drift.
 func TestAllGoldenHubFixturesValidateAndRoundTripAgainstSoTSchema(t *testing.T) {
 	t.Parallel()
 
-	doc := loadPinnedSoTSchema(t)
+	cs := loadPinnedSoTSchema(t)
 	cases := loadPinnedGoldenFixtures(t)
-	rootDef := jsonSchemaDef{
-		Type:                 "object",
-		Required:             doc.Required,
-		AdditionalProperties: doc.AdditionalProperties,
-		Properties:           doc.Properties,
-	}
 
 	names := make([]string, 0, len(cases))
 	for name := range cases {
@@ -517,25 +322,24 @@ func TestAllGoldenHubFixturesValidateAndRoundTripAgainstSoTSchema(t *testing.T) 
 				t.Fatalf("Envelope.Validate(): %v", err)
 			}
 
-			var obj map[string]any
-			if err := json.Unmarshal(raw, &obj); err != nil {
-				t.Fatalf("unmarshal generic envelope: %v", err)
+			val, err := decodeJSONValue(raw)
+			if err != nil {
+				t.Fatalf("decode generic envelope: %v", err)
 			}
-			if err := validateObjectAgainstDef(doc, rootDef, obj, name); err != nil {
+			obj, ok := val.(map[string]any)
+			if !ok {
+				t.Fatalf("expected object envelope, got %T", val)
+			}
+			if err := cs.validateEnvelopeValue(obj, name); err != nil {
 				t.Fatalf("root envelope schema validation failed: %v", err)
 			}
-
-			payloadDef, found := lookupEnvelopePayloadDef(doc, env.Type)
-			if !found {
-				t.Fatalf("schema missing allOf payload definition for envelope type %q", env.Type)
-			}
-			if err := validateValueAgainstDef(doc, payloadDef, obj["payload"], name+".payload"); err != nil {
-				t.Fatalf("payload schema validation failed: %v", err)
+			if err := ValidatePayload(env.Type, env.Payload); err != nil {
+				t.Fatalf("ValidatePayload(%s) failed: %v", env.Type, err)
 			}
 
 			factory, hasGoStruct := payloadRegistry[env.Type]
 			if !hasGoStruct {
-				if env.Type != "engine.lagged" {
+				if _, opaque := hubOpaqueEnvelopeTypes[env.Type]; !opaque {
 					t.Fatalf("unregistered golden envelope type %q: add Go struct to payloadRegistry", env.Type)
 				}
 				return
@@ -549,12 +353,12 @@ func TestAllGoldenHubFixturesValidateAndRoundTripAgainstSoTSchema(t *testing.T) 
 			if err != nil {
 				t.Fatalf("re-marshal %s from %T: %v", name, target, err)
 			}
-			var redecoded any
-			if err := json.Unmarshal(reencoded, &redecoded); err != nil {
-				t.Fatalf("decode re-marshaled %s: %v", name, err)
+			if err := ValidatePayload(env.Type, reencoded); err != nil {
+				t.Fatalf("round-trip ValidatePayload failed (%s): %v", string(reencoded), err)
 			}
-			if err := validateValueAgainstDef(doc, payloadDef, redecoded, name+".roundtrip"); err != nil {
-				t.Fatalf("round-trip schema validation failed (%s): %v", string(reencoded), err)
+			redecoded, err := decodeJSONValue(reencoded)
+			if err != nil {
+				t.Fatalf("decode re-marshaled %s: %v", name, err)
 			}
 			if err := assertPreservedNonNullFields(obj["payload"], redecoded, name+".payload"); err != nil {
 				t.Fatalf("round-trip field preservation failed: %v", err)
@@ -566,7 +370,7 @@ func TestAllGoldenHubFixturesValidateAndRoundTripAgainstSoTSchema(t *testing.T) 
 func TestTranscriptEntriesConformToHubProtocolV1Schema(t *testing.T) {
 	t.Parallel()
 
-	doc := loadPinnedSoTSchema(t)
+	cs := loadPinnedSoTSchema(t)
 	now := time.Date(2026, 12, 13, 15, 35, 0, 0, time.UTC)
 	completed := now.Add(500 * time.Millisecond)
 	exitZero, lineNum, startTurn, endTurn := 0, 42, 1, 2
@@ -623,11 +427,11 @@ func TestTranscriptEntriesConformToHubProtocolV1Schema(t *testing.T) {
 			if err != nil {
 				t.Fatalf("json.Marshal(%s): %v", tc.name, err)
 			}
-			var obj map[string]any
-			if err := json.Unmarshal(raw, &obj); err != nil {
-				t.Fatalf("json.Unmarshal(%s): %v", tc.name, err)
+			val, err := decodeJSONValue(raw)
+			if err != nil {
+				t.Fatalf("decodeJSONValue(%s): %v", tc.name, err)
 			}
-			if err := validateTranscriptEntryObject(doc, obj); err != nil {
+			if err := cs.validateDefByName("TranscriptEntry", val, tc.name); err != nil {
 				t.Fatalf("SoT schema validation failed for %s (%s): %v", tc.name, string(raw), err)
 			}
 		})
@@ -640,7 +444,7 @@ func TestTranscriptEntriesConformToHubProtocolV1Schema(t *testing.T) {
 func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 	t.Parallel()
 
-	doc := loadPinnedSoTSchema(t)
+	cs := loadPinnedSoTSchema(t)
 	now := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
 	timeout, limit, startTurn, endTurn, msgCount := 2000, 50, 1, 2, 3
 	projectID, activeID, srcSess, srcEntry, agentID := "acme/demo-app", "sess-1", "sess-quote-1", "ent-1", "agy"
@@ -651,6 +455,8 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 	for i := range tenTargets {
 		tenTargets[i] = BranchTargetSpec{AgentProfileID: "gemini"}
 	}
+
+	catalogUserEntry := json.RawMessage(`{"type":"user_prompt","id":"u1","seq":0,"timestamp":"2026-12-17T04:00:00Z","text":"hi","textSlice":{"offsetBytes":0,"lengthBytes":2,"totalBytes":2,"isComplete":true}}`)
 
 	checks := []struct {
 		def string
@@ -669,8 +475,12 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 				ID: "sess-1", Title: "Demo", WorkspacePath: "/workspace", HasWorkspace: true,
 				AgentID: "agy", Status: "idle", EntryCount: 1,
 			},
-			Seq:     1,
-			Entries: []TranscriptEntry{NewUserPromptEntry("u1", "hi", now)},
+			Seq:                1,
+			Entries:            []json.RawMessage{catalogUserEntry},
+			TotalEntryCount:    1,
+			HasMoreBefore:      false,
+			NextBeforeCursor:   nil,
+			PendingApprovalIDs: []string{},
 		}},
 		{"SessionCreateRequest", SessionCreatePayload{
 			HookSubscriptions: []HookSubscription{{Event: HookEventBeforePrompt, TimeoutMs: &timeout, FailurePolicy: HookFailurePolicyFailOpen}},
@@ -704,11 +514,11 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal %s: %v", tc.def, err)
 		}
-		var generic any
-		if err := json.Unmarshal(raw, &generic); err != nil {
-			t.Fatalf("unmarshal %s: %v", tc.def, err)
+		generic, err := decodeJSONValue(raw)
+		if err != nil {
+			t.Fatalf("decode %s: %v", tc.def, err)
 		}
-		if err := validateValueAgainstDef(doc, doc.Defs[tc.def], generic, tc.def); err != nil {
+		if err := cs.validateDefByName(tc.def, generic, tc.def); err != nil {
 			t.Fatalf("%s failed schema validation (%s): %v", tc.def, string(raw), err)
 		}
 	}
@@ -738,9 +548,8 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 	}
 	for i, entry := range hydDecoded.Entries {
 		b, _ := json.Marshal(entry)
-		var obj map[string]any
-		_ = json.Unmarshal(b, &obj)
-		if err := validateTranscriptEntryObject(doc, obj); err != nil {
+		val, _ := decodeJSONValue(b)
+		if err := cs.validateDefByName("TranscriptEntry", val, fmt.Sprintf("SessionHydratePayload.Entries[%d]", i)); err != nil {
 			t.Fatalf("SessionHydratePayload.Entries[%d] failed schema validation: %v", i, err)
 		}
 	}
@@ -781,9 +590,8 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 		Targets:   append(append([]BranchTargetSpec(nil), tenTargets...), BranchTargetSpec{AgentProfileID: "codex"}),
 	}
 	raw11, _ := json.Marshal(broadcast11)
-	var gen11 any
-	_ = json.Unmarshal(raw11, &gen11)
-	if err := validateValueAgainstDef(doc, doc.Defs["SessionBranchBroadcastRequest"], gen11, "SessionBranchBroadcastRequest"); err == nil {
+	gen11, _ := decodeJSONValue(raw11)
+	if err := cs.validateDefByName("SessionBranchBroadcastRequest", gen11, "SessionBranchBroadcastRequest"); err == nil {
 		t.Fatalf("expected 11-target SessionBranchBroadcastRequest to fail maxItems=10 validation")
 	}
 
@@ -817,14 +625,250 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal ChildCompletedPayload: %v", err)
 	}
-	var childObj map[string]any
-	if err := json.Unmarshal(marshaledChild, &childObj); err != nil {
-		t.Fatalf("unmarshal marshaled ChildCompletedPayload: %v", err)
-	}
-	if val, ok := childObj["notifyParentOnComplete"].(bool); !ok || val {
-		t.Fatalf("expected explicit notifyParentOnComplete=false on wire, got %s", string(marshaledChild))
-	}
-	if err := validateValueAgainstDef(doc, doc.Defs["ChildCompletedEvent"], childObj, "ChildCompletedEvent"); err != nil {
+	if err := ValidatePayload(TypeOrchestrationChildCompleted, marshaledChild); err != nil {
 		t.Fatalf("ChildCompletedEvent failed schema validation: %v", err)
+	}
+}
+
+// TestStrictCatalogSchemaRejectsLegacyAndMalformedPayloads verifies ADR 0007 PR S2
+// negative contract enforcement: legacy inline detail fields, missing required catalog
+// fields, invalid delta ops, legacy approval payloads, and legacy pagination/file-stream
+// shapes MUST all be rejected directly by the embedded SoT schema validator.
+func TestStrictCatalogSchemaRejectsLegacyAndMalformedPayloads(t *testing.T) {
+	t.Parallel()
+
+	const validHeader = `{
+		"id": "sess-1",
+		"title": "Demo",
+		"workspacePath": "/repo",
+		"hasWorkspace": true,
+		"agentId": "agy",
+		"pinned": false,
+		"status": "idle",
+		"entryCount": 1
+	}`
+
+	cases := []struct {
+		name    string
+		msgType string
+		payload string
+	}{
+		{
+			name:    "snapshot_with_legacy_consolidatedDiffs",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[],"totalEntryCount":0,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[],"consolidatedDiffs":[]}`,
+		},
+		{
+			name:    "snapshot_with_legacy_pendingApproval",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[],"totalEntryCount":0,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[],"pendingApproval":{"approvalId":"a1"}}`,
+		},
+		{
+			name:    "snapshot_with_legacy_pendingApprovals",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[],"totalEntryCount":0,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[],"pendingApprovals":[]}`,
+		},
+		{
+			name:    "snapshot_missing_required_catalog_fields",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[]}`,
+		},
+		{
+			name:    "snapshot_missing_pendingApprovalIds",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[],"totalEntryCount":0,"hasMoreBefore":false,"nextBeforeCursor":null}`,
+		},
+		{
+			name:    "snapshot_with_unexpected_top_level_nodeId",
+			msgType: TypeSessionSnapshot,
+			payload: `{"nodeId":"node-1","header":` + validHeader + `,"seq":1,"entries":[],"totalEntryCount":0,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "snapshot_tool_call_with_legacy_rawOutput",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[{"type":"tool_call","id":"e1","seq":0,"timestamp":"2026-12-30T10:00:00Z","toolCallId":"c1","title":"Run","kind":"execute","status":"completed","durationMs":10,"changedFiles":[],"details":[],"detailTag":"empty","rawOutput":{"ok":true}}],"totalEntryCount":1,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "snapshot_tool_call_with_legacy_rawInput_and_content",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[{"type":"tool_call","id":"e1","seq":0,"timestamp":"2026-12-30T10:00:00Z","toolCallId":"c1","title":"Run","kind":"execute","status":"completed","durationMs":10,"changedFiles":[],"details":[],"detailTag":"empty","rawInput":{"cmd":"ls"},"content":[]}],"totalEntryCount":1,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "snapshot_tool_call_missing_detailTag",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[{"type":"tool_call","id":"e1","seq":0,"timestamp":"2026-12-30T10:00:00Z","toolCallId":"c1","title":"Run","kind":"execute","status":"completed","durationMs":10,"changedFiles":[],"details":[]}],"totalEntryCount":1,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "snapshot_thought_with_inline_text",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[{"type":"thought","id":"e1","seq":0,"timestamp":"2026-12-30T10:00:00Z","startedAt":"2026-12-30T10:00:00Z","completedAt":null,"durationMs":null,"details":[],"detailTag":"empty","text":"leaked inline thought"}],"totalEntryCount":1,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "snapshot_local_shell_with_inline_stdout",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[{"type":"local_shell","id":"e1","seq":0,"timestamp":"2026-12-30T10:00:00Z","command":"ls","workingDirectory":"/repo","exitCode":0,"isRunning":false,"durationMs":5,"sharedWithAgent":false,"contextDelivered":false,"details":[],"detailTag":"empty","stdout":"inline output"}],"totalEntryCount":1,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "snapshot_user_prompt_missing_textSlice",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[{"type":"user_prompt","id":"e1","seq":0,"timestamp":"2026-12-30T10:00:00Z","text":"hi"}],"totalEntryCount":1,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "snapshot_queuedPrompts_with_inline_bytesBase64",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":` + validHeader + `,"seq":1,"entries":[],"totalEntryCount":0,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[],"queuedPrompts":[{"id":"q1","text":"hi","createdAtMs":1,"attachments":[{"id":"a1","kind":"image","displayName":"a.png","bytesBase64":"AAAA"}]}]}`,
+		},
+		{
+			name:    "delta_with_unexpected_top_level_nodeId",
+			msgType: TypeSessionDelta,
+			payload: `{"nodeId":"node-1","sessionId":"sess-1","seq":1,"ops":[{"op":"text_append","entryId":"e1","field":"text","delta":"hi"}]}`,
+		},
+		{
+			name:    "delta_with_empty_ops",
+			msgType: TypeSessionDelta,
+			payload: `{"sessionId":"sess-1","seq":1,"ops":[]}`,
+		},
+		{
+			name:    "delta_text_append_forbidden_stdout_field",
+			msgType: TypeSessionDelta,
+			payload: `{"sessionId":"sess-1","seq":1,"ops":[{"op":"text_append","entryId":"e1","field":"stdout","delta":"leaked"}]}`,
+		},
+		{
+			name:    "delta_text_append_forbidden_stderr_field",
+			msgType: TypeSessionDelta,
+			payload: `{"sessionId":"sess-1","seq":1,"ops":[{"op":"text_append","entryId":"e1","field":"stderr","delta":"leaked"}]}`,
+		},
+		{
+			name:    "delta_tool_call_patch_with_legacy_rawOutput",
+			msgType: TypeSessionDelta,
+			payload: `{"sessionId":"sess-1","seq":1,"ops":[{"op":"tool_call_patch","entryId":"e1","toolCallId":"c1","detailTag":"empty","rawOutput":{"x":1}}]}`,
+		},
+		{
+			name:    "delta_tool_call_patch_with_legacy_terminalOutputDelta",
+			msgType: TypeSessionDelta,
+			payload: `{"sessionId":"sess-1","seq":1,"ops":[{"op":"tool_call_patch","entryId":"e1","toolCallId":"c1","detailTag":"empty","terminalOutputDelta":"chunk"}]}`,
+		},
+		{
+			name:    "delta_tool_call_patch_missing_detailTag",
+			msgType: TypeSessionDelta,
+			payload: `{"sessionId":"sess-1","seq":1,"ops":[{"op":"tool_call_patch","entryId":"e1","toolCallId":"c1","status":"completed"}]}`,
+		},
+		{
+			name:    "entries_page_with_legacy_beforeSeq_and_limit",
+			msgType: TypeSessionEntriesPage,
+			payload: `{"nodeId":"node-1","sessionId":"sess-1","beforeSeq":10,"limit":50}`,
+		},
+		{
+			name:    "entries_page_missing_beforeCursor",
+			msgType: TypeSessionEntriesPage,
+			payload: `{"nodeId":"node-1","sessionId":"sess-1","maxEntries":50}`,
+		},
+		{
+			name:    "entries_page_result_with_legacy_tool_call",
+			msgType: TypeSessionEntriesPageResult,
+			payload: `{"sessionId":"sess-1","entries":[{"type":"tool_call","id":"e1","seq":0,"timestamp":"2026-12-30T10:00:00Z","toolCallId":"c1","title":"Run","kind":"execute","status":"completed","durationMs":10,"changedFiles":[],"details":[],"detailTag":"empty","locations":[{"path":"a.go"}]}],"totalEntryCount":1,"hasMoreBefore":false,"nextBeforeCursor":null}`,
+		},
+		{
+			name:    "entry_detail_get_missing_cursor",
+			msgType: TypeSessionEntryDetailGet,
+			payload: `{"nodeId":"node-1","sessionId":"sess-1","target":{"kind":"entry","entryId":"e1","traceEntryId":null}}`,
+		},
+		{
+			name:    "entry_detail_get_mixed_target_fields",
+			msgType: TypeSessionEntryDetailGet,
+			payload: `{"nodeId":"node-1","sessionId":"sess-1","target":{"kind":"entry","entryId":"e1","traceEntryId":null,"approvalId":"a1"},"cursor":null}`,
+		},
+		{
+			name:    "entry_detail_result_missing_detailTag",
+			msgType: TypeSessionEntryDetailResult,
+			payload: `{"sessionId":"sess-1","target":{"kind":"entry","entryId":"e1","traceEntryId":null},"notModified":false,"resetToStart":false,"items":[],"hasMore":false,"nextCursor":null}`,
+		},
+		{
+			name:    "approval_requested_legacy_toolCall",
+			msgType: TypeApprovalRequested,
+			payload: `{"approvalId":"apr-1","nodeId":"node-1","sessionId":"sess-1","kind":"permission","receivedAt":"2026-12-30T10:00:00Z","permission":{"toolCall":{"toolCallId":"c1"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}`,
+		},
+		{
+			name:    "approval_request_alias_legacy_toolCall",
+			msgType: TypeApprovalRequest,
+			payload: `{"approvalId":"apr-1","nodeId":"node-1","sessionId":"sess-1","kind":"permission","receivedAt":"2026-12-30T10:00:00Z","permission":{"toolCall":{"toolCallId":"c1"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}`,
+		},
+		{
+			name:    "approval_requested_permission_missing_paginated_fields",
+			msgType: TypeApprovalRequested,
+			payload: `{"approvalId":"apr-1","nodeId":"node-1","sessionId":"sess-1","kind":"permission","receivedAt":"2026-12-30T10:00:00Z","permission":{"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}`,
+		},
+		{
+			name:    "approval_requested_cross_session_missing_promptSlice",
+			msgType: TypeApprovalRequested,
+			payload: `{"approvalId":"apr-2","nodeId":"node-1","sessionId":"sess-1","kind":"cross_session_dispatch","receivedAt":"2026-12-30T10:00:00Z","crossSessionDispatch":{"id":"d1","targetSessionTitle":"W","prompt":"hi","delegationChain":[],"delegationDepth":1,"maxDelegationDepth":4,"isSameProject":true,"willCreateSession":false}}`,
+		},
+		{
+			name:    "branch_peek_result_with_legacy_tool_call",
+			msgType: TypeSessionBranchPeekResult,
+			payload: `{"sessionId":"sess-1","mainlineEpoch":1,"mainlineDelta":[{"type":"tool_call","id":"e1","seq":0,"timestamp":"2026-12-30T10:00:00Z","toolCallId":"c1","title":"Run","kind":"execute","status":"completed","durationMs":10,"changedFiles":[],"details":[],"detailTag":"empty","rawInput":{}}],"siblingSummaries":[]}`,
+		},
+		{
+			name:    "file_stream_pull_with_legacy_top_level_path",
+			msgType: TypeNodeFileStreamPull,
+			payload: `{"streamId":"s1","path":"/repo/a.png","source":{"kind":"path","path":"/repo/a.png"}}`,
+		},
+		{
+			name:    "file_stream_pull_with_legacy_top_level_nodeId",
+			msgType: TypeNodeFileStreamPull,
+			payload: `{"nodeId":"node-1","streamId":"s1","source":{"kind":"path","path":"/repo/a.png"}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidatePayload(tc.msgType, json.RawMessage(tc.payload))
+			if err == nil {
+				t.Fatalf("expected ValidatePayload(%s) to reject %s, but it succeeded", tc.msgType, tc.name)
+			}
+		})
+	}
+}
+
+func TestValidatePayloadTruncatesOversizedErrorValues(t *testing.T) {
+	t.Parallel()
+
+	huge := strings.Repeat("x", 2000)
+	cases := []struct {
+		name    string
+		msgType string
+		payload string
+	}{
+		{
+			name:    "huge_invalid_enum_value",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":{"id":"sess-1","nodeId":"node-1","title":"T","workspacePath":"/repo","hasWorkspace":true,"agentId":"agy","pinned":false,"status":"` + huge + `","entryCount":0},"seq":1,"entries":[],"totalEntryCount":0,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "huge_invalid_datetime_value",
+			msgType: TypeApprovalRequested,
+			payload: `{"approvalId":"apr-1","nodeId":"node-1","sessionId":"sess-1","kind":"permission","receivedAt":"` + huge + `","permission":{"toolCallId":"c1","toolName":"run_command","title":"Run","kind":"execute","options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}],"changedFiles":[],"details":[],"inlineDetail":[],"hasMoreDetail":false,"nextDetailCursor":null,"totalDetailBytes":0}}`,
+		},
+		{
+			name:    "huge_unexpected_property_key",
+			msgType: TypeSessionEntriesPage,
+			payload: `{"nodeId":"node-1","sessionId":"sess-1","beforeCursor":null,"` + huge + `":1}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidatePayload(tc.msgType, json.RawMessage(tc.payload))
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			msg := err.Error()
+			if len(msg) >= 512 {
+				t.Fatalf("error message not bounded (len=%d): %.120s...", len(msg), msg)
+			}
+			if !strings.Contains(msg, "...") {
+				t.Fatalf("expected truncated error message with '...', got: %s", msg)
+			}
+		})
 	}
 }

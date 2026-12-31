@@ -513,9 +513,6 @@ func (p *Peer) isAutoResubscribeReply(env protocol.Envelope) bool {
 	if env.Type == protocol.TypeSessionSnapshot && corr == "" && len(p.autoResubSessions) > 0 {
 		if snap, err := protocol.DecodePayload[protocol.SessionSnapshotPayload](env); err == nil {
 			sid := strings.TrimSpace(snap.Header.ID)
-			if sid == "" {
-				sid = strings.TrimSpace(snap.SessionID)
-			}
 			if _, ok := p.autoResubSessions[sid]; ok {
 				return true
 			}

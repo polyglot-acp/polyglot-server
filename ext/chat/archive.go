@@ -19,8 +19,8 @@ import (
 
 const (
 	// DefaultArchiveInitialSnapshotTimeout caps the initial `session.subscribe` ->
-	// `session.snapshot` handshake so an unresponsive or legacy daemon fails fast
-	// (`4s`, matching pre-ADR session-switch responsiveness) rather than stalling for
+	// `session.snapshot` handshake so an unresponsive daemon fails fast (`4s`,
+	// matching pre-ADR session-switch responsiveness) rather than stalling for
 	// the full pagination drain deadline (`ADR 0007 §4.8`).
 	DefaultArchiveInitialSnapshotTimeout = 4 * time.Second
 	// DefaultMaxArchiveDetailPagesPerEntry caps detail pages fetched per entry during
@@ -100,10 +100,6 @@ type catalogWireEntry struct {
 	ToolName     string                           `json:"toolName,omitempty"`
 	Portal       json.RawMessage                  `json:"portal,omitempty"`
 	LandedTrace  []json.RawMessage                `json:"landedTrace,omitempty"`
-}
-
-func isCatalogSnapshotPayload(raw rawSnapshotEnvelope) bool {
-	return raw.TotalEntryCount != nil || raw.HasMoreBefore != nil || raw.NextBeforeCursor != nil
 }
 
 type textChunk struct {
@@ -230,10 +226,6 @@ func classifyArchiveError(ctx context.Context, err error) string {
 // (16 MiB raw), and wall-clock (30s) caps. Any prose slice gap, missing cursor, skipped
 // malformed entry, or in-cap image failure/budget overflow explicitly sets
 // `archiveIncomplete` with a structured `slog.Warn` so teardown never hangs or silently drops data.
-//
-// TRANSITIONAL(ADR-0007-S1): Prior to PR S2 (`acpd-daemon.lock.json` bump + strict validation),
-// legacy pre-ADR daemons return full inline entries without catalog `details`/`detailTag` fields;
-// those entries are persisted verbatim without setting `archiveIncomplete`. Delete this branch in PR S2.
 func (m *Manager) fetchWorkerEntriesBeforeStop(
 	ctx context.Context,
 	nodeID string,
@@ -279,38 +271,16 @@ func (m *Manager) fetchWorkerEntriesBeforeStop(
 		return nil, false
 	}
 
-	// TRANSITIONAL(ADR-0007-S1): Legacy pre-ADR-0007 daemon returns complete inline entries.
-	// Persist verbatim without dropping fields and without setting archiveIncomplete.
-	// Delete this transitional branch in PR S2 when acpd-daemon.lock.json is bumped.
-	if !isCatalogSnapshotPayload(rawSnap) {
-		legacyEntries := make([]protocol.TranscriptEntry, 0, len(rawSnap.Entries))
-		malformedLegacy := 0
-		for _, rawEntry := range rawSnap.Entries {
-			var e protocol.TranscriptEntry
-			if err := json.Unmarshal(rawEntry, &e); err != nil {
-				malformedLegacy++
-				slog.Warn("skipping malformed legacy worker entry during archival",
-					"nodeId", nodeID, "sessionId", sessionID, "err", err)
-				continue
-			}
-			e.ArchiveIncomplete = false
-			e.ArchiveIncompleteReason = ""
-			legacyEntries = append(legacyEntries, e)
-		}
-		if malformedLegacy > 0 {
-			if len(legacyEntries) == 0 {
-				slog.Warn("all legacy worker entries failed decode during archival; failing closed",
-					"nodeId", nodeID, "sessionId", sessionID, "malformedEntries", malformedLegacy)
-				return nil, false
-			}
-			legacyEntries[0].ArchiveIncomplete = true
-			legacyEntries[0].ArchiveIncompleteReason = protocol.ArchiveIncompleteReasonMalformedEntry
-		}
-		span.SetAttributes(
-			attribute.Int("chat.worker_remote_entries", len(legacyEntries)),
-			attribute.Bool("chat.worker_legacy_passthrough", true),
+	// Enforce ADR 0007 strict catalog snapshot contract; fail closed if required
+	// pagination metadata is absent.
+	if rawSnap.TotalEntryCount == nil || rawSnap.HasMoreBefore == nil {
+		span.SetAttributes(attribute.String("chat.worker_sync_error", "non_catalog_snapshot"))
+		slog.Warn(
+			"rejecting non-catalog worker transcript snapshot during archival; failing closed",
+			"nodeId", nodeID,
+			"sessionId", sessionID,
 		)
-		return legacyEntries, true
+		return nil, false
 	}
 
 	// Start the 30s pagination drain deadline only after the initial snapshot succeeds.

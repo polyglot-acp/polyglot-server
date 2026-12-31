@@ -91,13 +91,19 @@ func TestFileStreamHappyPathEndToEnd(t *testing.T) {
 			nodeErrCh <- err
 			return
 		}
-		if pull.Path != "screenshots/hero.png" ||
-			pull.WorkspacePath == nil || *pull.WorkspacePath != "/repo" ||
+		if err := protocol.ValidatePayload(env.Type, env.Payload); err != nil {
+			nodeErrCh <- fmt.Errorf("pull payload failed SoT schema validation: %w", err)
+			return
+		}
+		if pull.Source == nil ||
+			pull.Source.Kind != protocol.FileStreamSourceKindPath ||
+			pull.Source.Path != "screenshots/hero.png" ||
+			pull.Source.WorkspacePath == nil || *pull.Source.WorkspacePath != "/repo" ||
 			pull.MaxWidth == nil || *pull.MaxWidth != 720 {
 			nodeErrCh <- fmt.Errorf("unexpected pull payload: %+v", pull)
 			return
 		}
-		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, env.NodeID, pull.StreamID)
 		putReq, err := http.NewRequest(http.MethodPut, putURL, bytes.NewReader(payloadBytes))
 		if err != nil {
 			nodeErrCh <- err
@@ -255,7 +261,7 @@ func TestFileStreamClientCancelAbortsProducer(t *testing.T) {
 			}
 		}()
 
-		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, env.NodeID, pull.StreamID)
 		putReq, _ := http.NewRequest(http.MethodPut, putURL, pr)
 		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
 		putReq.Header.Set("Content-Type", "application/octet-stream")
@@ -373,7 +379,7 @@ func TestFileStreamPerUserConcurrencyCap(t *testing.T) {
 	go func() {
 		env := readUntilType(t, nodeWS, protocol.TypeNodeFileStreamPull)
 		pull, _ := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](env)
-		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, env.NodeID, pull.StreamID)
 		putReq, _ := http.NewRequest(http.MethodPut, putURL, bytes.NewReader([]byte("ok")))
 		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
 		putResp, err := http.DefaultClient.Do(putReq)
@@ -448,7 +454,7 @@ func TestFileStreamCrossTenantIsolation(t *testing.T) {
 		t.Fatalf("timed out waiting for alice pull")
 	}
 
-	putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+	putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, "node-alice", pull.StreamID)
 
 	// Bob tries PUT -> 403.
 	bobPut, _ := http.NewRequest(http.MethodPut, putURL, bytes.NewReader([]byte("evil")))
@@ -606,7 +612,7 @@ func TestFileStreamMidBodyProducerAbortDoesNotReturnClean200(t *testing.T) {
 			cancelPut()
 		}()
 
-		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, env.NodeID, pull.StreamID)
 		putReq, _ := http.NewRequestWithContext(putCtx, http.MethodPut, putURL, pr)
 		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
 		putReq.Header.Set("Content-Type", "image/png")
@@ -658,7 +664,7 @@ func TestFileStreamRejectsUploadExceedingMaxBytes(t *testing.T) {
 	go func() {
 		env := readUntilType(t, nodeWS, protocol.TypeNodeFileStreamPull)
 		pull, _ := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](env)
-		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, env.NodeID, pull.StreamID)
 		putReq, _ := http.NewRequest(http.MethodPut, putURL, bytes.NewReader(exactBytes))
 		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
 		putReq.Header.Set("Content-Type", "application/octet-stream")
@@ -693,7 +699,7 @@ func TestFileStreamRejectsUploadExceedingMaxBytes(t *testing.T) {
 	go func() {
 		env := readUntilType(t, nodeWS, protocol.TypeNodeFileStreamPull)
 		pull, _ := protocol.DecodePayload[protocol.NodeFileStreamPullPayload](env)
-		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, env.NodeID, pull.StreamID)
 		over := bytes.Repeat([]byte("B"), int(testLimit)+1)
 		putReq, _ := http.NewRequest(http.MethodPut, putURL, bytes.NewReader(over))
 		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
@@ -736,7 +742,7 @@ func TestFileStreamRejectsUploadExceedingMaxBytes(t *testing.T) {
 			defer pw.Close()
 			_, _ = pw.Write(bytes.Repeat([]byte("C"), int(testLimit)+1024))
 		}()
-		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, pull.NodeID, pull.StreamID)
+		putURL := fmt.Sprintf("%s/v1/nodes/%s/file-streams/%s", srv.URL, env.NodeID, pull.StreamID)
 		putReq, _ := http.NewRequest(http.MethodPut, putURL, pr)
 		putReq.Header.Set("Authorization", "Bearer "+nodeToken)
 		putReq.Header.Set("Content-Type", "application/octet-stream")

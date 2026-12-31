@@ -1,12 +1,17 @@
 {
   "schemaVersion": 1,
   "sourceRepo": "polyglot-acp/polyglot-acpd",
-  "releaseTag": "v0.1.0-pre.1",
+  "releaseTag": "v0.1.0-pre.2",
   "assets": {
     "linux-amd64": {
       "filename": "polyglot-acpd-linux-x64",
-      "sha256": "37c5c33f76a6e45efd854876fdc4056625a03a88f8e24dd606470687a0e9a476",
-      "url": "https://github.com/polyglot-acp/polyglot-acpd/releases/download/v0.1.0-pre.1/polyglot-acpd-linux-x64"
+      "sha256": "21346296ba482c6feed8cc505ce0ab0916a8c74377474936b197a63d9ca3e2f3",
+      "url": "https://github.com/polyglot-acp/polyglot-acpd/releases/download/v0.1.0-pre.2/polyglot-acpd-linux-x64"
+    },
+    "linux-arm64": {
+      "filename": "polyglot-acpd-linux-arm64",
+      "sha256": "5db52d8af4667741ef5b83d5c744a478caf0e14a6b1cb92a1d156cc866da9e35",
+      "url": "https://github.com/polyglot-acp/polyglot-acpd/releases/download/v0.1.0-pre.2/polyglot-acpd-linux-arm64"
     }
   }
 }

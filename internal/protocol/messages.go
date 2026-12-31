@@ -113,16 +113,12 @@ func (p SessionSubscribePayload) ParseTrigger() (string, bool) {
 	}
 }
 
-// SessionEntriesPagePayload requests an older page of transcript entries.
-// Accepts both ADR 0007 composite cursors (`beforeCursor` + `maxEntries`) and
-// Wave-1 legacy (`beforeSeq` + `limit`) fields while clients upgrade.
+// SessionEntriesPagePayload requests an older page of catalog entries (`ADR 0007 §4.3`).
 type SessionEntriesPagePayload struct {
-	NodeID       string             `json:"nodeId,omitempty"`
+	NodeID       string             `json:"nodeId"`
 	SessionID    string             `json:"sessionId"`
-	BeforeCursor *CatalogPageCursor `json:"beforeCursor,omitempty"`
+	BeforeCursor *CatalogPageCursor `json:"beforeCursor"`
 	MaxEntries   *int               `json:"maxEntries,omitempty"`
-	BeforeSeq    *int               `json:"beforeSeq,omitempty"`
-	Limit        int                `json:"limit,omitempty"`
 }
 
 // NodeSessionsListPayload requests a paginated slice of historical sessions from a Node's SQLite store.
@@ -179,41 +175,50 @@ type SessionHydratePayload struct {
 }
 
 // SessionSnapshotPayload mirrors SessionSnapshot in hub-protocol-v1.schema.json (`session.snapshot`).
-// Optional Hub-compatibility fields (SessionID, PendingApprovals) use omitempty so
-// schema-conformant snapshots omit them when unset.
 type SessionSnapshotPayload struct {
-	Header            SessionSummary             `json:"header"`
-	SessionID         string                     `json:"sessionId,omitempty"`
-	Seq               int64                      `json:"seq"`
-	AcpSessionID      *string                    `json:"acpSessionId,omitempty"`
-	ProviderSessions  map[string]json.RawMessage `json:"providerSessions,omitempty"`
-	MainlineEpoch     int64                      `json:"mainlineEpoch,omitempty"`
-	SideBranches      []SideBranchRecord         `json:"sideBranches,omitempty"`
-	BranchHandles     []BranchHandleRecord       `json:"branchHandles,omitempty"`
-	Entries           []TranscriptEntry          `json:"entries"`
-	TotalEntryCount   *int64                     `json:"totalEntryCount,omitempty"`
-	HasMoreBefore     *bool                      `json:"hasMoreBefore,omitempty"`
-	NextBeforeCursor  *CatalogPageCursor         `json:"nextBeforeCursor,omitempty"`
-	BypassPermissions bool                       `json:"bypassPermissions,omitempty"`
-	ConfigOptions     []json.RawMessage          `json:"configOptions,omitempty"`
-	AvailableCommands []json.RawMessage          `json:"availableCommands,omitempty"`
-	Plan              []PlanEntry                `json:"plan,omitempty"`
-	ActiveGoal        json.RawMessage            `json:"activeGoal,omitempty"`
-	Usage             *SessionUsage              `json:"usage,omitempty"`
-	PendingApproval   *ApprovalRequestPayload    `json:"pendingApproval,omitempty"`
-	PendingApprovals  []ApprovalRequestPayload   `json:"pendingApprovals,omitempty"`
-	LastStopReason    json.RawMessage            `json:"lastStopReason,omitempty"`
-	Error             json.RawMessage            `json:"error,omitempty"`
-	RecoveryNotice    *string                    `json:"recoveryNotice,omitempty"`
-	DeletedFilePaths  []string                   `json:"deletedFilePaths,omitempty"`
-	QueuedPrompts     []json.RawMessage          `json:"queuedPrompts,omitempty"`
-	IsQueuePaused     bool                       `json:"isQueuePaused,omitempty"`
-	QueuePauseReason  string                     `json:"queuePauseReason,omitempty"`
-	SteerPhase        string                     `json:"steerPhase,omitempty"`
-	SteerBuffer       []json.RawMessage          `json:"steerBuffer,omitempty"`
-	BackgroundTasks   []json.RawMessage          `json:"backgroundTasks,omitempty"`
-	ConsolidatedDiffs []DiffSummary              `json:"consolidatedDiffs,omitempty"`
-	TouchedFiles      []json.RawMessage          `json:"touchedFiles,omitempty"`
+	Header             SessionSummary             `json:"header"`
+	Seq                int64                      `json:"seq"`
+	AcpSessionID       *string                    `json:"acpSessionId,omitempty"`
+	ProviderSessions   map[string]json.RawMessage `json:"providerSessions,omitempty"`
+	MainlineEpoch      int64                      `json:"mainlineEpoch,omitempty"`
+	SideBranches       []SideBranchRecord         `json:"sideBranches,omitempty"`
+	BranchHandles      []BranchHandleRecord       `json:"branchHandles,omitempty"`
+	Entries            []json.RawMessage          `json:"entries"`
+	TotalEntryCount    int64                      `json:"totalEntryCount"`
+	HasMoreBefore      bool                       `json:"hasMoreBefore"`
+	NextBeforeCursor   *CatalogPageCursor         `json:"nextBeforeCursor"`
+	PendingApprovalIDs []string                   `json:"pendingApprovalIds"`
+	BypassPermissions  bool                       `json:"bypassPermissions,omitempty"`
+	ConfigOptions      []json.RawMessage          `json:"configOptions,omitempty"`
+	AvailableCommands  []json.RawMessage          `json:"availableCommands,omitempty"`
+	Plan               []PlanEntry                `json:"plan,omitempty"`
+	ActiveGoal         json.RawMessage            `json:"activeGoal,omitempty"`
+	Usage              *SessionUsage              `json:"usage,omitempty"`
+	LastStopReason     json.RawMessage            `json:"lastStopReason,omitempty"`
+	Error              json.RawMessage            `json:"error,omitempty"`
+	RecoveryNotice     *string                    `json:"recoveryNotice,omitempty"`
+	DeletedFilePaths   []string                   `json:"deletedFilePaths,omitempty"`
+	QueuedPrompts      []json.RawMessage          `json:"queuedPrompts,omitempty"`
+	IsQueuePaused      bool                       `json:"isQueuePaused,omitempty"`
+	QueuePauseReason   string                     `json:"queuePauseReason,omitempty"`
+	SteerPhase         string                     `json:"steerPhase,omitempty"`
+	SteerBuffer        []json.RawMessage          `json:"steerBuffer,omitempty"`
+	BackgroundTasks    []json.RawMessage          `json:"backgroundTasks,omitempty"`
+	TouchedFiles       []json.RawMessage          `json:"touchedFiles,omitempty"`
+}
+
+// MarshalJSON guarantees required array fields (`entries`, `pendingApprovalIds`) serialize
+// as empty JSON arrays rather than null when unset.
+func (p SessionSnapshotPayload) MarshalJSON() ([]byte, error) {
+	type alias SessionSnapshotPayload
+	out := alias(p)
+	if out.Entries == nil {
+		out.Entries = []json.RawMessage{}
+	}
+	if out.PendingApprovalIDs == nil {
+		out.PendingApprovalIDs = []string{}
+	}
+	return json.Marshal(out)
 }
 
 // SessionCreatePayload mirrors SessionCreateRequest in hub-protocol-v1.schema.json.
@@ -287,64 +292,63 @@ type SessionBackgroundTaskCancelPayload struct {
 	TaskID    string `json:"taskId"`
 }
 
-// TranscriptDeltaOp mirrors TranscriptDeltaOp variants in hub-protocol-v1.schema.json.
+// TranscriptDeltaOp mirrors CatalogDeltaOp variants in hub-protocol-v1.schema.json.
 // Every variant property is represented so Go decode/re-encode round-trips losslessly.
 type TranscriptDeltaOp struct {
-	Op                  string               `json:"op"` // "entry_append" | "text_append" | "entry_finalize" | "tool_call_patch" | "plan_replace" | "status_update" | ...
-	Entry               *TranscriptEntry     `json:"entry,omitempty"`
-	EntryID             string               `json:"entryId,omitempty"`
-	Field               string               `json:"field,omitempty"`
-	Delta               string               `json:"delta,omitempty"`
-	IsStreaming         *bool                `json:"isStreaming,omitempty"`
-	CompletedAt         *time.Time           `json:"completedAt,omitempty"`
-	DurationMs          *int64               `json:"durationMs,omitempty"`
-	ExitCode            *int                 `json:"exitCode,omitempty"`
-	TurnDurationMs      *int64               `json:"turnDurationMs,omitempty"`
-	TurnUsage           *SessionUsage        `json:"turnUsage,omitempty"`
-	ToolCallID          string               `json:"toolCallId,omitempty"`
-	Title               string               `json:"title,omitempty"`
-	Kind                string               `json:"kind,omitempty"`
-	Status              string               `json:"status,omitempty"`
-	Content             json.RawMessage      `json:"content,omitempty"`
-	Locations           json.RawMessage      `json:"locations,omitempty"`
-	RawInput            json.RawMessage      `json:"rawInput,omitempty"`
-	RawOutput           json.RawMessage      `json:"rawOutput,omitempty"`
-	TerminalExitCode    *int                 `json:"terminalExitCode,omitempty"`
-	TerminalMetaID      *string              `json:"terminalMetaId,omitempty"`
-	ActivityState       string               `json:"activityState,omitempty"`
-	Detail              *string              `json:"detail,omitempty"`
-	Error               json.RawMessage      `json:"error,omitempty"`
-	LastStopReason      json.RawMessage      `json:"lastStopReason,omitempty"`
-	RecoveryNotice      *string              `json:"recoveryNotice,omitempty"`
-	Entries             []PlanEntry          `json:"entries,omitempty"`
-	Goal                json.RawMessage      `json:"goal,omitempty"`
-	Usage               *SessionUsage        `json:"usage,omitempty"`
-	ConfigOptions       []json.RawMessage    `json:"configOptions,omitzero"`
-	Commands            []json.RawMessage    `json:"commands,omitzero"`
-	QueuedPrompts       []json.RawMessage    `json:"queuedPrompts,omitzero"`
-	IsPaused            *bool                `json:"isPaused,omitempty"`
-	PauseReason         *string              `json:"pauseReason,omitempty"`
-	ActiveTierLabel     *string              `json:"activeTierLabel,omitempty"`
-	AgentID             *string              `json:"agentId,omitempty"`
-	BypassPermissions   *bool                `json:"bypassPermissions,omitempty"`
-	UpdatedAt           *time.Time           `json:"updatedAt,omitempty"`
-	TerminalOutputDelta string               `json:"terminalOutputDelta,omitempty"`
-	Phase               string               `json:"phase,omitempty"`
-	BufferedPrompts     json.RawMessage      `json:"bufferedPrompts,omitempty"`
-	Tasks               json.RawMessage      `json:"tasks,omitempty"`
-	AnchorEntryID       string               `json:"anchorEntryId,omitempty"`
-	PreviousEpoch       *int64               `json:"previousEpoch,omitempty"`
-	MainlineEpoch       *int64               `json:"mainlineEpoch,omitempty"`
-	RestoredEpoch       *int64               `json:"restoredEpoch,omitempty"`
-	DetachedEntryIDs    []string             `json:"detachedEntryIds,omitzero"`
-	DetachedBranchIDs   []string             `json:"detachedBranchIds,omitzero"`
-	UnlandedBranchIDs   []string             `json:"unlandedBranchIds,omitempty"`
-	RestoredEntryIDs    []string             `json:"restoredEntryIds,omitzero"`
-	RestoredBranchIDs   []string             `json:"restoredBranchIds,omitzero"`
-	SideBranches        []SideBranchRecord   `json:"sideBranches,omitzero"`
-	BranchHandles       []BranchHandleRecord `json:"branchHandles,omitzero"`
-	BranchID            *string              `json:"branchId,omitempty"`
-	Raw                 json.RawMessage      `json:"-"`
+	Op                string                  `json:"op"` // "entry_append" | "entry_update" | "text_append" | "entry_finalize" | "tool_call_patch" | "thought_patch" | "local_shell_patch" | "plan_replace" | "status_update" | ...
+	Entry             json.RawMessage         `json:"entry,omitempty"`
+	EntryID           string                  `json:"entryId,omitempty"`
+	Field             string                  `json:"field,omitempty"`
+	Delta             string                  `json:"delta,omitempty"`
+	IsStreaming       *bool                   `json:"isStreaming,omitempty"`
+	IsRunning         *bool                   `json:"isRunning,omitempty"`
+	CompletedAt       *time.Time              `json:"completedAt,omitempty"`
+	DurationMs        *int64                  `json:"durationMs,omitempty"`
+	ExitCode          *int                    `json:"exitCode,omitempty"`
+	TurnDurationMs    *int64                  `json:"turnDurationMs,omitempty"`
+	TurnUsage         *SessionUsage           `json:"turnUsage,omitempty"`
+	ToolCallID        string                  `json:"toolCallId,omitempty"`
+	Title             string                  `json:"title,omitempty"`
+	Kind              string                  `json:"kind,omitempty"`
+	Status            string                  `json:"status,omitempty"`
+	ChangedFiles      []ToolFileChangeSummary `json:"changedFiles,omitzero"`
+	Details           []DetailPartSummary     `json:"details,omitzero"`
+	DetailTag         string                  `json:"detailTag,omitempty"`
+	ToolName          *string                 `json:"toolName,omitempty"`
+	Portal            json.RawMessage         `json:"portal,omitempty"`
+	ActivityState     string                  `json:"activityState,omitempty"`
+	Detail            *string                 `json:"detail,omitempty"`
+	Error             json.RawMessage         `json:"error,omitempty"`
+	LastStopReason    json.RawMessage         `json:"lastStopReason,omitempty"`
+	RecoveryNotice    *string                 `json:"recoveryNotice,omitempty"`
+	Entries           []PlanEntry             `json:"entries,omitempty"`
+	Goal              json.RawMessage         `json:"goal,omitempty"`
+	Usage             *SessionUsage           `json:"usage,omitempty"`
+	ConfigOptions     []json.RawMessage       `json:"configOptions,omitzero"`
+	Commands          []json.RawMessage       `json:"commands,omitzero"`
+	QueuedPrompts     []json.RawMessage       `json:"queuedPrompts,omitzero"`
+	IsPaused          *bool                   `json:"isPaused,omitempty"`
+	PauseReason       *string                 `json:"pauseReason,omitempty"`
+	ActiveTierLabel   *string                 `json:"activeTierLabel,omitempty"`
+	AgentID           *string                 `json:"agentId,omitempty"`
+	BypassPermissions *bool                   `json:"bypassPermissions,omitempty"`
+	UpdatedAt         *time.Time              `json:"updatedAt,omitempty"`
+	Phase             string                  `json:"phase,omitempty"`
+	BufferedPrompts   json.RawMessage         `json:"bufferedPrompts,omitempty"`
+	Tasks             json.RawMessage         `json:"tasks,omitempty"`
+	AnchorEntryID     string                  `json:"anchorEntryId,omitempty"`
+	PreviousEpoch     *int64                  `json:"previousEpoch,omitempty"`
+	MainlineEpoch     *int64                  `json:"mainlineEpoch,omitempty"`
+	RestoredEpoch     *int64                  `json:"restoredEpoch,omitempty"`
+	DetachedEntryIDs  []string                `json:"detachedEntryIds,omitzero"`
+	DetachedBranchIDs []string                `json:"detachedBranchIds,omitzero"`
+	UnlandedBranchIDs []string                `json:"unlandedBranchIds,omitempty"`
+	RestoredEntryIDs  []string                `json:"restoredEntryIds,omitzero"`
+	RestoredBranchIDs []string                `json:"restoredBranchIds,omitzero"`
+	SideBranches      []SideBranchRecord      `json:"sideBranches,omitzero"`
+	BranchHandles     []BranchHandleRecord    `json:"branchHandles,omitzero"`
+	BranchID          *string                 `json:"branchId,omitempty"`
+	Raw               json.RawMessage         `json:"-"`
 }
 
 // SessionMainlineResetPayload mirrors SessionMainlineResetRequest in hub-protocol-v1.schema.json.
@@ -553,9 +557,9 @@ type SessionBranchPeekPayload struct {
 type SessionBranchPeekResultPayload struct {
 	SessionID        string                   `json:"sessionId"`
 	MainlineEpoch    int                      `json:"mainlineEpoch"`
-	MainlineDelta    []TranscriptEntry        `json:"mainlineDelta"`
+	MainlineDelta    []json.RawMessage        `json:"mainlineDelta"`
 	SiblingSummaries []SideBranchSummaryIndex `json:"siblingSummaries"`
-	PeerEntries      []TranscriptEntry        `json:"peerEntries,omitempty"`
+	PeerEntries      []json.RawMessage        `json:"peerEntries,omitempty"`
 }
 
 // SessionBranchSendPayload mirrors SessionBranchSendRequest in hub-protocol-v1.schema.json (ADR 0007 M3).
@@ -625,7 +629,6 @@ type SessionSearchResultPayload struct {
 
 // SessionDeltaPayload mirrors SessionDelta in hub-protocol-v1.schema.json.
 type SessionDeltaPayload struct {
-	NodeID           string              `json:"nodeId,omitempty"`
 	SessionID        string              `json:"sessionId"`
 	Seq              int64               `json:"seq"`
 	CoalesceWindowMs int                 `json:"coalesceWindowMs,omitempty"`
@@ -745,6 +748,7 @@ type ChildCompletedPayload struct {
 	ParentNodeID           *string   `json:"parentNodeId,omitempty"`
 	ParentSessionID        string    `json:"parentSessionId"`
 	ChildSessionID         string    `json:"childSessionId"`
+	ChildTitle             *string   `json:"childTitle,omitempty"`
 	SourceNodeID           string    `json:"sourceNodeId"`
 	SourceSessionID        string    `json:"sourceSessionId"`
 	Status                 string    `json:"status"` // "completed" | "failed" | "cancelled"
@@ -801,18 +805,12 @@ type NodeFileWritePayload struct {
 }
 
 // NodeFileStreamPullPayload instructs an online Node to stream raw binary bytes to
-// `PUT /v1/nodes/{nodeId}/file-streams/{streamId}`.
+// `PUT /v1/nodes/{nodeId}/file-streams/{streamId}` (`ADR 0007 §4.6`).
 type NodeFileStreamPullPayload struct {
-	// NodeID identifies the target Node that owns the requested file or entry asset.
-	NodeID string `json:"nodeId,omitempty"`
 	// StreamID correlates the outbound HTTP PUT upload with the waiting HTTP GET consumer.
 	StreamID string `json:"streamId"`
 	// Source carries the ADR 0007 typed source discriminator ("path" or "entry_asset").
-	Source *NodeFileStreamSource `json:"source,omitempty"`
-	// Path specifies the file path to read on the target Node (dual-populated during Wave 1 for path streams; removed in PR S2).
-	Path string `json:"path,omitempty"`
-	// WorkspacePath supplies an optional base directory for resolving relative Path values (dual-populated during Wave 1; removed in PR S2).
-	WorkspacePath *string `json:"workspacePath,omitempty"`
+	Source *NodeFileStreamSource `json:"source"`
 	// MaxWidth requests optional static-image downscaling to at most MaxWidth pixels wide.
 	MaxWidth *int `json:"maxWidth,omitempty"`
 	// IfNoneMatch forwards the consumer's conditional ETag header so the Node can short-circuit with 304 Not Modified.

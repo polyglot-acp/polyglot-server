@@ -369,17 +369,31 @@ func TestHubSnapshotWith9MiBHTMLTagsDeliveredIntactWithoutEscapeBloat(t *testing
 			"nodeId":        "node-html",
 			"title":         "HTML 9MiB",
 			"workspacePath": "/repo",
+			"hasWorkspace":  true,
 			"agentId":       "agy",
+			"pinned":        false,
 			"status":        "idle",
+			"entryCount":    1,
 		},
-		"sessionId": "sess-html-9m",
-		"seq":       1,
+		"seq":                1,
+		"totalEntryCount":    1,
+		"hasMoreBefore":      false,
+		"nextBeforeCursor":   nil,
+		"pendingApprovalIds": []string{},
 		"entries": []map[string]any{
 			{
+				"type":      "assistant_message",
 				"id":        "entry-html-1",
-				"kind":      "assistant_message",
+				"seq":       0,
 				"timestamp": "2026-12-30T00:00:00Z",
 				"text":      htmlText,
+				"textSlice": map[string]any{
+					"offsetBytes": 0,
+					"lengthBytes": len(htmlText),
+					"totalBytes":  len(htmlText),
+					"isComplete":  true,
+				},
+				"isStreaming": false,
 			},
 		},
 	}
@@ -534,7 +548,9 @@ func TestOversizeCircuitBreakerTriggerSemanticsAutoVsManual(t *testing.T) {
 		deltaEnv, err := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
 			SessionID: "sess-t1",
 			Seq:       seq,
-			Ops:       []protocol.TranscriptDeltaOp{},
+			Ops: []protocol.TranscriptDeltaOp{
+				{Op: "text_append", EntryID: "e-1", Field: "text", Delta: "x"},
+			},
 		})
 		if err != nil {
 			t.Fatalf("NewEnvelope(delta) error = %v", err)
@@ -634,7 +650,9 @@ func TestOversizeCircuitBreakerTriggerSemanticsAutoVsManual(t *testing.T) {
 	liveDelta, _ := protocol.NewEnvelope(protocol.TypeSessionDelta, protocol.SessionDeltaPayload{
 		SessionID: "sess-t1",
 		Seq:       3,
-		Ops:       []protocol.TranscriptDeltaOp{},
+		Ops: []protocol.TranscriptDeltaOp{
+			{Op: "text_append", EntryID: "e-1", Field: "text", Delta: "y"},
+		},
 	})
 	liveDelta.NodeID = "node-t"
 	writeEnvelope(t, nTripped, liveDelta)

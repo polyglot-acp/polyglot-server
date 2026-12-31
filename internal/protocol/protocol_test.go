@@ -11,23 +11,15 @@ func TestEnvelopeRoundTripAndValidation(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 12, 11, 2, 0, 0, 0, time.UTC)
+	entryRaw := json.RawMessage(`{"type":"assistant_message","id":"entry-1","seq":0,"timestamp":"` + now.Format(time.RFC3339) + `","text":"Hello from remote desktop","textSlice":{"offsetBytes":0,"lengthBytes":25,"totalBytes":25,"isComplete":true},"isStreaming":false,"agentId":"agy"}`)
 	orig := SessionDeltaPayload{
-		NodeID:           "node-a",
 		SessionID:        "session-1",
 		Seq:              42,
 		CoalesceWindowMs: 16,
 		Ops: []TranscriptDeltaOp{
 			{
-				Op: "entry_append",
-				Entry: &TranscriptEntry{
-					Index:     0,
-					TurnIndex: 1,
-					ID:        "entry-1",
-					Timestamp: now,
-					Type:      "assistant_message",
-					Text:      "Hello from remote desktop",
-					AgentID:   "agy",
-				},
+				Op:    "entry_append",
+				Entry: entryRaw,
 			},
 		},
 	}
@@ -36,10 +28,13 @@ func TestEnvelopeRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEnvelope() error = %v", err)
 	}
-	env.NodeID = orig.NodeID
+	env.NodeID = "node-a"
 
 	if err := env.Validate(); err != nil {
 		t.Fatalf("Validate() error = %v", err)
+	}
+	if err := ValidatePayload(TypeSessionDelta, env.Payload); err != nil {
+		t.Fatalf("ValidatePayload() error = %v", err)
 	}
 
 	wire, err := json.Marshal(env)
@@ -62,8 +57,11 @@ func TestEnvelopeRoundTripAndValidation(t *testing.T) {
 	if payload.Seq != 42 || payload.CoalesceWindowMs != 16 || len(payload.Ops) != 1 {
 		t.Fatalf("decoded payload mismatch: %+v", payload)
 	}
-	if payload.Ops[0].Entry == nil || payload.Ops[0].Entry.Text != "Hello from remote desktop" {
-		t.Fatalf("decoded entry mismatch: %+v", payload.Ops[0].Entry)
+	var gotEntry struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(payload.Ops[0].Entry, &gotEntry); err != nil || gotEntry.Text != "Hello from remote desktop" {
+		t.Fatalf("decoded entry mismatch: %s (err=%v)", string(payload.Ops[0].Entry), err)
 	}
 }
 
