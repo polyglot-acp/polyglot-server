@@ -274,19 +274,19 @@ func (h *Hub) handleSessionDelta(peer *Peer, env protocol.Envelope) {
 
 func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 	if err := protocol.ValidatePayload(protocol.TypeSessionSnapshot, env.Payload); err != nil {
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		h.rejectSessionSnapshot(peer, env, err.Error())
 		return
 	}
 	snap, err := protocol.DecodePayload[protocol.SessionSnapshotPayload](env)
 	if err != nil {
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", err.Error()))
+		h.rejectSessionSnapshot(peer, env, err.Error())
 		return
 	}
 
 	nodeID := firstNonEmpty(peer.BoundNodeID(), env.NodeID, snap.Header.NodeID, peer.NodeID())
 	sessionID := strings.TrimSpace(snap.Header.ID)
 	if nodeID == "" || sessionID == "" {
-		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", "session.snapshot requires nodeId and session header id"))
+		h.rejectSessionSnapshot(peer, env, "session.snapshot requires nodeId and session header id")
 		return
 	}
 
@@ -376,6 +376,52 @@ func (h *Hub) handleSessionSnapshot(peer *Peer, env protocol.Envelope) {
 	}
 	for _, sub := range targets {
 		sub.SendPriority(out)
+	}
+}
+
+func (h *Hub) rejectSessionSnapshot(peer *Peer, env protocol.Envelope, reason string) {
+	peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "invalid_payload", reason))
+
+	corr := strings.TrimSpace(env.CorrelationID)
+	if corr == "" {
+		return
+	}
+
+	var (
+		requester  *Peer
+		httpWaiter *pendingHTTPRPCWaiter
+	)
+
+	h.mu.Lock()
+	if pending, found := h.pendingSnapshots[corr]; found {
+		if pending.targetPeer == nil || pending.targetPeer == peer {
+			delete(h.pendingSnapshots, corr)
+			requester = pending.requester
+			if reqPending, reqOK := h.pendingRequests[corr]; reqOK &&
+				reqPending.requester == pending.requester &&
+				(reqPending.targetPeer == nil || reqPending.targetPeer == peer) {
+				delete(h.pendingRequests, corr)
+			}
+		}
+	} else if w := h.pendingHTTPRPC[corr]; w != nil && (w.targetPeer == nil || w.targetPeer == peer) {
+		delete(h.pendingHTTPRPC, corr)
+		httpWaiter = w
+	}
+	h.mu.Unlock()
+
+	errNodeID := firstNonEmpty(peer.BoundNodeID(), env.NodeID, peer.NodeID())
+	if requester != nil && requester != peer {
+		reqErr := protocol.NewErrorEnvelope(corr, "invalid_payload", reason)
+		reqErr.NodeID = errNodeID
+		requester.SendPriority(reqErr)
+	}
+	if httpWaiter != nil {
+		reqErr := protocol.NewErrorEnvelope(corr, "invalid_payload", reason)
+		reqErr.NodeID = errNodeID
+		select {
+		case httpWaiter.ch <- reqErr:
+		default:
+		}
 	}
 }
 

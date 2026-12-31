@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -824,6 +825,49 @@ func TestStrictCatalogSchemaRejectsLegacyAndMalformedPayloads(t *testing.T) {
 			err := ValidatePayload(tc.msgType, json.RawMessage(tc.payload))
 			if err == nil {
 				t.Fatalf("expected ValidatePayload(%s) to reject %s, but it succeeded", tc.msgType, tc.name)
+			}
+		})
+	}
+}
+
+func TestValidatePayloadTruncatesOversizedErrorValues(t *testing.T) {
+	t.Parallel()
+
+	huge := strings.Repeat("x", 2000)
+	cases := []struct {
+		name    string
+		msgType string
+		payload string
+	}{
+		{
+			name:    "huge_invalid_enum_value",
+			msgType: TypeSessionSnapshot,
+			payload: `{"header":{"id":"sess-1","nodeId":"node-1","title":"T","workspacePath":"/repo","hasWorkspace":true,"agentId":"agy","pinned":false,"status":"` + huge + `","entryCount":0},"seq":1,"entries":[],"totalEntryCount":0,"hasMoreBefore":false,"nextBeforeCursor":null,"pendingApprovalIds":[]}`,
+		},
+		{
+			name:    "huge_invalid_datetime_value",
+			msgType: TypeApprovalRequested,
+			payload: `{"approvalId":"apr-1","nodeId":"node-1","sessionId":"sess-1","kind":"permission","receivedAt":"` + huge + `","permission":{"toolCallId":"c1","toolName":"run_command","title":"Run","kind":"execute","options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}],"changedFiles":[],"details":[],"inlineDetail":[],"hasMoreDetail":false,"nextDetailCursor":null,"totalDetailBytes":0}}`,
+		},
+		{
+			name:    "huge_unexpected_property_key",
+			msgType: TypeSessionEntriesPage,
+			payload: `{"nodeId":"node-1","sessionId":"sess-1","beforeCursor":null,"` + huge + `":1}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidatePayload(tc.msgType, json.RawMessage(tc.payload))
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			msg := err.Error()
+			if len(msg) >= 512 {
+				t.Fatalf("error message not bounded (len=%d): %.120s...", len(msg), msg)
+			}
+			if !strings.Contains(msg, "...") {
+				t.Fatalf("expected truncated error message with '...', got: %s", msg)
 			}
 		})
 	}

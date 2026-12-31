@@ -1,7 +1,9 @@
 package hub_test
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -441,6 +443,230 @@ func TestStrictCatalogGateRejectsLegacyPaginationRequestsAndCorruptCorrelatedRep
 		clientEP, _ := protocol.DecodePayload[protocol.ErrorPayload](clientErr)
 		if clientErr.CorrelationID != req.ID || clientEP.Code != "invalid_payload" {
 			t.Fatalf("client error = (corr=%q, code=%q), want (%q, invalid_payload)", clientErr.CorrelationID, clientEP.Code, req.ID)
+		}
+	})
+}
+
+func TestStrictCatalogGateSessionSnapshotRejectionNotifiesWaitersAndGuardsTargetPeer(t *testing.T) {
+	t.Parallel()
+
+	th := newTestHarness(t)
+	_, nodeWS := th.pairAndDial("Snapshot Gate Node", auth.RoleDual)
+	_, evilWS := th.pairAndDial("Unrelated Peer Node", auth.RoleDual)
+	_, clientWS := th.pairAndDial("Snapshot Gate Client", auth.RoleClient)
+
+	registerNode(t, nodeWS, "node-snap-gate", "Snapshot Gate Node", []protocol.SessionSummary{
+		{ID: "sess-1", Title: "Strict Gate Session", WorkspacePath: "/repo", HasWorkspace: true, AgentID: "agy", Status: "idle"},
+	})
+	_ = readUntilType(t, clientWS, protocol.TypeNodeInventory)
+
+	registerNode(t, evilWS, "node-snap-evil", "Unrelated Peer Node", []protocol.SessionSummary{
+		{ID: "sess-evil", Title: "Evil Session", WorkspacePath: "/evil", HasWorkspace: true, AgentID: "agy", Status: "idle"},
+	})
+	_ = readUntilType(t, clientWS, protocol.TypeNodeInventory)
+
+	validSnapPayload := func(sessionID string, seq int64) map[string]any {
+		return map[string]any{
+			"header":             strictTestHeader(sessionID, "node-snap-gate"),
+			"seq":                seq,
+			"entries":            []any{},
+			"totalEntryCount":    0,
+			"hasMoreBefore":      false,
+			"nextBeforeCursor":   nil,
+			"pendingApprovalIds": []string{},
+		}
+	}
+
+	t.Run("ws_subscriber_schema_failure_notifies_node_and_client", func(t *testing.T) {
+		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+			NodeID:    "node-snap-gate",
+			SessionID: "sess-1",
+			Trigger:   protocol.SubscribeTriggerManual,
+		})
+		writeEnvelope(t, clientWS, subEnv)
+		_ = readUntilType(t, clientWS, protocol.TypeAck)
+		fwdSub := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+		// Target node replies with a non-catalog legacy snapshot missing required pagination fields.
+		badSnap := protocol.Envelope{
+			Version:       protocol.ProtocolVersion,
+			ID:            "bad-snap-schema-1",
+			Type:          protocol.TypeSessionSnapshot,
+			NodeID:        "node-snap-gate",
+			CorrelationID: fwdSub.CorrelationID,
+			Timestamp:     time.Now().UTC(),
+			Payload: json.RawMessage(`{
+				"header":{"id":"sess-1","nodeId":"node-snap-gate","title":"Strict","workspacePath":"/repo","hasWorkspace":true,"agentId":"agy","pinned":false,"status":"idle","entryCount":0},
+				"seq":1,
+				"entries":[]
+			}`),
+		}
+		writeEnvelope(t, nodeWS, badSnap)
+
+		nodeErr := readUntilType(t, nodeWS, protocol.TypeError)
+		nodeEP, _ := protocol.DecodePayload[protocol.ErrorPayload](nodeErr)
+		if nodeErr.CorrelationID != badSnap.ID || nodeEP.Code != "invalid_payload" {
+			t.Fatalf("node error = (corr=%q, code=%q), want (%q, invalid_payload)", nodeErr.CorrelationID, nodeEP.Code, badSnap.ID)
+		}
+
+		clientErr := readUntilType(t, clientWS, protocol.TypeError)
+		clientEP, _ := protocol.DecodePayload[protocol.ErrorPayload](clientErr)
+		if clientErr.CorrelationID != subEnv.ID || clientEP.Code != "invalid_payload" {
+			t.Fatalf("client error = (corr=%q, code=%q), want (%q, invalid_payload)", clientErr.CorrelationID, clientEP.Code, subEnv.ID)
+		}
+	})
+
+	t.Run("ws_subscriber_missing_session_id_notifies_node_and_client", func(t *testing.T) {
+		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+			NodeID:    "node-snap-gate",
+			SessionID: "sess-1",
+			Trigger:   protocol.SubscribeTriggerManual,
+		})
+		writeEnvelope(t, clientWS, subEnv)
+		_ = readUntilType(t, clientWS, protocol.TypeAck)
+		fwdSub := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+		// Whitespace-only header.id passes JSON schema minLength:1 and JSON decoding, hitting the
+		// explicit sessionID == "" rejection branch.
+		badSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, validSnapPayload("   ", 2))
+		badSnap.NodeID = "node-snap-gate"
+		badSnap.CorrelationID = fwdSub.CorrelationID
+		writeEnvelope(t, nodeWS, badSnap)
+
+		nodeErr := readUntilType(t, nodeWS, protocol.TypeError)
+		nodeEP, _ := protocol.DecodePayload[protocol.ErrorPayload](nodeErr)
+		if nodeErr.CorrelationID != badSnap.ID || nodeEP.Code != "invalid_payload" {
+			t.Fatalf("node error = (corr=%q, code=%q), want (%q, invalid_payload)", nodeErr.CorrelationID, nodeEP.Code, badSnap.ID)
+		}
+
+		clientErr := readUntilType(t, clientWS, protocol.TypeError)
+		clientEP, _ := protocol.DecodePayload[protocol.ErrorPayload](clientErr)
+		if clientErr.CorrelationID != subEnv.ID || clientEP.Code != "invalid_payload" {
+			t.Fatalf("client error = (corr=%q, code=%q), want (%q, invalid_payload)", clientErr.CorrelationID, clientEP.Code, subEnv.ID)
+		}
+	})
+
+	t.Run("http_fetch_session_snapshot_fails_immediately_without_timeout", func(t *testing.T) {
+		errCh := make(chan error, 1)
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		go func() {
+			_, err := th.hub.FetchSessionSnapshotRaw(fetchCtx, "node-snap-gate", "sess-1")
+			errCh <- err
+		}()
+
+		fwdSub := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+		badSnap := protocol.Envelope{
+			Version:       protocol.ProtocolVersion,
+			ID:            "bad-snap-http-1",
+			Type:          protocol.TypeSessionSnapshot,
+			NodeID:        "node-snap-gate",
+			CorrelationID: fwdSub.ID,
+			Timestamp:     time.Now().UTC(),
+			Payload:       json.RawMessage(`{"header":{"id":"sess-1","nodeId":"node-snap-gate","title":"Strict","workspacePath":"/repo","hasWorkspace":true,"agentId":"agy","pinned":false,"status":"idle","entryCount":0},"seq":3,"entries":[]}`),
+		}
+		writeEnvelope(t, nodeWS, badSnap)
+
+		nodeErr := readUntilType(t, nodeWS, protocol.TypeError)
+		nodeEP, _ := protocol.DecodePayload[protocol.ErrorPayload](nodeErr)
+		if nodeErr.CorrelationID != badSnap.ID || nodeEP.Code != "invalid_payload" {
+			t.Fatalf("node error = (corr=%q, code=%q), want (%q, invalid_payload)", nodeErr.CorrelationID, nodeEP.Code, badSnap.ID)
+		}
+
+		select {
+		case err := <-errCh:
+			if err == nil || !strings.Contains(err.Error(), "invalid_payload") {
+				t.Fatalf("FetchSessionSnapshotRaw err = %v, want error containing invalid_payload", err)
+			}
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatalf("FetchSessionSnapshotRaw hung instead of failing immediately on rejected snapshot")
+		}
+	})
+
+	t.Run("unrelated_peer_cannot_clear_ws_or_http_pending_waiters", func(t *testing.T) {
+		// 1. Protect WS pendingSnapshots / pendingRequests against spoofed correlationId from evilWS.
+		subEnv, _ := protocol.NewEnvelope(protocol.TypeSessionSubscribe, protocol.SessionSubscribePayload{
+			NodeID:    "node-snap-gate",
+			SessionID: "sess-1",
+			Trigger:   protocol.SubscribeTriggerManual,
+		})
+		writeEnvelope(t, clientWS, subEnv)
+		_ = readUntilType(t, clientWS, protocol.TypeAck)
+		fwdSub := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+
+		spoofWS := protocol.Envelope{
+			Version:       protocol.ProtocolVersion,
+			ID:            "evil-spoof-ws-1",
+			Type:          protocol.TypeSessionSnapshot,
+			NodeID:        "node-snap-evil",
+			CorrelationID: fwdSub.CorrelationID,
+			Timestamp:     time.Now().UTC(),
+			Payload:       json.RawMessage(`{"entries":[]}`),
+		}
+		writeEnvelope(t, evilWS, spoofWS)
+
+		evilErr := readUntilType(t, evilWS, protocol.TypeError)
+		evilEP, _ := protocol.DecodePayload[protocol.ErrorPayload](evilErr)
+		if evilErr.CorrelationID != spoofWS.ID || evilEP.Code != "invalid_payload" {
+			t.Fatalf("evil error = (corr=%q, code=%q), want (%q, invalid_payload)", evilErr.CorrelationID, evilEP.Code, spoofWS.ID)
+		}
+
+		// Legitimate target node now sends a valid catalog snapshot -> client MUST receive it
+		// (not an error from evilWS, and pendingSnapshots must still be intact).
+		goodSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, validSnapPayload("sess-1", 4))
+		goodSnap.NodeID = "node-snap-gate"
+		goodSnap.CorrelationID = fwdSub.CorrelationID
+		writeEnvelope(t, nodeWS, goodSnap)
+
+		gotSnap := readUntilType(t, clientWS, protocol.TypeSessionSnapshot)
+		if gotSnap.CorrelationID != subEnv.ID {
+			t.Fatalf("client snapshot correlationId = %q, want %q", gotSnap.CorrelationID, subEnv.ID)
+		}
+
+		// 2. Protect HTTP pendingHTTPRPC against spoofed correlationId from evilWS.
+		type fetchRes struct {
+			raw json.RawMessage
+			err error
+		}
+		resCh := make(chan fetchRes, 1)
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		go func() {
+			raw, err := th.hub.FetchSessionSnapshotRaw(fetchCtx, "node-snap-gate", "sess-1")
+			resCh <- fetchRes{raw: raw, err: err}
+		}()
+
+		fwdHTTPSub := readUntilType(t, nodeWS, protocol.TypeSessionSubscribe)
+		spoofHTTP := protocol.Envelope{
+			Version:       protocol.ProtocolVersion,
+			ID:            "evil-spoof-http-1",
+			Type:          protocol.TypeSessionSnapshot,
+			NodeID:        "node-snap-evil",
+			CorrelationID: fwdHTTPSub.ID,
+			Timestamp:     time.Now().UTC(),
+			Payload:       json.RawMessage(`{"entries":[]}`),
+		}
+		writeEnvelope(t, evilWS, spoofHTTP)
+
+		evilErr2 := readUntilType(t, evilWS, protocol.TypeError)
+		if evilErr2.CorrelationID != spoofHTTP.ID {
+			t.Fatalf("evil error correlationId = %q, want %q", evilErr2.CorrelationID, spoofHTTP.ID)
+		}
+
+		goodHTTPSnap, _ := protocol.NewEnvelope(protocol.TypeSessionSnapshot, validSnapPayload("sess-1", 5))
+		goodHTTPSnap.NodeID = "node-snap-gate"
+		goodHTTPSnap.CorrelationID = fwdHTTPSub.ID
+		writeEnvelope(t, nodeWS, goodHTTPSnap)
+
+		select {
+		case res := <-resCh:
+			if res.err != nil || len(res.raw) == 0 {
+				t.Fatalf("FetchSessionSnapshotRaw failed after unrelated spoof: rawLen=%d err=%v", len(res.raw), res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("FetchSessionSnapshotRaw timed out after legitimate snapshot")
 		}
 	})
 }

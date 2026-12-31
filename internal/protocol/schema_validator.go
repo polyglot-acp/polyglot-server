@@ -288,7 +288,7 @@ func (cs *compiledHubSchema) validateValue(node *schemaNode, val any, path strin
 	}
 
 	if node.HasConst && !jsonValuesEqual(val, node.Const) {
-		return fmt.Errorf("%s: got %v, want const %v", path, val, node.Const)
+		return fmt.Errorf("%s: got %s, want const %s", path, truncateErrorValue(val), truncateErrorValue(node.Const))
 	}
 
 	if len(node.Enum) > 0 {
@@ -300,7 +300,7 @@ func (cs *compiledHubSchema) validateValue(node *schemaNode, val any, path strin
 			}
 		}
 		if !matched {
-			return fmt.Errorf("%s: value %v not in enum %v", path, val, node.Enum)
+			return fmt.Errorf("%s: value %s not in enum %v", path, truncateErrorValue(val), node.Enum)
 		}
 	}
 
@@ -330,21 +330,21 @@ func (cs *compiledHubSchema) validateValue(node *schemaNode, val any, path strin
 		switch node.Format {
 		case "date-time":
 			if _, err := time.Parse(time.RFC3339Nano, s); err != nil {
-				return fmt.Errorf("%s: invalid date-time %q: %w", path, s, err)
+				return fmt.Errorf("%s: invalid date-time %q (want RFC3339)", path, truncateErrorString(s))
 			}
 		case "uri":
 			u, err := url.Parse(s)
 			if err != nil || u.Scheme == "" {
-				return fmt.Errorf("%s: invalid uri %q", path, s)
+				return fmt.Errorf("%s: invalid uri %q", path, truncateErrorString(s))
 			}
 		}
 	case "integer", "number":
 		if hasNum {
 			if node.Minimum != nil && numVal < *node.Minimum {
-				return fmt.Errorf("%s: value %v < minimum %v", path, val, *node.Minimum)
+				return fmt.Errorf("%s: value %s < minimum %v", path, truncateErrorValue(val), *node.Minimum)
 			}
 			if node.Maximum != nil && numVal > *node.Maximum {
-				return fmt.Errorf("%s: value %v > maximum %v", path, val, *node.Maximum)
+				return fmt.Errorf("%s: value %s > maximum %v", path, truncateErrorValue(val), *node.Maximum)
 			}
 		}
 	case "object":
@@ -365,7 +365,7 @@ func (cs *compiledHubSchema) validateValue(node *schemaNode, val any, path strin
 				continue
 			}
 			if node.AdditionalBool != nil && !*node.AdditionalBool {
-				return fmt.Errorf("%s: unexpected property %q (additionalProperties=false)", path, k)
+				return fmt.Errorf("%s: unexpected property %q (additionalProperties=false)", path, truncateErrorString(k))
 			}
 			if node.AdditionalSchema != nil {
 				if err := cs.validateValue(node.AdditionalSchema, v, path+"."+k); err != nil {
@@ -485,5 +485,42 @@ func asFloat64(v any) (float64, bool) {
 		return float64(x), true
 	default:
 		return 0, false
+	}
+}
+
+const maxErrorValueRunes = 160
+
+func truncateErrorString(s string) string {
+	if utf8.RuneCountInString(s) <= maxErrorValueRunes {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(maxErrorValueRunes + 3)
+	n := 0
+	for _, r := range s {
+		if n >= maxErrorValueRunes {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	b.WriteString("...")
+	return b.String()
+}
+
+func truncateErrorValue(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "<nil>"
+	case string:
+		return truncateErrorString(x)
+	case bool, json.Number, float64, int, int64:
+		return truncateErrorString(fmt.Sprintf("%v", x))
+	case []any:
+		return fmt.Sprintf("<array len=%d>", len(x))
+	case map[string]any:
+		return fmt.Sprintf("<object keys=%d>", len(x))
+	default:
+		return truncateErrorString(fmt.Sprintf("%v", x))
 	}
 }
