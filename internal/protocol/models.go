@@ -242,8 +242,9 @@ type TranscriptEntry struct {
 	DiffFiles          []string                  `json:"diffFiles,omitempty"`
 	Output             string                    `json:"output,omitempty"`
 	OutputTruncated    bool                      `json:"outputTruncated,omitempty"`
-	BranchID           *string                   `json:"branchId,omitempty"`
-	Detached           bool                      `json:"detached,omitempty"`
+	BranchID                *string             `json:"branchId,omitempty"`
+	SubagentID              *string             `json:"subagentId,omitempty"`
+	Detached                bool                `json:"detached,omitempty"`
 	DetachedAtEpoch    *int64                    `json:"detachedAtEpoch,omitempty"`
 	SummaryOfBranchID  *string                   `json:"summaryOfBranchId,omitempty"`
 	LandedBy                string              `json:"landedBy,omitempty"`
@@ -407,6 +408,19 @@ type PendingCrossSessionDispatch struct {
 	HasMoreDetail       bool              `json:"hasMoreDetail"`
 	NextDetailCursor    *DetailPageCursor `json:"nextDetailCursor"`
 	TotalDetailBytes    int64             `json:"totalDetailBytes"`
+}
+
+// SubagentRecord mirrors SubagentRecord in hub-protocol-v1.schema.json (PLG-24 / PLG-25).
+type SubagentRecord struct {
+	ID               string  `json:"id"`
+	Title            *string `json:"title,omitempty"`
+	Description      *string `json:"description,omitempty"`
+	Status           string  `json:"status,omitempty"` // "running" | "idle" | "completed" | "failed" | "cancelled"
+	ParentToolCallID *string `json:"parentToolCallId,omitempty"`
+	Cwd              *string `json:"cwd,omitempty"`
+	StartedAt        *string `json:"startedAt,omitempty"`
+	CompletedAt      *string `json:"completedAt,omitempty"`
+	EntryCount       int     `json:"entryCount"`
 }
 
 // NodeCapabilities mirrors NodeCapabilities in hub-protocol-v1.schema.json.

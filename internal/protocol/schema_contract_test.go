@@ -408,6 +408,13 @@ func TestTranscriptEntriesConformToHubProtocolV1Schema(t *testing.T) {
 			TranscriptEntry{ID: "ent_tc1", Timestamp: now, Type: EntryTypeToolCall, ToolCallID: "call_1", Title: "Read file", Kind: "read", Status: "completed", Locations: []ToolCallLocation{{Path: "ext/chat/chat.go", Line: &lineNum}}, AgentID: "agy"},
 		},
 		{
+			"tool_call_subagent",
+			func() TranscriptEntry {
+				sid := "sub-example-0001"
+				return TranscriptEntry{ID: "ent_tc_sub1", Timestamp: now, Type: EntryTypeToolCall, ToolCallID: "sub-example-0001:call_1", Title: "Read README", Kind: "read", Status: "completed", AgentID: "agy", SubagentID: &sid}
+			}(),
+		},
+		{
 			"local_shell",
 			TranscriptEntry{ID: "ent_sh1", Timestamp: now, Type: EntryTypeLocalShell, Command: "go test ./...", WorkingDirectory: "/workspace", Stdout: "ok", ExitCode: &exitZero, IsRunning: BoolPtr(false), SharedWithAgent: BoolPtr(true), DurationMs: Int64Ptr(250)},
 		},
@@ -499,6 +506,15 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 		{"BranchHandleRecord", BranchHandleRecord{
 			BranchID: "br-1", AgentProfileID: "codex", MainlineEpoch: 1, AcpSessionID: "acp-1",
 			SyncedEntryCount: 2, Status: "disposed",
+		}},
+		{"SubagentRecord", func() SubagentRecord {
+			title := "Codebase Researcher"
+			return SubagentRecord{
+				ID: "sub-example-0001", Title: &title, Status: "running", EntryCount: 3,
+			}
+		}()},
+		{"SubagentRecord", SubagentRecord{
+			ID: "sub-example-minimal", EntryCount: 0,
 		}},
 		{"SideBranchSummaryIndex", SideBranchSummaryIndex{
 			BranchID: "br-1", AgentProfileID: "codex", Status: "active", AnchorEntryID: "u1",
