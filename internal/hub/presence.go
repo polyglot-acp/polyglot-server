@@ -4,11 +4,20 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/coder/websocket"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/protocol"
+)
+
+const (
+	// maxDirectHintLanAddrs bounds per-node LAN address hints relayed on presence/inventory
+	// fanout frames to prevent broadcast amplification bloat.
+	maxDirectHintLanAddrs = 16
+	// maxDirectHintLanAddrLen caps a single host:port / IPv6 socket address hint.
+	maxDirectHintLanAddrLen = 128
 )
 
 func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
@@ -28,8 +37,6 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	name := firstNonEmpty(payload.Name, peer.device.Name)
 	kind := firstNonEmpty(payload.Kind, "desktop")
 	now := h.now().UTC()
-	authPubKey := h.authoritativePeerPublicKey(peer)
-	directHints := sanitizeDirectHints(payload.DirectHints, authPubKey)
 
 	sessions := stampSessionNodeID(nodeID, payload.Sessions)
 	projects := nonNilSlice(payload.Projects)
@@ -57,6 +64,11 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 		}
 		replacedPeer = existing.peer
 	}
+
+	// Resolve authoritative peerPublicKey under Hub.mu so concurrent key rotations
+	// serialized through SyncDevicePeerPublicKey cannot suffer TOCTOU clobbering.
+	authPubKey := h.authoritativePeerPublicKey(peer)
+	directHints := sanitizeDirectHints(payload.DirectHints, authPubKey)
 
 	totalCount := len(sessions)
 	if payload.TotalSessionCount != nil && *payload.TotalSessionCount > totalCount {
@@ -289,11 +301,11 @@ func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
 	sessions := stampSessionNodeID(nodeID, payload.Sessions)
 	projects := nonNilSlice(payload.Projects)
 	now := h.now().UTC()
-	authPubKey := h.authoritativePeerPublicKey(peer)
 
 	var sameTenantTargets []*Peer
 	var otherTenantTargets []*Peer
 	var effectiveHints *protocol.DirectHints
+	var authPubKey string
 
 	h.mu.Lock()
 	entry, ok := h.nodes[nodeID]
@@ -302,6 +314,7 @@ func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
 		peer.SendPriority(protocol.NewErrorEnvelope(env.ID, "forbidden_node", fmt.Sprintf("peer does not own node %q", nodeID)))
 		return
 	}
+	authPubKey = h.authoritativePeerPublicKey(peer)
 	entry.info.Projects = projects
 	entry.info.Sessions = sessions
 	if payload.Agents != nil {
@@ -499,8 +512,14 @@ func (h *Hub) authoritativePeerPublicKey(peer *Peer) string {
 	}
 	if h.deviceLookup != nil {
 		if dev, ok := h.deviceLookup(peer.device.ID); ok {
+			if dev.IsRevoked() {
+				return ""
+			}
 			return strings.TrimSpace(dev.PeerPublicKey)
 		}
+	}
+	if peer.device.IsRevoked() {
+		return ""
 	}
 	return strings.TrimSpace(peer.device.PeerPublicKey)
 }
@@ -519,19 +538,49 @@ func cloneDirectHints(in *protocol.DirectHints) *protocol.DirectHints {
 	return out
 }
 
+func isValidDirectHintLanAddr(addr string) bool {
+	if len(addr) == 0 || len(addr) > maxDirectHintLanAddrLen {
+		return false
+	}
+	for _, r := range addr {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func sanitizeDirectHints(in *protocol.DirectHints, authPubKey string) *protocol.DirectHints {
 	if in == nil {
 		return nil
 	}
+	certFP, err := auth.ValidateCertFingerprint(in.CertFingerprint)
+	if err != nil {
+		certFP = ""
+	}
 	out := &protocol.DirectHints{
 		IrohEndpointID:  strings.TrimSpace(in.IrohEndpointID),
-		CertFingerprint: strings.TrimSpace(in.CertFingerprint),
+		CertFingerprint: certFP,
 	}
 	if len(in.LanAddrs) > 0 {
-		addrs := make([]string, 0, len(in.LanAddrs))
+		capLen := len(in.LanAddrs)
+		if capLen > maxDirectHintLanAddrs {
+			capLen = maxDirectHintLanAddrs
+		}
+		addrs := make([]string, 0, capLen)
+		seen := make(map[string]struct{}, capLen)
 		for _, a := range in.LanAddrs {
-			if trimmed := strings.TrimSpace(a); trimmed != "" {
-				addrs = append(addrs, trimmed)
+			trimmed := strings.TrimSpace(a)
+			if !isValidDirectHintLanAddr(trimmed) {
+				continue
+			}
+			if _, dup := seen[trimmed]; dup {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			addrs = append(addrs, trimmed)
+			if len(addrs) >= maxDirectHintLanAddrs {
+				break
 			}
 		}
 		if len(addrs) > 0 {

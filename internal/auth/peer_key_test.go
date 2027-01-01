@@ -354,3 +354,92 @@ func TestIrohAccessWebhookContract(t *testing.T) {
 		t.Fatalf("revoked peer response = (%d, %q), want (403, \"false\")", rec.Code, rec.Body.String())
 	}
 }
+
+func TestRejectsAllEd25519SmallOrderAndNonCanonicalPoints(t *testing.T) {
+	t.Parallel()
+
+	// All 8 canonical Ed25519 small-order (torsion) points, plus the 2 non-canonical
+	// negative-zero encodings and 3 non-canonical y >= p encodings.
+	rejectedKeys := []struct {
+		name   string
+		pubHex string
+	}{
+		{"order1_identity", "0100000000000000000000000000000000000000000000000000000000000000"},
+		{"order1_identity_neg0", "0100000000000000000000000000000000000000000000000000000000000080"},
+		{"order2", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"},
+		{"order2_neg0", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+		{"order4_pos", "0000000000000000000000000000000000000000000000000000000000000000"},
+		{"order4_neg", "0000000000000000000000000000000000000000000000000000000000000080"},
+		{"order8_a_pos", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"},
+		{"order8_a_neg", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"},
+		{"order8_b_pos", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"},
+		{"order8_b_neg", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"},
+		{"non_canonical_y_eq_p", "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"},
+		{"non_canonical_y_eq_p_plus_1", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"},
+		{"non_canonical_y_max", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"},
+	}
+
+	// Prove Go stdlib crypto/ed25519.Verify accepts the zero-private-key forgery
+	// (A = identity, R = identity, S = 0) so this regression test verifies a real bypass.
+	identityHex := rejectedKeys[0].pubHex
+	identityBytes, _ := hex.DecodeString(identityHex)
+	forgedSigBytes := make([]byte, ed25519.SignatureSize)
+	copy(forgedSigBytes[:32], identityBytes) // R = identity, S = 0
+	forgedSigHex := hex.EncodeToString(forgedSigBytes)
+
+	msg := []byte(BuildPairKeyProofMessage("ABCD-EFGH-2345", identityHex))
+	if !ed25519.Verify(ed25519.PublicKey(identityBytes), msg, forgedSigBytes) {
+		t.Fatalf("expected Go stdlib ed25519.Verify to accept identity torsion forgery as baseline")
+	}
+
+	store, err := Open("")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	code, err := store.GeneratePairingCode(5*time.Minute, "torsion-check")
+	if err != nil {
+		t.Fatalf("GeneratePairingCode: %v", err)
+	}
+
+	env := newAdminTestEnv(t)
+
+	for _, tc := range rejectedKeys {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidatePeerPublicKeyHex(tc.pubHex); !errors.Is(err, ErrInvalidPeerPublicKey) {
+				t.Fatalf("ValidatePeerPublicKeyHex(%s) = %v, want ErrInvalidPeerPublicKey", tc.name, err)
+			}
+			// Forged signature with R = identity, S = 0 must be rejected on both PoP paths.
+			if err := VerifyPairKeyProof(tc.pubHex, code.Code, forgedSigHex); !errors.Is(err, ErrInvalidPeerPublicKey) {
+				t.Fatalf("VerifyPairKeyProof(%s) = %v, want ErrInvalidPeerPublicKey", tc.name, err)
+			}
+			if err := VerifyPeerKeyProof(tc.pubHex, "dev_example0001", forgedSigHex); !errors.Is(err, ErrInvalidPeerPublicKey) {
+				t.Fatalf("VerifyPeerKeyProof(%s) = %v, want ErrInvalidPeerPublicKey", tc.name, err)
+			}
+			// Pairing attempt with torsion key must fail with ErrInvalidPeerPublicKey without consuming code.
+			if _, _, err := store.RedeemPairingCodeWithPeerKey(code.Code, "Attacker", RoleDual, PeerKeyRegistration{
+				PeerPublicKey: tc.pubHex,
+				PeerKeyProof:  forgedSigHex,
+			}); !errors.Is(err, ErrInvalidPeerPublicKey) {
+				t.Fatalf("RedeemPairingCodeWithPeerKey(%s) = %v, want ErrInvalidPeerPublicKey", tc.name, err)
+			}
+			// Authenticated PUT /v1/devices/me/peer-key must reject with 400.
+			rec := env.doJSON(t, http.MethodPut, "/v1/devices/me/peer-key", env.saToken, map[string]any{
+				"peerPublicKey": tc.pubHex,
+				"peerKeyProof":  forgedSigHex,
+			})
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("PUT /v1/devices/me/peer-key (%s) status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Confirm the pairing code was never consumed by any rejected torsion attempt.
+	validPub, validPriv := generateTestEd25519Key(t)
+	if _, _, err := store.RedeemPairingCodeWithPeerKey(code.Code, "Legit Device", RoleDual, PeerKeyRegistration{
+		PeerPublicKey: validPub,
+		PeerKeyProof:  signPairPoPHex(validPriv, code.Code, validPub),
+	}); err != nil {
+		t.Fatalf("legit pairing after torsion rejections failed: %v", err)
+	}
+}

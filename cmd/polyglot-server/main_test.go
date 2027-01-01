@@ -915,6 +915,8 @@ func TestHTTPPeerPublicKeyIrohAccessAndNodesVisibilityFlow(t *testing.T) {
 	}
 	h := hub.New(hub.WithDeviceLookup(authStore.GetDevice))
 	t.Cleanup(h.Close)
+	adminHandler.SetOnPeerKeyUpdated(h.SyncDevicePeerPublicKey)
+	adminHandler.SetOnDeviceRevoked(h.RevokeDeviceConnections)
 
 	// 1. Default handler (no irohAccessToken) returns 404 for /internal/iroh-access.
 	disabledSrv := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, nil, httpHandlerOptions{
@@ -1104,8 +1106,69 @@ func TestHTTPPeerPublicKeyIrohAccessAndNodesVisibilityFlow(t *testing.T) {
 	if code, body := checkIroh(webhookSecret, pub1Hex); code != http.StatusOK || body != "true" {
 		t.Fatalf("active device iroh-access = (%d, %q), want (200, \"true\")", code, body)
 	}
-	if err := authStore.RevokeDevice(paired.DeviceID); err != nil {
-		t.Fatalf("RevokeDevice: %v", err)
+
+	// Pair a second SA client to observe live node.presence and GET /v1/nodes after online revoke.
+	codeSA2, _ := authStore.GeneratePairingCodeForUser(5*time.Minute, "sa-phone", db.DefaultAdminUserID)
+	_, saPhoneToken, err := authStore.RedeemPairingCode(codeSA2.Code, "SA Phone", auth.RoleClient)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode(sa-phone): %v", err)
+	}
+	phoneWS, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + saPhoneToken}},
+	})
+	if err != nil {
+		t.Fatalf("websocket.Dial(sa-phone): %v", err)
+	}
+	t.Cleanup(func() { _ = phoneWS.CloseNow() })
+	var initPres protocol.Envelope
+	if err := wsjson.Read(dialCtx, phoneWS, &initPres); err != nil || initPres.Type != protocol.TypeNodePresence {
+		t.Fatalf("expected initial node.presence on sa-phone, got (%+v, %v)", initPres, err)
+	}
+
+	// Revoke the online desktop via POST /v1/admin/devices/{id}/revoke.
+	revReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/admin/devices/"+paired.DeviceID+"/revoke", nil)
+	revReq.Header.Set("Authorization", "Bearer "+saPhoneToken)
+	revResp, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatalf("POST revoke: %v", err)
+	}
+	_ = revResp.Body.Close()
+	if revResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST revoke status = %d, want 200", revResp.StatusCode)
+	}
+
+	// Revoked desktop's WS connection must close promptly and phone must see cleared node.presence.
+	readCtx, cancelRead := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelRead()
+	for {
+		var deadEnv protocol.Envelope
+		if err := wsjson.Read(readCtx, ws, &deadEnv); err != nil {
+			if readCtx.Err() != nil {
+				t.Fatalf("timed out waiting for revoked desktop WS to close: %v", err)
+			}
+			break
+		}
+	}
+
+	var postRevPres protocol.Envelope
+	if err := wsjson.Read(readCtx, phoneWS, &postRevPres); err != nil || postRevPres.Type != protocol.TypeNodePresence {
+		t.Fatalf("expected post-revoke node.presence, got (%+v, %v)", postRevPres, err)
+	}
+	presPayload, err := protocol.DecodePayload[protocol.NodePresencePayload](postRevPres)
+	if err != nil {
+		t.Fatalf("decode post-revoke presence: %v", err)
+	}
+	for _, n := range presPayload.Nodes {
+		if n.NodeID == "node-sa-desktop" && (n.PeerPublicKey != "" || n.DirectHints != nil) {
+			t.Fatalf("post-revoke node.presence leaked peerPublicKey/directHints: %+v", n)
+		}
+	}
+
+	// GET /v1/nodes immediately shows no leaked peerPublicKey/directHints for the revoked desktop.
+	for _, n := range fetchNodes(saPhoneToken) {
+		if n.NodeID == "node-sa-desktop" && (n.PeerPublicKey != "" || n.DirectHints != nil) {
+			t.Fatalf("post-revoke GET /v1/nodes leaked peerPublicKey/directHints: %+v", n)
+		}
 	}
 	if code, body := checkIroh(webhookSecret, pub1Hex); code != http.StatusForbidden || body != "false" {
 		t.Fatalf("revoked device iroh-access = (%d, %q), want (403, \"false\")", code, body)

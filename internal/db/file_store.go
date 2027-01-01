@@ -213,13 +213,13 @@ func (s *FileStore) ListTrustedPeerDevices(_ context.Context, userID string) ([]
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	wantUser := normalizeFileStoreUserID(userID)
+	wantUser := normalizeTenantUserID(userID)
 	out := make([]DeviceRecord, 0)
 	for _, rec := range s.devices {
 		if rec.IsRevoked() || strings.TrimSpace(rec.PeerPublicKey) == "" {
 			continue
 		}
-		if normalizeFileStoreUserID(rec.UserID) != wantUser {
+		if normalizeTenantUserID(rec.UserID) != wantUser {
 			continue
 		}
 		out = append(out, rec)
@@ -234,7 +234,25 @@ func (s *FileStore) GetRevocationEpoch(_ context.Context) (int64, error) {
 	return s.revocationEpoch, nil
 }
 
-func normalizeFileStoreUserID(userID string) string {
+func (s *FileStore) EnsureRevocationEpochAtLeast(_ context.Context, minEpoch int64) error {
+	if minEpoch <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if minEpoch <= s.revocationEpoch {
+		return nil
+	}
+	prev := s.revocationEpoch
+	s.revocationEpoch = minEpoch
+	if err := s.saveLocked(); err != nil {
+		s.revocationEpoch = prev
+		return err
+	}
+	return nil
+}
+
+func normalizeTenantUserID(userID string) string {
 	trimmed := strings.TrimSpace(userID)
 	if trimmed == "" {
 		return DefaultAdminUserID
@@ -338,19 +356,12 @@ func (s *FileStore) devicesPath() string {
 }
 
 func (s *FileStore) loadLocked() error {
-	raw, err := os.ReadFile(s.devicesPath())
+	devices, epoch, err := ReadLegacyDevicesState(s.devicesPath())
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("read devices store: %w", err)
+		return err
 	}
-	var state persistedDevicesFile
-	if err := json.Unmarshal(raw, &state); err != nil {
-		return fmt.Errorf("parse devices store: %w", err)
-	}
-	s.revocationEpoch = state.RevocationEpoch
-	for _, rec := range state.Devices {
+	s.revocationEpoch = epoch
+	for _, rec := range devices {
 		if rec.ID != "" {
 			s.devices[rec.ID] = rec
 		}
@@ -360,18 +371,25 @@ func (s *FileStore) loadLocked() error {
 
 // ReadLegacyDevicesFile loads device records from a legacy devices.json path (returning nil if missing).
 func ReadLegacyDevicesFile(path string) ([]DeviceRecord, error) {
+	devices, _, err := ReadLegacyDevicesState(path)
+	return devices, err
+}
+
+// ReadLegacyDevicesState loads both device records and the persisted revocationEpoch
+// from a legacy devices.json path (returning nil, 0, nil if missing).
+func ReadLegacyDevicesState(path string) ([]DeviceRecord, int64, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, fmt.Errorf("read devices store: %w", err)
+		return nil, 0, fmt.Errorf("read devices store: %w", err)
 	}
 	var state persistedDevicesFile
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return nil, fmt.Errorf("parse devices store: %w", err)
+		return nil, 0, fmt.Errorf("parse devices store: %w", err)
 	}
-	return state.Devices, nil
+	return state.Devices, state.RevocationEpoch, nil
 }
 
 func (s *FileStore) saveLocked() error {

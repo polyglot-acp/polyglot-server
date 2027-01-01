@@ -215,7 +215,7 @@ func (s *SQLiteStore) importLegacyDevicesIfEmpty(ctx context.Context, path strin
 		return nil
 	}
 
-	legacy, err := ReadLegacyDevicesFile(path)
+	legacy, legacyEpoch, err := ReadLegacyDevicesState(path)
 	if err != nil {
 		return fmt.Errorf("read legacy devices.json for sqlite import: %w", err)
 	}
@@ -228,6 +228,11 @@ func (s *SQLiteStore) importLegacyDevicesIfEmpty(ctx context.Context, path strin
 		}
 		if err := s.UpsertDevice(ctx, dev); err != nil {
 			return fmt.Errorf("import legacy device %q: %w", dev.ID, err)
+		}
+	}
+	if legacyEpoch > 0 {
+		if err := s.EnsureRevocationEpochAtLeast(ctx, legacyEpoch); err != nil {
+			return fmt.Errorf("import legacy revocation epoch: %w", err)
 		}
 	}
 	return nil
@@ -406,12 +411,12 @@ func (s *SQLiteStore) FindActiveDeviceByPeerPublicKey(ctx context.Context, peerP
 	row := s.db.QueryRowContext(ctx, `
 		SELECT d.id, d.user_id, d.name, d.role, d.token_hash, d.peer_public_key, d.peer_cert_fingerprint, d.created_at, d.last_seen_at, d.revoked_at
 		FROM devices d
-		LEFT JOIN users u ON d.user_id = u.id
+		LEFT JOIN users u ON COALESCE(NULLIF(d.user_id, ''), ?) = u.id
 		WHERE d.peer_public_key = ?
 		  AND d.revoked_at IS NULL
-		  AND (d.user_id IS NULL OR (u.id IS NOT NULL AND u.disabled_at IS NULL))
+		  AND (u.id IS NOT NULL AND u.disabled_at IS NULL)
 		LIMIT 1
-	`, cleanKey)
+	`, DefaultAdminUserID, cleanKey)
 	rec, err := scanDevice(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DeviceRecord{}, ErrNotFound
@@ -420,34 +425,21 @@ func (s *SQLiteStore) FindActiveDeviceByPeerPublicKey(ctx context.Context, peerP
 }
 
 func (s *SQLiteStore) ListTrustedPeerDevices(ctx context.Context, userID string) ([]DeviceRecord, error) {
-	cleanUserID := strings.TrimSpace(userID)
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if cleanUserID == "" {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT d.id, d.user_id, d.name, d.role, d.token_hash, d.peer_public_key, d.peer_cert_fingerprint, d.created_at, d.last_seen_at, d.revoked_at
-			FROM devices d
-			WHERE d.user_id IS NULL
-			  AND d.revoked_at IS NULL
-			  AND d.peer_public_key IS NOT NULL
-			  AND d.peer_public_key != ''
-			ORDER BY d.id ASC
-		`)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT d.id, d.user_id, d.name, d.role, d.token_hash, d.peer_public_key, d.peer_cert_fingerprint, d.created_at, d.last_seen_at, d.revoked_at
-			FROM devices d
-			JOIN users u ON d.user_id = u.id
-			WHERE d.user_id = ?
-			  AND d.revoked_at IS NULL
-			  AND u.disabled_at IS NULL
-			  AND d.peer_public_key IS NOT NULL
-			  AND d.peer_public_key != ''
-			ORDER BY d.id ASC
-		`, cleanUserID)
-	}
+	// Normalize empty userID to DefaultAdminUserID symmetrically with FileStore so
+	// single-operator devices (NULL/"" user_id) and DefaultAdminUserID resolve identically,
+	// while distinct named users remain strictly isolated.
+	targetUserID := normalizeTenantUserID(userID)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT d.id, d.user_id, d.name, d.role, d.token_hash, d.peer_public_key, d.peer_cert_fingerprint, d.created_at, d.last_seen_at, d.revoked_at
+		FROM devices d
+		JOIN users u ON COALESCE(NULLIF(d.user_id, ''), ?) = u.id
+		WHERE u.id = ?
+		  AND d.revoked_at IS NULL
+		  AND u.disabled_at IS NULL
+		  AND d.peer_public_key IS NOT NULL
+		  AND d.peer_public_key != ''
+		ORDER BY d.id ASC
+	`, DefaultAdminUserID, targetUserID)
 	if err != nil {
 		return nil, fmt.Errorf("list trusted peer devices: %w", err)
 	}
@@ -474,6 +466,19 @@ func (s *SQLiteStore) GetRevocationEpoch(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("get revocation epoch: %w", err)
 	}
 	return epoch, nil
+}
+
+func (s *SQLiteStore) EnsureRevocationEpochAtLeast(ctx context.Context, minEpoch int64) error {
+	if minEpoch <= 0 {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO revocation_state (id, epoch) VALUES (1, ?)
+		ON CONFLICT(id) DO UPDATE SET epoch = MAX(revocation_state.epoch, excluded.epoch)
+	`, minEpoch); err != nil {
+		return fmt.Errorf("ensure revocation epoch >= %d: %w", minEpoch, err)
+	}
+	return nil
 }
 
 func (s *SQLiteStore) TouchDeviceLastSeen(ctx context.Context, id string, seenAt time.Time) error {

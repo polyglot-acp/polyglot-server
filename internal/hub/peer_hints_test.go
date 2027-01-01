@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
@@ -249,6 +251,109 @@ func TestHubPeerPublicKeyAuthorityDirectHintsAndTenantIsolation(t *testing.T) {
 	aliceInv3, _ := protocol.DecodePayload[protocol.NodeInventoryPayload](aliceInv3Env)
 	if aliceInv3.PeerPublicKey != rotatedKey || aliceInv3.DirectHints == nil || aliceInv3.DirectHints.IrohEndpointID != rotatedKey {
 		t.Fatalf("inventory without directHints after rotation = key:%q hints:%+v, want %q", aliceInv3.PeerPublicKey, aliceInv3.DirectHints, rotatedKey)
+	}
+
+	// 8. TOCTOU guard: a delayed SyncDevicePeerPublicKey call carrying stale aliceKey
+	//    MUST re-read rotatedKey from deviceLookup and NEVER regress node-alice-1 back to aliceKey.
+	h.SyncDevicePeerPublicKey(aliceNodeDev.ID, aliceKey)
+	afterStaleSync := h.ListNodesForDevice(aliceClientDev)
+	for _, n := range afterStaleSync {
+		if n.NodeID == "node-alice-1" && (n.PeerPublicKey != rotatedKey || n.DirectHints == nil || n.DirectHints.IrohEndpointID != rotatedKey) {
+			t.Fatalf("stale SyncDevicePeerPublicKey regressed key: key=%q hints=%+v, want %q", n.PeerPublicKey, n.DirectHints, rotatedKey)
+		}
+	}
+
+	// 9. DirectHints defense-in-depth: caps lanAddrs at 16, drops >128-byte/control-char addrs,
+	//    and drops invalid certFingerprint (control/whitespace/>256 bytes).
+	excessAddrs := make([]string, 0, 22)
+	excessAddrs = append(excessAddrs,
+		"192.0.2.1:8443",
+		"192.0.2.1:8443",          // duplicate
+		"192.0.2.2:8443\r\nX:bad", // control chars
+		"192.0.2.3:8443 bad",      // whitespace
+		strings.Repeat("a", 129),  // > 128 bytes
+	)
+	for i := 10; i < 30; i++ {
+		excessAddrs = append(excessAddrs, fmt.Sprintf("192.0.2.%d:8443", i))
+	}
+	dirtyInv, _ := protocol.NewEnvelope(protocol.TypeNodeInventory, protocol.NodeInventoryPayload{
+		NodeID:   "node-alice-1",
+		Projects: []protocol.ProjectSummary{},
+		Sessions: []protocol.SessionSummary{},
+		DirectHints: &protocol.DirectHints{
+			LanAddrs:        excessAddrs,
+			IrohEndpointID:  rotatedKey,
+			CertFingerprint: "sha256:bad\nfp",
+		},
+	})
+	writeEnvelope(t, aliceNodeWS, dirtyInv)
+	dirtyInvOutEnv := readUntilType(t, aliceClientWS, protocol.TypeNodeInventory)
+	dirtyInvOut, _ := protocol.DecodePayload[protocol.NodeInventoryPayload](dirtyInvOutEnv)
+	if dirtyInvOut.DirectHints == nil {
+		t.Fatalf("expected sanitized DirectHints, got nil")
+	}
+	if len(dirtyInvOut.DirectHints.LanAddrs) != 16 {
+		t.Fatalf("sanitized LanAddrs len = %d, want 16 (%+v)", len(dirtyInvOut.DirectHints.LanAddrs), dirtyInvOut.DirectHints.LanAddrs)
+	}
+	if dirtyInvOut.DirectHints.CertFingerprint != "" {
+		t.Fatalf("expected invalid certFingerprint with control char to be dropped, got %q", dirtyInvOut.DirectHints.CertFingerprint)
+	}
+
+	// 10. Online revocation: revoking aliceNodeDev + calling RevokeDeviceConnections
+	//     clears peerPublicKey/directHints, broadcasts presence, and disconnects the revoked WS.
+	if err := store.RevokeDevice(aliceNodeDev.ID); err != nil {
+		t.Fatalf("RevokeDevice: %v", err)
+	}
+	h.RevokeDeviceConnections(aliceNodeDev.ID)
+
+	// Revoked WS must close promptly (drain any earlier buffered presence frames first).
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelRead()
+	closed := false
+	for {
+		var closedEnv protocol.Envelope
+		if err := wsjson.Read(readCtx, aliceNodeWS, &closedEnv); err != nil {
+			if readCtx.Err() != nil {
+				t.Fatalf("timed out waiting for revoked node WS to close: %v", err)
+			}
+			closed = true
+			break
+		}
+	}
+	if !closed {
+		t.Fatal("expected revoked node WS to close")
+	}
+
+	// Alice client receives a node.presence where node-alice-1 has no peerPublicKey/directHints
+	// (or is removed once unregisterPeer completes).
+	presCtx, cancelPres := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelPres()
+	for {
+		var env protocol.Envelope
+		if err := wsjson.Read(presCtx, aliceClientWS, &env); err != nil {
+			t.Fatalf("waiting for post-revoke node.presence: %v", err)
+		}
+		if env.Type != protocol.TypeNodePresence {
+			continue
+		}
+		pres, err := protocol.DecodePayload[protocol.NodePresencePayload](env)
+		if err != nil {
+			t.Fatalf("decode post-revoke presence: %v", err)
+		}
+		leaked := false
+		for _, n := range pres.Nodes {
+			if n.NodeID == "node-alice-1" && (n.PeerPublicKey != "" || n.DirectHints != nil) {
+				leaked = true
+			}
+		}
+		if !leaked {
+			break
+		}
+	}
+	for _, n := range h.ListNodesForDevice(aliceClientDev) {
+		if n.NodeID == "node-alice-1" && (n.PeerPublicKey != "" || n.DirectHints != nil) {
+			t.Fatalf("revoked node leaked peerPublicKey/directHints in ListNodesForDevice: %+v", n)
+		}
 	}
 }
 

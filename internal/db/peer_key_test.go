@@ -298,3 +298,106 @@ func TestSQLitePeerKeyExcludesDisabledUsersAndIsolatesTenants(t *testing.T) {
 		t.Fatalf("FindActiveDeviceByPeerPublicKey(bob) = (%+v, %v), want dev_bob", got, err)
 	}
 }
+
+func TestRevocationEpochPreservedAcrossSnapshotAndLegacyMigrationAndEmptyUserParity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	key1 := strings.Repeat("1a", 32)
+	key2 := strings.Repeat("2b", 32)
+	key3 := strings.Repeat("3c", 32)
+
+	// 1. Seed a FileStore with single-operator empty UserID devices and two revocations (epoch = 2).
+	fileDir := t.TempDir()
+	fs, err := OpenFile(fileDir)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	t.Cleanup(func() { _ = fs.Close() })
+
+	for _, dev := range []DeviceRecord{
+		{ID: "dev_keep", UserID: "", Name: "Keep", Role: "dual", TokenHash: strings.Repeat("a1", 32), PeerPublicKey: key1, CreatedAt: now},
+		{ID: "dev_rev1", UserID: "", Name: "Rev1", Role: "client", TokenHash: strings.Repeat("a2", 32), PeerPublicKey: key2, CreatedAt: now},
+		{ID: "dev_rev2", UserID: "", Name: "Rev2", Role: "client", TokenHash: strings.Repeat("a3", 32), PeerPublicKey: key3, CreatedAt: now},
+	} {
+		if err := fs.UpsertDevice(ctx, dev); err != nil {
+			t.Fatalf("FileStore.UpsertDevice(%s): %v", dev.ID, err)
+		}
+	}
+	if err := fs.RevokeDevice(ctx, "dev_rev1", now.Add(time.Minute)); err != nil {
+		t.Fatalf("RevokeDevice(dev_rev1): %v", err)
+	}
+	if err := fs.RevokeDevice(ctx, "dev_rev2", now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("RevokeDevice(dev_rev2): %v", err)
+	}
+	fsEpoch, err := fs.GetRevocationEpoch(ctx)
+	if err != nil || fsEpoch != 2 {
+		t.Fatalf("FileStore epoch = (%d, %v), want 2", fsEpoch, err)
+	}
+
+	// Verify FileStore empty userID and DefaultAdminUserID return identical results.
+	fsEmpty, _ := fs.ListTrustedPeerDevices(ctx, "")
+	fsAdmin, _ := fs.ListTrustedPeerDevices(ctx, DefaultAdminUserID)
+	if len(fsEmpty) != 1 || len(fsAdmin) != 1 || fsEmpty[0].ID != "dev_keep" || fsAdmin[0].ID != "dev_keep" {
+		t.Fatalf("FileStore empty vs admin mismatch: empty=%+v admin=%+v", fsEmpty, fsAdmin)
+	}
+
+	// 2. Auto-migration path (LegacyDevicesJSONPath -> SQLite) preserves revocationEpoch = 2
+	//    and matches empty userID / DefaultAdminUserID symmetrically.
+	sqLegacy, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "legacy-migrated.db"), SQLiteOptions{
+		LegacyDevicesJSONPath: filepath.Join(fileDir, DevicesFileName),
+	})
+	if err != nil {
+		t.Fatalf("OpenSQLite(legacy): %v", err)
+	}
+	t.Cleanup(func() { _ = sqLegacy.Close() })
+
+	legEpoch, err := sqLegacy.GetRevocationEpoch(ctx)
+	if err != nil || legEpoch != 2 {
+		t.Fatalf("legacy-migrated SQLite epoch = (%d, %v), want 2", legEpoch, err)
+	}
+	sqEmpty, err := sqLegacy.ListTrustedPeerDevices(ctx, "")
+	if err != nil || len(sqEmpty) != 1 || sqEmpty[0].ID != "dev_keep" {
+		t.Fatalf("SQLite ListTrustedPeerDevices(\"\") = (%+v, %v), want [dev_keep]", sqEmpty, err)
+	}
+	sqAdmin, err := sqLegacy.ListTrustedPeerDevices(ctx, DefaultAdminUserID)
+	if err != nil || len(sqAdmin) != 1 || sqAdmin[0].ID != "dev_keep" {
+		t.Fatalf("SQLite ListTrustedPeerDevices(admin) = (%+v, %v), want [dev_keep]", sqAdmin, err)
+	}
+
+	// 3. CanonicalSnapshot export/import (FileStore -> fresh SQLite) preserves revocationEpoch = 2
+	//    and enforces monotonic non-regression when importing an older snapshot.
+	snap, err := ExportSnapshot(ctx, fs)
+	if err != nil {
+		t.Fatalf("ExportSnapshot(fs): %v", err)
+	}
+	if snap.RevocationEpoch != 2 {
+		t.Fatalf("snap.RevocationEpoch = %d, want 2", snap.RevocationEpoch)
+	}
+
+	sqSnap, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "snap-restored.db"), SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite(snap): %v", err)
+	}
+	t.Cleanup(func() { _ = sqSnap.Close() })
+
+	if err := ImportSnapshot(ctx, sqSnap, snap); err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+	restoredEpoch, err := sqSnap.GetRevocationEpoch(ctx)
+	if err != nil || restoredEpoch != 2 {
+		t.Fatalf("snapshot-restored SQLite epoch = (%d, %v), want 2", restoredEpoch, err)
+	}
+
+	// Importing a stale snapshot with lower epoch=1 must NOT regress destination epoch=2.
+	olderSnap := snap
+	olderSnap.RevocationEpoch = 1
+	if err := ImportSnapshot(ctx, sqSnap, olderSnap); err != nil {
+		t.Fatalf("ImportSnapshot(older): %v", err)
+	}
+	afterOlderEpoch, err := sqSnap.GetRevocationEpoch(ctx)
+	if err != nil || afterOlderEpoch != 2 {
+		t.Fatalf("epoch regressed after older snapshot import: got %d, want 2", afterOlderEpoch)
+	}
+}

@@ -28,6 +28,7 @@ type Store interface {
 	FindActiveDeviceByPeerPublicKey(ctx context.Context, peerPublicKey string) (DeviceRecord, error)
 	ListTrustedPeerDevices(ctx context.Context, userID string) ([]DeviceRecord, error)
 	GetRevocationEpoch(ctx context.Context) (int64, error)
+	EnsureRevocationEpochAtLeast(ctx context.Context, minEpoch int64) error
 
 	// Roles
 	ListRoles(ctx context.Context) ([]RoleRecord, error)

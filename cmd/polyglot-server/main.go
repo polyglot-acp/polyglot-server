@@ -202,6 +202,7 @@ func main() {
 		os.Exit(1)
 	}
 	adminHandler.SetOnPeerKeyUpdated(h.SyncDevicePeerPublicKey)
+	adminHandler.SetOnDeviceRevoked(h.RevokeDeviceConnections)
 
 	// 2. ext/acpdsidecar: Optional single-user local polyglot-acpd C2S bridge
 	acpdBridge := acpdsidecar.NewBridge(acpdsidecar.Config{

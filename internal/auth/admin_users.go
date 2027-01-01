@@ -410,6 +410,11 @@ func (h *AdminHandler) handleRevokeDevice(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "Failed to revoke device")
 		return
 	}
+	if h.onDeviceRevoked != nil {
+		h.onDeviceRevoked(deviceID)
+	} else if h.onPeerKeyUpdate != nil {
+		h.onPeerKeyUpdate(deviceID, "")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"deviceId": deviceID,

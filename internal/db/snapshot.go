@@ -15,6 +15,7 @@ type CanonicalSnapshot struct {
 	Version            int                       `json:"version"`
 	ExportedAt         time.Time                 `json:"exportedAt"`
 	SourceDriver       string                    `json:"sourceDriver"`
+	RevocationEpoch    int64                     `json:"revocationEpoch,omitempty"`
 	Roles              []RoleRecord              `json:"roles"`
 	Users              []UserRecord              `json:"users"`
 	Devices            []DeviceRecord            `json:"devices"`
@@ -24,6 +25,10 @@ type CanonicalSnapshot struct {
 
 // ExportSnapshot reads all state from src into a deterministic CanonicalSnapshot.
 func ExportSnapshot(ctx context.Context, src Store) (CanonicalSnapshot, error) {
+	revocationEpoch, err := src.GetRevocationEpoch(ctx)
+	if err != nil {
+		return CanonicalSnapshot{}, fmt.Errorf("export revocation epoch: %w", err)
+	}
 	roles, err := src.ListRoles(ctx)
 	if err != nil {
 		return CanonicalSnapshot{}, fmt.Errorf("export roles: %w", err)
@@ -55,6 +60,7 @@ func ExportSnapshot(ctx context.Context, src Store) (CanonicalSnapshot, error) {
 		Version:            SnapshotVersion,
 		ExportedAt:         time.Now().UTC(),
 		SourceDriver:       src.Driver(),
+		RevocationEpoch:    revocationEpoch,
 		Roles:              roles,
 		Users:              users,
 		Devices:            devices,
@@ -120,6 +126,13 @@ func ImportSnapshot(ctx context.Context, dst Store, snap CanonicalSnapshot) erro
 	for _, b := range snap.CredentialBindings {
 		if err := dst.UpsertCredentialBinding(ctx, b); err != nil {
 			return fmt.Errorf("import credential binding %q: %w", b.ID, err)
+		}
+	}
+
+	// 6. Preserve monotonic revocationEpoch so snapshot restores never regress epoch to 0.
+	if snap.RevocationEpoch > 0 {
+		if err := dst.EnsureRevocationEpochAtLeast(ctx, snap.RevocationEpoch); err != nil {
+			return fmt.Errorf("import revocation epoch: %w", err)
 		}
 	}
 

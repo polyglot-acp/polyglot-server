@@ -134,6 +134,7 @@ type AdminHandler struct {
 	db              db.Store
 	vaultConfigured func() bool
 	onPeerKeyUpdate func(deviceID, peerPublicKey string)
+	onDeviceRevoked func(deviceID string)
 	presets         db.PresetConfig
 	now             func() time.Time
 }
@@ -142,6 +143,13 @@ type AdminHandler struct {
 // successfully registers or rotates its Ed25519 peer public key (outside store locks).
 func (h *AdminHandler) SetOnPeerKeyUpdated(fn func(deviceID, peerPublicKey string)) {
 	h.onPeerKeyUpdate = fn
+}
+
+// SetOnDeviceRevoked registers an optional callback invoked after a device is
+// revoked (outside store locks) so the live Hub can immediately clear peer keys,
+// broadcast updated presence, and terminate active WebSocket connections.
+func (h *AdminHandler) SetOnDeviceRevoked(fn func(deviceID string)) {
+	h.onDeviceRevoked = fn
 }
 
 // NewAdminHandler constructs a Core identity/RBAC AdminHandler.

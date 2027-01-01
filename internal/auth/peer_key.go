@@ -25,13 +25,79 @@ const (
 )
 
 var (
-	// ErrInvalidPeerPublicKey indicates a malformed or non-canonical Ed25519 public key.
+	// ErrInvalidPeerPublicKey indicates a malformed, non-canonical, or small-order Ed25519 public key.
 	ErrInvalidPeerPublicKey = errors.New("peerPublicKey must be 64 lowercase hex characters")
 	// ErrInvalidPeerKeyProof indicates a missing, malformed, or invalid Ed25519 PoP signature.
 	ErrInvalidPeerKeyProof = errors.New("invalid Ed25519 peerKeyProof signature")
 	// ErrInvalidCertFingerprint indicates a malformed certificate fingerprint string.
 	ErrInvalidCertFingerprint = errors.New("invalid certFingerprint")
 )
+
+// ed25519SmallOrderYCoords lists all 5 distinct 255-bit little-endian y-coordinates
+// covering the entire 8-element Ed25519 torsion subgroup E[8] (plus the 2 non-canonical
+// negative-zero encodings for x = 0 once the top sign bit is masked off):
+//   - Order 1: (0, 1) -> 0100...00
+//   - Order 2: (0, p-1) -> ecff...7f
+//   - Order 4 (x2): (+-sqrt(-1), 0) -> 0000...00 / 0000...80
+//   - Order 8 (x4): 26e8958f...05 / ...85 and c7176a70...7a / ...fa
+//
+// Go's crypto/ed25519.Verify does not reject small-order public keys, allowing
+// zero-private-key PoP forgery (e.g. A = identity, R = identity, S = 0).
+var ed25519SmallOrderYCoords = [5][ed25519.PublicKeySize]byte{
+	// Order 1: y = 1
+	{0x01},
+	// Order 2: y = p - 1 = 2^255 - 20
+	{
+		0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+	// Order 4 (both sign bits): y = 0
+	{0x00},
+	// Order 8 (both sign bits): y = y8_a
+	{
+		0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0,
+		0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+		0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39,
+		0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
+	},
+	// Order 8 (both sign bits): y = y8_b
+	{
+		0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f,
+		0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+		0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6,
+		0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
+	},
+}
+
+func isNonCanonicalEd25519Y(y [ed25519.PublicKeySize]byte) bool {
+	// Field prime p = 2^255 - 19 = 0x7fff...ffed (little-endian: y[0]=0xed, y[1..30]=0xff, y[31]=0x7f).
+	if y[31] != 0x7f {
+		return false
+	}
+	for i := 1; i <= 30; i++ {
+		if y[i] != 0xff {
+			return false
+		}
+	}
+	return y[0] >= 0xed
+}
+
+func isSmallOrderEd25519Point(raw []byte) bool {
+	var y [ed25519.PublicKeySize]byte
+	copy(y[:], raw)
+	y[31] &= 0x7f // mask out x-sign bit; both +-x for a torsion y lie in E[8]
+	if isNonCanonicalEd25519Y(y) {
+		return true
+	}
+	for i := range ed25519SmallOrderYCoords {
+		if y == ed25519SmallOrderYCoords[i] {
+			return true
+		}
+	}
+	return false
+}
 
 // PeerKeyRegistration carries optional Ed25519 peer identity fields during pairing.
 type PeerKeyRegistration struct {
@@ -69,6 +135,9 @@ func ValidatePeerPublicKeyHex(pubKeyHex string) (ed25519.PublicKey, error) {
 	raw, err := hex.DecodeString(pubKeyHex)
 	if err != nil || len(raw) != ed25519.PublicKeySize {
 		return nil, ErrInvalidPeerPublicKey
+	}
+	if isSmallOrderEd25519Point(raw) {
+		return nil, fmt.Errorf("%w: non-canonical or small-order Ed25519 point rejected", ErrInvalidPeerPublicKey)
 	}
 	return ed25519.PublicKey(raw), nil
 }
