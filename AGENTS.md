@@ -17,12 +17,12 @@ Concise working conventions for coding agents operating in `polyglot-server`.
 
 ## Architecture & Engineering Charter ([docs/architecture.md](docs/architecture.md))
 
-- **Core vs. Extension boundaries (enforced by `internal/architecture_boundary_test.go`):**
+- **Core vs. Extension boundaries:**
   - `internal/*` is minimal frozen Core and must **never** import `ext/*` or `cmd/*`.
   - `internal/protocol` and `internal/db` stay repo-local leaves (zero imports from other `polyglot-server` packages).
   - `internal/auth` depends only on `internal/db`.
   - `internal/hub` depends only on `internal/auth` and `internal/protocol` (storage-free real-time data plane).
-  - Independent vertical capabilities under `ext/<name>/` must **never** import sibling `ext/<other>` packages; cross-capability wiring belongs strictly to plain-Go `Deps` constructor DI in `cmd/polyglot-server/`.
+  - Independent vertical capabilities under `ext/<name>/` must **never** import sibling `ext/<other>` packages; cross-capability wiring belongs strictly to plain-Go `Deps` constructor DI in `server/` (imported by `cmd/polyglot-server/`).
 - **Cloud-agnostic & `CGO_ENABLED=0` portability ([ADR 0001](docs/adr/0001-control-plane-and-cloud-execution-decoupling.md)):**
   - Never import cloud vendor SDKs (AWS, GCP, Azure, Aliyun) into `polyglot-server`. Cloud execution runs behind `$WORKER_BRIDGE_URL` and generic HTTP/WebSocket contracts.
   - Keep `CGO_ENABLED=0` cross-compilation green across `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64`.
@@ -30,6 +30,8 @@ Concise working conventions for coding agents operating in `polyglot-server`.
 - **File size & cohesion guardrail:** Keep every production `.go` file `<= 1,500` LOC (prefer cohesive 200–700 LOC files within the same package before introducing subpackages). When a file grows past ~1,000 LOC, split along domain responsibilities rather than accumulating unrelated handlers in one monolith.
 - **Package `README.md` boundaries:** Every top-level package under `internal/*` and `ext/*` maintains a concise `README.md` stating ownership, coupling boundaries, and a brief file index for multi-file packages.
 - **Entity provenance & concurrency hygiene:** Document non-obvious wire/domain structs, lock ordering invariants (`mu` / `RLock` assumptions on `*Locked` helpers), and timeout/ring-buffer constants with Go doc comments. Avoid wall-clock `time.Sleep` synchronization in tests—prefer injected clocks (`WithClock`), channels, or deterministic synchronization.
+
+- **Testing policy:** Tests exist only for real defects: incident first, contract second. All tests live under `contract/`; never add tests for coverage or speculative scenarios.
 
 ## Git Workflow & Hooks
 

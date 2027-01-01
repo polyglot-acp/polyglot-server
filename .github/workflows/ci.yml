@@ -29,6 +29,16 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
+      - name: Enforce contract-only test location
+        run: |
+          bad=$(find . -name '*_test.go' -not -path './contract/*' -not -path './.git/*')
+          if [ -n "$bad" ]; then
+            echo "Tests are only allowed under contract/. Per AGENTS.md, add a contract only for a real defect."
+            echo "Found disallowed test file(s):"
+            echo "$bad"
+            exit 1
+          fi
+
       - name: Go test (race)
         run: go test -race -count=1 -v ./...
 
