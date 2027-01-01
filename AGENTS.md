@@ -17,7 +17,7 @@ Concise working conventions for coding agents operating in `polyglot-server`.
 
 ## Architecture & Engineering Charter ([docs/architecture.md](docs/architecture.md))
 
-- **Core vs. Extension boundaries (enforced by `internal/architecture_boundary_test.go`):**
+- **Core vs. Extension boundaries:**
   - `internal/*` is minimal frozen Core and must **never** import `ext/*` or `cmd/*`.
   - `internal/protocol` and `internal/db` stay repo-local leaves (zero imports from other `polyglot-server` packages).
   - `internal/auth` depends only on `internal/db`.
@@ -30,6 +30,8 @@ Concise working conventions for coding agents operating in `polyglot-server`.
 - **File size & cohesion guardrail:** Keep every production `.go` file `<= 1,500` LOC (prefer cohesive 200–700 LOC files within the same package before introducing subpackages). When a file grows past ~1,000 LOC, split along domain responsibilities rather than accumulating unrelated handlers in one monolith.
 - **Package `README.md` boundaries:** Every top-level package under `internal/*` and `ext/*` maintains a concise `README.md` stating ownership, coupling boundaries, and a brief file index for multi-file packages.
 - **Entity provenance & concurrency hygiene:** Document non-obvious wire/domain structs, lock ordering invariants (`mu` / `RLock` assumptions on `*Locked` helpers), and timeout/ring-buffer constants with Go doc comments. Avoid wall-clock `time.Sleep` synchronization in tests—prefer injected clocks (`WithClock`), channels, or deterministic synchronization.
+
+- **Testing policy:** Tests exist only for real defects: incident first, contract second. Only `contract/<number>_test.go` files are allowed under `contract/` (no other tracked files there, and no `*_test.go` elsewhere); existing contracts on `main` are immutable; never add tests for coverage or speculative scenarios.
 
 ## Git Workflow & Hooks
 
