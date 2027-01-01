@@ -367,6 +367,36 @@ func TestAllGoldenHubFixturesValidateAndRoundTripAgainstSoTSchema(t *testing.T) 
 	}
 }
 
+// TestHubPayloadStructsCoverEverySchemaProperty guards relays that decode and re-encode a payload:
+// a schema property without a matching struct field would be silently dropped in transit.
+func TestHubPayloadStructsCoverEverySchemaProperty(t *testing.T) {
+	t.Parallel()
+
+	cs := loadPinnedSoTSchema(t)
+	for msgType, newPayload := range payloadRegistry {
+		t.Run(msgType, func(t *testing.T) {
+			ref, ok := cs.payloadByType[canonicalEnvelopeType(msgType)]
+			if !ok {
+				t.Fatalf("no schema payload definition")
+			}
+			def, err := cs.resolve(ref)
+			if err != nil {
+				t.Fatalf("resolve payload definition: %v", err)
+			}
+			fields := make(map[string]struct{})
+			for _, f := range reflect.VisibleFields(reflect.TypeOf(newPayload()).Elem()) {
+				name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+				fields[name] = struct{}{}
+			}
+			for property := range def.Properties {
+				if _, ok := fields[property]; !ok {
+					t.Errorf("schema property %q has no struct field and would be dropped by the Hub", property)
+				}
+			}
+		})
+	}
+}
+
 func TestTranscriptEntriesConformToHubProtocolV1Schema(t *testing.T) {
 	t.Parallel()
 

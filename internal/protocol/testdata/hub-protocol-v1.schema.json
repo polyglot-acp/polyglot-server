@@ -1122,6 +1122,22 @@
       "if": {
         "properties": {
           "type": {
+            "const": "orchestration.wakeup.control"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/OrchestrationWakeupControlRequest"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
             "const": "session.shell"
           }
         }
@@ -1573,6 +1589,7 @@
         "orchestration.send_to_session",
         "orchestration.send_to_session.result",
         "orchestration.child_completed",
+        "orchestration.wakeup.control",
         "engine.lagged"
       ]
     },
@@ -3266,6 +3283,16 @@
         "isChildCompletionNotification": {
           "type": "boolean",
           "default": false
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -3672,6 +3699,16 @@
             "null"
           ],
           "minimum": 1
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -3891,6 +3928,16 @@
             "string",
             "null"
           ]
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -4020,6 +4067,16 @@
             "string",
             "null"
           ]
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -4101,6 +4158,16 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       }
@@ -7050,6 +7117,22 @@
             "boolean",
             "null"
           ]
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -7769,6 +7852,12 @@
         "notifyParentOnComplete": {
           "type": "boolean",
           "default": false
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -7836,6 +7925,92 @@
         "notifyParentOnComplete": {
           "type": "boolean",
           "default": false
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "childTurnIndex": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "childMainlineEpoch": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "OrchestrationWakeupControlAction": {
+      "type": "string",
+      "enum": [
+        "register",
+        "complete_sync",
+        "observe"
+      ]
+    },
+    "OrchestrationWakeupControlRequest": {
+      "description": "Host-local control request synchronizing caller-side First-Wins dispatchId and child-turn watermark state (PLG-44).",
+      "type": "object",
+      "required": [
+        "action",
+        "parentSessionId"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/OrchestrationWakeupControlAction"
+        },
+        "parentSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waitForTurn": {
+          "type": "boolean",
+          "default": false
+        },
+        "completed": {
+          "type": "boolean",
+          "default": false
+        },
+        "childNodeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "childSessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedTurnIndex": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "observedMainlineEpoch": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       }
     },
@@ -7912,6 +8087,26 @@
         },
         "diffCount": {
           "type": "integer",
+          "minimum": 0
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "childTurnIndex": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "childMainlineEpoch": {
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0
         },
         "errorCode": {
@@ -9921,6 +10116,16 @@
         "isChildCompletionNotification": {
           "type": "boolean",
           "default": false
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "description": "Wire-safe queued prompt item for catalog snapshots and deltas. Attachments MUST use PromptAttachmentSummary and MUST NOT carry inline bytesBase64."
@@ -10015,6 +10220,16 @@
             "null"
           ],
           "minimum": 1
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -10156,6 +10371,16 @@
             "string",
             "null"
           ]
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -10271,6 +10496,16 @@
             "string",
             "null"
           ]
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -10370,6 +10605,16 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "turnMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnMeta"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       }
@@ -11469,6 +11714,92 @@
         "entryCount": {
           "type": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "TurnOrigin": {
+      "description": "Origin classification of a prompt turn (ADR 0019).",
+      "type": "string",
+      "enum": [
+        "user",
+        "host"
+      ],
+      "default": "user"
+    },
+    "TurnPresentation": {
+      "description": "Client projection mode for entries belonging to a turn (ADR 0019).",
+      "type": "string",
+      "enum": [
+        "bubble",
+        "pill",
+        "hidden"
+      ]
+    },
+    "HostTurnPillMeta": {
+      "description": "Host-supplied collapsed pill display and rollback metadata (ADR 0019).",
+      "type": "object",
+      "required": [
+        "label"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "undoToken": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "HostTurnMeta": {
+      "description": "Orthogonal, domain-agnostic metadata for host-initiated maintenance turns reusing an existing live session (ADR 0019).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/TurnOrigin"
+        },
+        "presentation": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TurnPresentation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "touchActivityTimestamp": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "hostTurnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pillMeta": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HostTurnPillMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     }

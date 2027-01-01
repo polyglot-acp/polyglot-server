@@ -656,6 +656,9 @@ type SessionPromptPayload struct {
 	SourceNodeID           *string              `json:"sourceNodeId,omitempty"`
 	SourceSessionID        *string              `json:"sourceSessionId,omitempty"`
 	NotifyParentOnComplete *bool                `json:"notifyParentOnComplete,omitempty"`
+	DispatchID             *string              `json:"dispatchId,omitempty"`
+	// TurnMeta is relayed opaquely; only the executing node interprets it (ADR 0019).
+	TurnMeta json.RawMessage `json:"turnMeta,omitempty"`
 }
 
 // PromptQueueControlPayload mirrors PromptQueueControlRequest in acpd-core (`prompt.queue.control`).
@@ -735,6 +738,7 @@ type SessionDispatchPayload struct {
 	Select                 bool                `json:"select,omitempty"`
 	DelegationChain        []string            `json:"delegationChain,omitempty"`
 	NotifyParentOnComplete bool                `json:"notifyParentOnComplete,omitempty"`
+	DispatchID             *string             `json:"dispatchId,omitempty"`
 }
 
 // Canonical terminal statuses for `orchestration.child_completed` (TD-002a).
@@ -758,6 +762,11 @@ type ChildCompletedPayload struct {
 	Summary                string    `json:"summary"`
 	CompletedAt            time.Time `json:"completedAt"`
 	NotifyParentOnComplete bool      `json:"notifyParentOnComplete"`
+	// DispatchID, ChildTurnIndex, and ChildMainlineEpoch let the parent host drop a wakeup it
+	// already consumed. The Hub never interprets them but must relay them intact.
+	DispatchID         *string `json:"dispatchId,omitempty"`
+	ChildTurnIndex     *uint32 `json:"childTurnIndex,omitempty"`
+	ChildMainlineEpoch *uint64 `json:"childMainlineEpoch,omitempty"`
 }
 
 // SessionShellPayload mirrors SessionShellRequest in hub-protocol-v1.schema.json.
