@@ -98,8 +98,12 @@ func ImportSnapshot(ctx context.Context, dst Store, snap CanonicalSnapshot) erro
 		}
 	}
 
-	// 3. Devices (optionally depend on users.id).
+	// 3. Devices (optionally depend on users.id; normalize single-operator empty userId
+	//    to DefaultAdminUserID when importing into multi-user backends).
 	for _, d := range snap.Devices {
+		if d.UserID == "" && dst.Driver() != DriverFile {
+			d.UserID = DefaultAdminUserID
+		}
 		if err := dst.UpsertDevice(ctx, d); err != nil {
 			return fmt.Errorf("import device %q: %w", d.ID, err)
 		}

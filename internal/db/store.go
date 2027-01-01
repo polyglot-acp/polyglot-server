@@ -24,6 +24,10 @@ type Store interface {
 	UpsertDevice(ctx context.Context, rec DeviceRecord) error
 	RevokeDevice(ctx context.Context, id string, revokedAt time.Time) error
 	TouchDeviceLastSeen(ctx context.Context, id string, seenAt time.Time) error
+	SetDevicePeerPublicKey(ctx context.Context, deviceID, peerPublicKey, certFingerprint string) error
+	FindActiveDeviceByPeerPublicKey(ctx context.Context, peerPublicKey string) (DeviceRecord, error)
+	ListTrustedPeerDevices(ctx context.Context, userID string) ([]DeviceRecord, error)
+	GetRevocationEpoch(ctx context.Context) (int64, error)
 
 	// Roles
 	ListRoles(ctx context.Context) ([]RoleRecord, error)

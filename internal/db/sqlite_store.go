@@ -237,7 +237,7 @@ func (s *SQLiteStore) importLegacyDevicesIfEmpty(ctx context.Context, path strin
 
 func (s *SQLiteStore) ListDevices(ctx context.Context) ([]DeviceRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, user_id, name, role, token_hash, created_at, last_seen_at, revoked_at
+		SELECT id, user_id, name, role, token_hash, peer_public_key, peer_cert_fingerprint, created_at, last_seen_at, revoked_at
 		FROM devices
 		ORDER BY id ASC
 	`)
@@ -259,7 +259,7 @@ func (s *SQLiteStore) ListDevices(ctx context.Context) ([]DeviceRecord, error) {
 
 func (s *SQLiteStore) GetDevice(ctx context.Context, id string) (DeviceRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, user_id, name, role, token_hash, created_at, last_seen_at, revoked_at
+		SELECT id, user_id, name, role, token_hash, peer_public_key, peer_cert_fingerprint, created_at, last_seen_at, revoked_at
 		FROM devices
 		WHERE id = ?
 	`, id)
@@ -278,13 +278,15 @@ func (s *SQLiteStore) UpsertDevice(ctx context.Context, rec DeviceRecord) error 
 		rec.CreatedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO devices (id, user_id, name, role, token_hash, created_at, last_seen_at, revoked_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO devices (id, user_id, name, role, token_hash, peer_public_key, peer_cert_fingerprint, created_at, last_seen_at, revoked_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			user_id = excluded.user_id,
 			name = excluded.name,
 			role = excluded.role,
 			token_hash = excluded.token_hash,
+			peer_public_key = excluded.peer_public_key,
+			peer_cert_fingerprint = excluded.peer_cert_fingerprint,
 			last_seen_at = excluded.last_seen_at,
 			revoked_at = excluded.revoked_at
 	`,
@@ -293,6 +295,8 @@ func (s *SQLiteStore) UpsertDevice(ctx context.Context, rec DeviceRecord) error 
 		rec.Name,
 		rec.Role,
 		rec.TokenHash,
+		nullableString(rec.PeerPublicKey),
+		nullableString(rec.PeerCertFingerprint),
 		formatTime(rec.CreatedAt),
 		formatNullableTime(rec.LastSeenAt),
 		formatNullableTime(rec.RevokedAt),
@@ -304,22 +308,172 @@ func (s *SQLiteStore) UpsertDevice(ctx context.Context, rec DeviceRecord) error 
 }
 
 func (s *SQLiteStore) RevokeDevice(ctx context.Context, id string, revokedAt time.Time) error {
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE devices
-		SET revoked_at = COALESCE(revoked_at, ?)
-		WHERE id = ?
-	`, formatTime(revokedAt.UTC()), id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("begin revoke device %q: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingRevoked sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT revoked_at FROM devices WHERE id = ?`, id).Scan(&existingRevoked); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("check device %q revocation: %w", id, err)
+	}
+	if existingRevoked.Valid && strings.TrimSpace(existingRevoked.String) != "" {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE devices
+		SET revoked_at = ?
+		WHERE id = ? AND revoked_at IS NULL
+	`, formatTime(revokedAt.UTC()), id); err != nil {
 		return fmt.Errorf("revoke device %q: %w", id, err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO revocation_state (id, epoch) VALUES (1, 1)
+		ON CONFLICT(id) DO UPDATE SET epoch = epoch + 1
+	`); err != nil {
+		return fmt.Errorf("increment revocation epoch for %q: %w", id, err)
 	}
-	if affected == 0 {
-		return ErrNotFound
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit revoke device %q: %w", id, err)
 	}
 	return nil
+}
+
+func (s *SQLiteStore) SetDevicePeerPublicKey(ctx context.Context, deviceID, peerPublicKey, certFingerprint string) error {
+	cleanID := strings.TrimSpace(deviceID)
+	if cleanID == "" {
+		return ErrNotFound
+	}
+	cleanKey := strings.TrimSpace(peerPublicKey)
+	cleanFP := strings.TrimSpace(certFingerprint)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin set peer public key %q: %w", cleanID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var revokedAt sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT revoked_at FROM devices WHERE id = ?`, cleanID).Scan(&revokedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("lookup device %q: %w", cleanID, err)
+	}
+	if revokedAt.Valid && strings.TrimSpace(revokedAt.String) != "" {
+		return fmt.Errorf("%w: cannot set peer public key on revoked device %q", ErrConflict, cleanID)
+	}
+
+	if cleanKey != "" {
+		var ownerID string
+		err := tx.QueryRowContext(ctx, `
+			SELECT id
+			FROM devices
+			WHERE peer_public_key = ? AND revoked_at IS NULL AND id != ?
+			LIMIT 1
+		`, cleanKey, cleanID).Scan(&ownerID)
+		if err == nil {
+			return fmt.Errorf("%w: peer public key is already registered to another active device", ErrConflict)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check peer public key conflict: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE devices
+		SET peer_public_key = ?, peer_cert_fingerprint = ?
+		WHERE id = ? AND revoked_at IS NULL
+	`, nullableString(cleanKey), nullableString(cleanFP), cleanID); err != nil {
+		return classifySQLiteError("set device peer public key", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit set peer public key %q: %w", cleanID, err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) FindActiveDeviceByPeerPublicKey(ctx context.Context, peerPublicKey string) (DeviceRecord, error) {
+	cleanKey := strings.TrimSpace(peerPublicKey)
+	if cleanKey == "" {
+		return DeviceRecord{}, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT d.id, d.user_id, d.name, d.role, d.token_hash, d.peer_public_key, d.peer_cert_fingerprint, d.created_at, d.last_seen_at, d.revoked_at
+		FROM devices d
+		LEFT JOIN users u ON d.user_id = u.id
+		WHERE d.peer_public_key = ?
+		  AND d.revoked_at IS NULL
+		  AND (d.user_id IS NULL OR (u.id IS NOT NULL AND u.disabled_at IS NULL))
+		LIMIT 1
+	`, cleanKey)
+	rec, err := scanDevice(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeviceRecord{}, ErrNotFound
+	}
+	return rec, err
+}
+
+func (s *SQLiteStore) ListTrustedPeerDevices(ctx context.Context, userID string) ([]DeviceRecord, error) {
+	cleanUserID := strings.TrimSpace(userID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if cleanUserID == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT d.id, d.user_id, d.name, d.role, d.token_hash, d.peer_public_key, d.peer_cert_fingerprint, d.created_at, d.last_seen_at, d.revoked_at
+			FROM devices d
+			WHERE d.user_id IS NULL
+			  AND d.revoked_at IS NULL
+			  AND d.peer_public_key IS NOT NULL
+			  AND d.peer_public_key != ''
+			ORDER BY d.id ASC
+		`)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT d.id, d.user_id, d.name, d.role, d.token_hash, d.peer_public_key, d.peer_cert_fingerprint, d.created_at, d.last_seen_at, d.revoked_at
+			FROM devices d
+			JOIN users u ON d.user_id = u.id
+			WHERE d.user_id = ?
+			  AND d.revoked_at IS NULL
+			  AND u.disabled_at IS NULL
+			  AND d.peer_public_key IS NOT NULL
+			  AND d.peer_public_key != ''
+			ORDER BY d.id ASC
+		`, cleanUserID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list trusted peer devices: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]DeviceRecord, 0)
+	for rows.Next() {
+		rec, err := scanDevice(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetRevocationEpoch(ctx context.Context) (int64, error) {
+	var epoch int64
+	err := s.db.QueryRowContext(ctx, `SELECT epoch FROM revocation_state WHERE id = 1`).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get revocation epoch: %w", err)
+	}
+	return epoch, nil
 }
 
 func (s *SQLiteStore) TouchDeviceLastSeen(ctx context.Context, id string, seenAt time.Time) error {
@@ -544,7 +698,25 @@ func (s *SQLiteStore) UpsertUser(ctx context.Context, rec UserRecord) error {
 	if rec.UpdatedAt.IsZero() {
 		rec.UpdatedAt = now
 	}
-	_, err := s.db.ExecContext(ctx, `
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin upsert user %q: %w", rec.ID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	bumpRevocation := false
+	if rec.DisabledAt != nil {
+		var prevDisabled sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT disabled_at FROM users WHERE id = ?`, rec.ID).Scan(&prevDisabled)
+		if err == nil && (!prevDisabled.Valid || strings.TrimSpace(prevDisabled.String) == "") {
+			bumpRevocation = true
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check user %q disabled state: %w", rec.ID, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO users (id, username, display_name, role_id, disabled_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -561,9 +733,21 @@ func (s *SQLiteStore) UpsertUser(ctx context.Context, rec UserRecord) error {
 		formatNullableTime(rec.DisabledAt),
 		formatTime(rec.CreatedAt),
 		formatTime(rec.UpdatedAt),
-	)
-	if err != nil {
+	); err != nil {
 		return classifySQLiteError("upsert user", err)
+	}
+
+	if bumpRevocation {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO revocation_state (id, epoch) VALUES (1, 1)
+			ON CONFLICT(id) DO UPDATE SET epoch = epoch + 1
+		`); err != nil {
+			return fmt.Errorf("increment revocation epoch for disabled user %q: %w", rec.ID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit upsert user %q: %w", rec.ID, err)
 	}
 	return nil
 }
@@ -784,16 +968,20 @@ type rowScanner interface {
 
 func scanDevice(row rowScanner) (DeviceRecord, error) {
 	var (
-		rec        DeviceRecord
-		userID     sql.NullString
-		createdStr string
-		lastSeen   sql.NullString
-		revoked    sql.NullString
+		rec             DeviceRecord
+		userID          sql.NullString
+		peerPublicKey   sql.NullString
+		certFingerprint sql.NullString
+		createdStr      string
+		lastSeen        sql.NullString
+		revoked         sql.NullString
 	)
-	if err := row.Scan(&rec.ID, &userID, &rec.Name, &rec.Role, &rec.TokenHash, &createdStr, &lastSeen, &revoked); err != nil {
+	if err := row.Scan(&rec.ID, &userID, &rec.Name, &rec.Role, &rec.TokenHash, &peerPublicKey, &certFingerprint, &createdStr, &lastSeen, &revoked); err != nil {
 		return DeviceRecord{}, err
 	}
 	rec.UserID = userID.String
+	rec.PeerPublicKey = peerPublicKey.String
+	rec.PeerCertFingerprint = certFingerprint.String
 	var err error
 	if rec.CreatedAt, err = parseTime(createdStr); err != nil {
 		return DeviceRecord{}, err

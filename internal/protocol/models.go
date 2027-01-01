@@ -451,6 +451,13 @@ type AgentDescriptor struct {
 	ModelConfigOptions               map[string][]json.RawMessage `json:"modelConfigOptions,omitempty"`
 }
 
+// DirectHints advertises optional LAN/P2P direct-transport coordinates for a Node.
+type DirectHints struct {
+	LanAddrs        []string `json:"lanAddrs,omitempty"`
+	IrohEndpointID  string   `json:"irohEndpointId,omitempty"`
+	CertFingerprint string   `json:"certFingerprint,omitempty"`
+}
+
 // NodeInfo is the live presence snapshot exposed by GET /v1/nodes.
 type NodeInfo struct {
 	NodeID               string            `json:"nodeId"`
@@ -463,6 +470,8 @@ type NodeInfo struct {
 	AppVersion           string            `json:"appVersion,omitempty"`
 	Capabilities         *NodeCapabilities `json:"capabilities,omitempty"`
 	Agents               []AgentDescriptor `json:"agents,omitempty"`
+	PeerPublicKey        string            `json:"peerPublicKey,omitempty"`
+	DirectHints          *DirectHints      `json:"directHints,omitempty"`
 	Online               bool              `json:"online"`
 	Status               string            `json:"status"` // "online" | "degraded" | "draining"
 	ConnectedAt          time.Time         `json:"connectedAt"`

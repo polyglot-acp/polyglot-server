@@ -553,6 +553,35 @@ func TestProtocolPayloadContractsAndWireEdgeCases(t *testing.T) {
 		{"SessionBranchBroadcastRequest", SessionBranchBroadcastPayload{
 			SessionID: "sess-v2", Prompt: "Compare 10 slots.", Targets: tenTargets,
 		}},
+		{"NodeRegister", NodeRegisterPayload{
+			NodeID: "node-1", Name: "Desktop", Kind: "desktop", Platform: "windows",
+			AppVersion: "0.5.0", ProtocolVersion: ProtocolVersion,
+			PeerPublicKey: strings.Repeat("a1", 32),
+			DirectHints: &DirectHints{
+				LanAddrs:        []string{"192.0.2.10:8443"},
+				IrohEndpointID:  strings.Repeat("a1", 32),
+				CertFingerprint: "sha256:example0001",
+			},
+		}},
+		{"NodeInventory", NodeInventoryPayload{
+			NodeID: "node-1", Projects: []ProjectSummary{}, Sessions: []SessionSummary{},
+			PeerPublicKey: strings.Repeat("a1", 32),
+			DirectHints: &DirectHints{
+				LanAddrs:        []string{"192.0.2.10:8443"},
+				IrohEndpointID:  strings.Repeat("a1", 32),
+				CertFingerprint: "sha256:example0001",
+			},
+		}},
+		{"NodePresenceEntry", NodePresenceEntry{
+			NodeID: "node-1", Name: "Desktop", Kind: "desktop", Platform: "windows",
+			Online: true, LastSeenAt: now,
+			PeerPublicKey: strings.Repeat("a1", 32),
+			DirectHints: &DirectHints{
+				LanAddrs:        []string{"192.0.2.10:8443"},
+				IrohEndpointID:  strings.Repeat("a1", 32),
+				CertFingerprint: "sha256:example0001",
+			},
+		}},
 	}
 
 	for _, tc := range checks {

@@ -28,13 +28,19 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 	name := firstNonEmpty(payload.Name, peer.device.Name)
 	kind := firstNonEmpty(payload.Kind, "desktop")
 	now := h.now().UTC()
+	authPubKey := h.authoritativePeerPublicKey(peer)
+	directHints := sanitizeDirectHints(payload.DirectHints, authPubKey)
 
 	sessions := stampSessionNodeID(nodeID, payload.Sessions)
 	projects := nonNilSlice(payload.Projects)
 
+	type registerDelivery struct {
+		target    *Peer
+		presence  protocol.Envelope
+		inventory *protocol.Envelope
+	}
 	var replacedPeer *Peer
-	var broadcastTargets []*Peer
-	var presenceEnv protocol.Envelope
+	var deliveries []registerDelivery
 	var resubscribeSessions []string
 	var suppressedSubscribers []*Peer
 	recoveredStable := false
@@ -67,6 +73,8 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 		AppVersion:           payload.AppVersion,
 		Capabilities:         payload.Capabilities,
 		Agents:               cloneSlice(payload.Agents),
+		PeerPublicKey:        authPubKey,
+		DirectHints:          directHints,
 		Online:               true,
 		Status:               "online",
 		ConnectedAt:          now,
@@ -128,12 +136,43 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 		}
 	}
 
-	presenceEnv = h.buildPresenceEnvelopeLocked()
-	inventoryEnv, hasInventory := h.buildInventoryEnvelopeLocked(registeredEntry)
+	presenceByTenant := make(map[string]protocol.Envelope)
+	sameTenantInv, hasSameInv := h.buildInventoryEnvelopeForDeviceLocked(registeredEntry, peer.device)
+	var redactedInv protocol.Envelope
+	hasRedactedInv := false
+	builtRedactedInv := false
+
 	for _, other := range h.peers {
-		if other != peer {
-			broadcastTargets = append(broadcastTargets, other)
+		if other == peer {
+			continue
 		}
+		tenantKey := strings.TrimSpace(other.device.UserID)
+		pEnv, cached := presenceByTenant[tenantKey]
+		if !cached {
+			pEnv = h.buildPresenceEnvelopeForDeviceLocked(other.device)
+			presenceByTenant[tenantKey] = pEnv
+		}
+		var invPtr *protocol.Envelope
+		if samePeerTenant(peer.device, other.device) {
+			if hasSameInv {
+				invCopy := sameTenantInv
+				invPtr = &invCopy
+			}
+		} else {
+			if !builtRedactedInv {
+				redactedInv, hasRedactedInv = h.buildInventoryEnvelopeForDeviceLocked(registeredEntry, other.device)
+				builtRedactedInv = true
+			}
+			if hasRedactedInv {
+				invCopy := redactedInv
+				invPtr = &invCopy
+			}
+		}
+		deliveries = append(deliveries, registerDelivery{
+			target:    other,
+			presence:  pEnv,
+			inventory: invPtr,
+		})
 	}
 	h.mu.Unlock()
 
@@ -179,10 +218,10 @@ func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
 			peer.SendPriority(resubEnv)
 		}
 	}
-	for _, target := range broadcastTargets {
-		target.SendDelta(presenceEnv)
-		if hasInventory {
-			target.SendDelta(inventoryEnv)
+	for _, d := range deliveries {
+		d.target.SendDelta(d.presence)
+		if d.inventory != nil {
+			d.target.SendDelta(*d.inventory)
 		}
 	}
 	h.notifyStats()
@@ -250,8 +289,11 @@ func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
 	sessions := stampSessionNodeID(nodeID, payload.Sessions)
 	projects := nonNilSlice(payload.Projects)
 	now := h.now().UTC()
+	authPubKey := h.authoritativePeerPublicKey(peer)
 
-	var fanoutTargets []*Peer
+	var sameTenantTargets []*Peer
+	var otherTenantTargets []*Peer
+	var effectiveHints *protocol.DirectHints
 
 	h.mu.Lock()
 	entry, ok := h.nodes[nodeID]
@@ -265,6 +307,13 @@ func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
 	if payload.Agents != nil {
 		entry.info.Agents = cloneSlice(payload.Agents)
 	}
+	entry.info.PeerPublicKey = authPubKey
+	if payload.DirectHints != nil {
+		entry.info.DirectHints = sanitizeDirectHints(payload.DirectHints, authPubKey)
+	} else {
+		entry.info.DirectHints = sanitizeDirectHints(entry.info.DirectHints, authPubKey)
+	}
+	effectiveHints = cloneDirectHints(entry.info.DirectHints)
 	entry.info.ActiveWorkspacePath = payload.ActiveWorkspacePath
 	entry.info.ActiveSessionID = payload.ActiveSessionID
 	totalCount := len(sessions)
@@ -278,8 +327,13 @@ func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
 	entry.info.LastSeenAt = now
 
 	for _, other := range h.peers {
-		if other != peer {
-			fanoutTargets = append(fanoutTargets, other)
+		if other == peer {
+			continue
+		}
+		if samePeerTenant(peer.device, other.device) {
+			sameTenantTargets = append(sameTenantTargets, other)
+		} else {
+			otherTenantTargets = append(otherTenantTargets, other)
 		}
 	}
 	h.mu.Unlock()
@@ -287,14 +341,28 @@ func (h *Hub) handleNodeInventory(peer *Peer, env protocol.Envelope) {
 	payload.NodeID = nodeID
 	payload.Projects = projects
 	payload.Sessions = sessions
-	out, err := protocol.NewEnvelope(protocol.TypeNodeInventory, payload)
-	if err != nil {
-		return
-	}
-	out.NodeID = nodeID
 
-	for _, target := range fanoutTargets {
-		target.SendDelta(out)
+	if len(sameTenantTargets) > 0 {
+		samePayload := payload
+		samePayload.PeerPublicKey = authPubKey
+		samePayload.DirectHints = effectiveHints
+		if out, err := protocol.NewEnvelope(protocol.TypeNodeInventory, samePayload); err == nil {
+			out.NodeID = nodeID
+			for _, target := range sameTenantTargets {
+				target.SendDelta(out)
+			}
+		}
+	}
+	if len(otherTenantTargets) > 0 {
+		redactedPayload := payload
+		redactedPayload.PeerPublicKey = ""
+		redactedPayload.DirectHints = nil
+		if out, err := protocol.NewEnvelope(protocol.TypeNodeInventory, redactedPayload); err == nil {
+			out.NodeID = nodeID
+			for _, target := range otherTenantTargets {
+				target.SendDelta(out)
+			}
+		}
 	}
 }
 
@@ -350,14 +418,22 @@ func (h *Hub) countNodeApprovalsLocked(nodeID string) int {
 	return n
 }
 
-func (h *Hub) buildPresenceEnvelopeLocked() protocol.Envelope {
+func (h *Hub) buildPresenceEnvelopeForDeviceLocked(viewer auth.DeviceRecord) protocol.Envelope {
 	entries := make([]protocol.NodePresenceEntry, 0, len(h.nodes))
 	for _, e := range h.nodes {
+		var pubKey string
+		var hints *protocol.DirectHints
+		if e.peer != nil && samePeerTenant(viewer, e.peer.device) {
+			pubKey = e.info.PeerPublicKey
+			hints = cloneDirectHints(e.info.DirectHints)
+		}
 		entries = append(entries, protocol.NodePresenceEntry{
 			NodeID:               e.info.NodeID,
 			Name:                 e.info.Name,
 			Kind:                 e.info.Kind,
 			Platform:             e.info.Platform,
+			PeerPublicKey:        pubKey,
+			DirectHints:          hints,
 			Online:               e.info.Online,
 			LastSeenAt:           e.info.LastSeenAt,
 			ActiveSessionCount:   e.info.ActiveSessionCount,
@@ -374,7 +450,7 @@ func (h *Hub) buildPresenceEnvelopeLocked() protocol.Envelope {
 	return env
 }
 
-func (h *Hub) buildInventoryEnvelopeLocked(entry *nodeEntry) (protocol.Envelope, bool) {
+func (h *Hub) buildInventoryEnvelopeForDeviceLocked(entry *nodeEntry, viewer auth.DeviceRecord) (protocol.Envelope, bool) {
 	if entry == nil {
 		return protocol.Envelope{}, false
 	}
@@ -385,6 +461,12 @@ func (h *Hub) buildInventoryEnvelopeLocked(entry *nodeEntry) (protocol.Envelope,
 	if totalCount < len(entry.info.Sessions) {
 		totalCount = len(entry.info.Sessions)
 	}
+	var pubKey string
+	var hints *protocol.DirectHints
+	if entry.peer != nil && samePeerTenant(viewer, entry.peer.device) {
+		pubKey = entry.info.PeerPublicKey
+		hints = cloneDirectHints(entry.info.DirectHints)
+	}
 	payload := protocol.NodeInventoryPayload{
 		NodeID:              entry.info.NodeID,
 		ActiveWorkspacePath: entry.info.ActiveWorkspacePath,
@@ -394,6 +476,8 @@ func (h *Hub) buildInventoryEnvelopeLocked(entry *nodeEntry) (protocol.Envelope,
 		TotalSessionCount:   &totalCount,
 		HasMoreSessions:     entry.info.HasMoreSessions,
 		Agents:              cloneSlice(entry.info.Agents),
+		PeerPublicKey:       pubKey,
+		DirectHints:         hints,
 	}
 	env, err := protocol.NewEnvelope(protocol.TypeNodeInventory, payload)
 	if err != nil {
@@ -401,6 +485,68 @@ func (h *Hub) buildInventoryEnvelopeLocked(entry *nodeEntry) (protocol.Envelope,
 	}
 	env.NodeID = entry.info.NodeID
 	return env, true
+}
+
+// samePeerTenant enforces fail-closed UserID tenant visibility for peerPublicKey
+// and directHints metadata across GET /v1/nodes, node.presence, and node.inventory.
+func samePeerTenant(a, b auth.DeviceRecord) bool {
+	return strings.TrimSpace(a.UserID) == strings.TrimSpace(b.UserID)
+}
+
+func (h *Hub) authoritativePeerPublicKey(peer *Peer) string {
+	if peer == nil {
+		return ""
+	}
+	if h.deviceLookup != nil {
+		if dev, ok := h.deviceLookup(peer.device.ID); ok {
+			return strings.TrimSpace(dev.PeerPublicKey)
+		}
+	}
+	return strings.TrimSpace(peer.device.PeerPublicKey)
+}
+
+func cloneDirectHints(in *protocol.DirectHints) *protocol.DirectHints {
+	if in == nil {
+		return nil
+	}
+	out := &protocol.DirectHints{
+		IrohEndpointID:  in.IrohEndpointID,
+		CertFingerprint: in.CertFingerprint,
+	}
+	if len(in.LanAddrs) > 0 {
+		out.LanAddrs = cloneSlice(in.LanAddrs)
+	}
+	return out
+}
+
+func sanitizeDirectHints(in *protocol.DirectHints, authPubKey string) *protocol.DirectHints {
+	if in == nil {
+		return nil
+	}
+	out := &protocol.DirectHints{
+		IrohEndpointID:  strings.TrimSpace(in.IrohEndpointID),
+		CertFingerprint: strings.TrimSpace(in.CertFingerprint),
+	}
+	if len(in.LanAddrs) > 0 {
+		addrs := make([]string, 0, len(in.LanAddrs))
+		for _, a := range in.LanAddrs {
+			if trimmed := strings.TrimSpace(a); trimmed != "" {
+				addrs = append(addrs, trimmed)
+			}
+		}
+		if len(addrs) > 0 {
+			out.LanAddrs = addrs
+		}
+	}
+	if out.IrohEndpointID != "" {
+		// Pin advertised irohEndpointId strictly to the device's DB-authoritative Ed25519
+		// key (clearing to "" when unkeyed) so no peer can bypass PoP or spoof another ID.
+		out.IrohEndpointID = authPubKey
+	}
+	if len(out.LanAddrs) == 0 && out.IrohEndpointID == "" && out.CertFingerprint == "" {
+		return nil
+	}
+	return out
 }
 
 func stampSessionNodeID(nodeID string, in []protocol.SessionSummary) []protocol.SessionSummary {

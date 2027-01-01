@@ -133,8 +133,15 @@ type AdminHandler struct {
 	authStore       *Store
 	db              db.Store
 	vaultConfigured func() bool
+	onPeerKeyUpdate func(deviceID, peerPublicKey string)
 	presets         db.PresetConfig
 	now             func() time.Time
+}
+
+// SetOnPeerKeyUpdated registers an optional callback invoked after a device
+// successfully registers or rotates its Ed25519 peer public key (outside store locks).
+func (h *AdminHandler) SetOnPeerKeyUpdated(fn func(deviceID, peerPublicKey string)) {
+	h.onPeerKeyUpdate = fn
 }
 
 // NewAdminHandler constructs a Core identity/RBAC AdminHandler.
@@ -193,6 +200,8 @@ func (h *AdminHandler) RegisterRoutes(mux interface {
 	mux.Handle("POST /v1/admin/users/{id}/pairing-codes", protect(h.handleMintUserPairingCode))
 
 	// Devices
+	mux.Handle("PUT /v1/devices/me/peer-key", protect(h.handleUpdateMyPeerKey))
+	mux.Handle("GET /v1/devices/trusted-peers", protect(h.handleListTrustedPeers))
 	mux.Handle("GET /v1/admin/devices", protect(h.handleListDevices))
 	mux.Handle("POST /v1/admin/devices/{id}/revoke", protect(h.handleRevokeDevice))
 }

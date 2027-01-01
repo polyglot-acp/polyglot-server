@@ -141,6 +141,11 @@ components:
         role:
           type: string
           enum: [dual, node, client]
+        peerPublicKey:
+          type: string
+          description: 64-character lowercase hex Ed25519 peer public key
+        peerCertFingerprint:
+          type: string
         createdAt:
           type: string
           format: date-time
@@ -230,11 +235,24 @@ paths:
                   type: string
                   enum: [dual, node, client]
                   default: dual
+                peerPublicKey:
+                  type: string
+                  description: Optional 64-char lowercase hex Ed25519 peer public key
+                peerKeyProof:
+                  type: string
+                  description: Ed25519 PoP signature over "polyglot-pair-key-v1:<pairingCode>:<peerPublicKey>"
+                certFingerprint:
+                  type: string
+                  description: Optional TLS certificate fingerprint bound to this device
       responses:
         "201":
           description: Paired successfully; raw token is returned once
+        "400":
+          description: Invalid role, peerPublicKey, or peerKeyProof
         "401":
           description: Invalid or expired pairing code
+        "409":
+          description: Peer public key is already registered to another active device
         "429":
           description: Too many pairing attempts from this IP
 
@@ -490,6 +508,46 @@ paths:
       responses:
         "200":
           description: Caller identity and runtime capabilities
+
+  /v1/devices/me/peer-key:
+    put:
+      tags: [Pairing & Hub]
+      summary: Register or rotate the authenticated device's Ed25519 peer public key with PoP verification
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [peerPublicKey, peerKeyProof]
+              properties:
+                peerPublicKey:
+                  type: string
+                  description: 64-char lowercase hex Ed25519 public key
+                peerKeyProof:
+                  type: string
+                  description: Ed25519 PoP signature over "polyglot-peer-key-v1:<deviceId>:<peerPublicKey>"
+                certFingerprint:
+                  type: string
+      responses:
+        "200":
+          description: Device peer public key updated
+        "400":
+          description: Invalid peerPublicKey, certFingerprint, or Ed25519 PoP signature
+        "409":
+          description: Peer public key is already registered to another active device
+
+  /v1/devices/trusted-peers:
+    get:
+      tags: [Pairing & Hub]
+      summary: List active peer devices with registered Ed25519 public keys within the caller's tenant along with the monotonic revocationEpoch
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Tenant-scoped trusted peers and revocationEpoch
 
   /v1/admin/presets:
     get:

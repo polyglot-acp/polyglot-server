@@ -50,24 +50,28 @@ func paginateSlice[T any](items []T, limit, offset int) (page []T, total int, ha
 
 // DeviceView omits TokenHash so secret hashes are never serialized in REST APIs.
 type DeviceView struct {
-	ID         string     `json:"id"`
-	UserID     string     `json:"userId,omitempty"`
-	Name       string     `json:"name"`
-	Role       string     `json:"role"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	LastSeenAt *time.Time `json:"lastSeenAt,omitempty"`
-	RevokedAt  *time.Time `json:"revokedAt,omitempty"`
+	ID                  string     `json:"id"`
+	UserID              string     `json:"userId,omitempty"`
+	Name                string     `json:"name"`
+	Role                string     `json:"role"`
+	PeerPublicKey       string     `json:"peerPublicKey,omitempty"`
+	PeerCertFingerprint string     `json:"peerCertFingerprint,omitempty"`
+	CreatedAt           time.Time  `json:"createdAt"`
+	LastSeenAt          *time.Time `json:"lastSeenAt,omitempty"`
+	RevokedAt           *time.Time `json:"revokedAt,omitempty"`
 }
 
 func toDeviceView(d db.DeviceRecord) DeviceView {
 	return DeviceView{
-		ID:         d.ID,
-		UserID:     d.UserID,
-		Name:       d.Name,
-		Role:       d.Role,
-		CreatedAt:  d.CreatedAt,
-		LastSeenAt: d.LastSeenAt,
-		RevokedAt:  d.RevokedAt,
+		ID:                  d.ID,
+		UserID:              d.UserID,
+		Name:                d.Name,
+		Role:                d.Role,
+		PeerPublicKey:       d.PeerPublicKey,
+		PeerCertFingerprint: d.PeerCertFingerprint,
+		CreatedAt:           d.CreatedAt,
+		LastSeenAt:          d.LastSeenAt,
+		RevokedAt:           d.RevokedAt,
 	}
 }
 
