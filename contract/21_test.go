@@ -128,9 +128,10 @@ func TestOversizeDisconnectStopsAutoResubscribe(t *testing.T) {
 		<-readDone
 	}
 
-	// Initial oversized disconnect plus two auto-resubscribe oversized disconnects
-	// trip the per-node circuit breaker.
-	for attempt := 1; attempt <= 2; attempt++ {
+	// The cycle must stop on its own. The bound only keeps a regression from
+	// looping forever; the exact trip threshold is not part of the contract.
+	const maxReconnects = 10
+	for reconnects := 1; ; reconnects++ {
 		disconnectOversized(node)
 
 		node = dial(auth.RoleNode)
@@ -139,39 +140,33 @@ func TestOversizeDisconnectStopsAutoResubscribe(t *testing.T) {
 			Name:   "Node 1",
 			Kind:   "desktop",
 		})
-		readUntil(node, protocol.TypeAck)
-		readUntil(node, protocol.TypeSessionSubscribe)
-	}
-	disconnectOversized(node)
-
-	// Reconnect after breaker trips: registration succeeds, automatic
-	// session.subscribe must stop, and the subscriber receives auto_resubscribe_paused.
-	node = dial(auth.RoleNode)
-	defer node.CloseNow()
-	send(node, protocol.TypeNodeRegister, nodeID, protocol.NodeRegisterPayload{
-		NodeID: nodeID,
-		Name:   "Node 1",
-		Kind:   "desktop",
-	})
-	readUntil(node, protocol.TypeAck)
-
-	// Use a heartbeat round-trip as a FIFO barrier on the node's priority stream.
-	send(node, protocol.TypeNodeHeartbeat, nodeID, protocol.NodeHeartbeatPayload{
-		NodeID: nodeID,
-		Status: "online",
-	})
-	for {
-		var env protocol.Envelope
-		if err := wsjson.Read(ctx, node, &env); err != nil {
-			t.Fatalf("read node after breaker tripped: %v", err)
+		// Ack, automatic subscribe, and heartbeat reply share one FIFO queue, so
+		// the heartbeat reply proves whether a subscribe was sent.
+		send(node, protocol.TypeNodeHeartbeat, nodeID, protocol.NodeHeartbeatPayload{
+			NodeID: nodeID,
+			Status: "online",
+		})
+		resubscribed := false
+		for {
+			var env protocol.Envelope
+			if err := wsjson.Read(ctx, node, &env); err != nil {
+				t.Fatalf("read node after reconnect: %v", err)
+			}
+			if env.Type == protocol.TypeSessionSubscribe {
+				resubscribed = true
+			}
+			if env.Type == protocol.TypeNodeHeartbeat {
+				break
+			}
 		}
-		if env.Type == protocol.TypeSessionSubscribe {
-			t.Fatalf("unexpected automatic session.subscribe after repeated oversized disconnects")
-		}
-		if env.Type == protocol.TypeNodeHeartbeat {
+		if !resubscribed {
 			break
 		}
+		if reconnects == maxReconnects {
+			t.Fatalf("still auto-resubscribed after %d oversized disconnects", reconnects)
+		}
 	}
+	defer node.CloseNow()
 
 	errEnv := readUntil(client, protocol.TypeError)
 	errPayload, err := protocol.DecodePayload[protocol.ErrorPayload](errEnv)

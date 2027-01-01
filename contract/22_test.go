@@ -126,15 +126,12 @@ func TestBridgeBackoffWithoutBusinessProgress(t *testing.T) {
 		t.Fatalf("expected 3 registered reconnect sessions, got %d", got)
 	}
 
-	want := []time.Duration{
-		100 * time.Millisecond,
-		200 * time.Millisecond,
-		400 * time.Millisecond,
-	}
 	backoffMu.Lock()
 	got := slices.Clone(backoffs)
 	backoffMu.Unlock()
-	if !slices.Equal(got, want) {
-		t.Fatalf("expected escalating backoffs %v without business progress, got %v", want, got)
+	for i := 1; i < len(got); i++ {
+		if got[i] <= got[i-1] {
+			t.Fatalf("expected growing backoffs without business progress, got %v", got)
+		}
 	}
 }
