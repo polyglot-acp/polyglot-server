@@ -97,8 +97,10 @@ func startBoundWorkerProber(
 // but the worker proves liveness by answering a tracked probe or sending inventory/heartbeat.
 func (h *Hub) registerProvisionalBoundNode(peer *Peer, boundNodeID string) {
 	now := h.now().UTC()
-	var broadcastTargets []*Peer
-	var presenceEnv protocol.Envelope
+	var deliveries []struct {
+		target *Peer
+		env    protocol.Envelope
+	}
 
 	h.mu.Lock()
 	var replacedPeer *Peer
@@ -127,11 +129,19 @@ func (h *Hub) registerProvisionalBoundNode(peer *Peer, boundNodeID string) {
 		info: info,
 	}
 	peer.setNodeID(boundNodeID)
-	presenceEnv = h.buildPresenceEnvelopeLocked()
-	broadcastTargets = make([]*Peer, 0, len(h.peers))
+	presenceByTenant := make(map[string]protocol.Envelope)
 	for _, p := range h.peers {
 		if p != peer && p.BoundNodeID() == "" {
-			broadcastTargets = append(broadcastTargets, p)
+			tenantKey := strings.TrimSpace(p.device.UserID)
+			pEnv, cached := presenceByTenant[tenantKey]
+			if !cached {
+				pEnv = h.buildPresenceEnvelopeForDeviceLocked(p.device)
+				presenceByTenant[tenantKey] = pEnv
+			}
+			deliveries = append(deliveries, struct {
+				target *Peer
+				env    protocol.Envelope
+			}{target: p, env: pEnv})
 		}
 	}
 	h.mu.Unlock()
@@ -142,8 +152,8 @@ func (h *Hub) registerProvisionalBoundNode(peer *Peer, boundNodeID string) {
 
 	h.notifyStats()
 	h.logger.Info("hub bound worker provisionally registered after liveness reply", "peerId", peer.id, "nodeId", boundNodeID)
-	for _, target := range broadcastTargets {
-		target.SendDelta(presenceEnv)
+	for _, d := range deliveries {
+		d.target.SendDelta(d.env)
 	}
 }
 

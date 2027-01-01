@@ -9,6 +9,8 @@ Identity, device pairing, Bearer authentication, single-use WebSocket tickets, I
 - **Middleware & Caller Resolution:** `RequireBearer`, `RequireBearerOrWorker`, proxy-aware `/v1/pair` token-bucket `IPRateLimiter`, and exported `ResolveCaller(ctx, store)` + `CanManageUser(...)` helpers shared by Core and `ext/*` handlers.
 - **Core Identity & Frozen RBAC API (`AdminHandler`):**
   - `GET /v1/me`
+  - `PUT /v1/devices/me/peer-key` and `GET /v1/devices/trusted-peers` (`peer_key.go`: Ed25519 PoP verification, key registration/rotation, and tenant-scoped trusted peers + `revocationEpoch`)
+  - `POST /internal/iroh-access` (`iroh_access.go`: `NewIrohAccessHandler`, optional `POLYGLOT_IROH_ACCESS_TOKEN` webhook gate matching upstream `iroh-relay` 1.x `[access.http]`)
   - `GET /v1/admin/presets`
   - `GET/POST/PUT/DELETE /v1/admin/roles*`
   - `GET/POST/PATCH /v1/admin/users*` and `POST /v1/admin/users/{id}/invitations`

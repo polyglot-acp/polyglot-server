@@ -1989,6 +1989,31 @@
         }
       }
     },
+    "DirectHints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lanAddrs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "irohEndpointId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "certFingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "NodeRegister": {
       "type": "object",
       "required": [
@@ -2039,6 +2064,22 @@
           "items": {
             "$ref": "#/$defs/AgentDescriptor"
           }
+        },
+        "peerPublicKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "directHints": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DirectHints"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -2084,6 +2125,22 @@
           "items": {
             "$ref": "#/$defs/AgentDescriptor"
           }
+        },
+        "peerPublicKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "directHints": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DirectHints"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -2178,6 +2235,22 @@
         "pendingApprovalCount": {
           "type": "integer",
           "minimum": 0
+        },
+        "peerPublicKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "directHints": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DirectHints"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },

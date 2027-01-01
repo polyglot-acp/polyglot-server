@@ -170,6 +170,13 @@ func (s *Store) GeneratePairingCodeForUser(ttl time.Duration, label, userID stri
 // RedeemPairingCode exchanges a valid, unconsumed pairing code for a persisted DeviceRecord
 // and its newly minted Bearer token. The plaintext token is returned only once.
 func (s *Store) RedeemPairingCode(code, deviceName, role string) (DeviceRecord, string, error) {
+	return s.RedeemPairingCodeWithPeerKey(code, deviceName, role, PeerKeyRegistration{})
+}
+
+// RedeemPairingCodeWithPeerKey exchanges a valid, unconsumed pairing code for a persisted
+// DeviceRecord (optionally binding an Ed25519 peer public key verified via PoP) and its
+// newly minted Bearer token. Invalid PoP or conflicting keys fail before consuming the code.
+func (s *Store) RedeemPairingCodeWithPeerKey(code, deviceName, role string, peerKey PeerKeyRegistration) (DeviceRecord, string, error) {
 	normalized := normalizePairingCode(code)
 	if normalized == "" {
 		return DeviceRecord{}, "", ErrInvalidPairingCode
@@ -181,6 +188,21 @@ func (s *Store) RedeemPairingCode(code, deviceName, role string) (DeviceRecord, 
 	cleanName := strings.TrimSpace(deviceName)
 	if cleanName == "" {
 		cleanName = "Polyglot Device"
+	}
+
+	var cleanPeerKey, cleanCertFP string
+	if peerKey.PeerPublicKey != "" || peerKey.PeerKeyProof != "" || strings.TrimSpace(peerKey.CertFingerprint) != "" {
+		if peerKey.PeerPublicKey == "" {
+			return DeviceRecord{}, "", ErrInvalidPeerPublicKey
+		}
+		if err := VerifyPairKeyProof(peerKey.PeerPublicKey, code, peerKey.PeerKeyProof); err != nil {
+			return DeviceRecord{}, "", err
+		}
+		cleanCertFP, err = ValidateCertFingerprint(peerKey.CertFingerprint)
+		if err != nil {
+			return DeviceRecord{}, "", err
+		}
+		cleanPeerKey = peerKey.PeerPublicKey
 	}
 
 	providedHash := sha256.Sum256([]byte(normalized))
@@ -204,6 +226,14 @@ func (s *Store) RedeemPairingCode(code, deviceName, role string) (DeviceRecord, 
 		return DeviceRecord{}, "", ErrInvalidPairingCode
 	}
 
+	if cleanPeerKey != "" {
+		for _, existing := range s.devices {
+			if !existing.IsRevoked() && existing.PeerPublicKey == cleanPeerKey {
+				return DeviceRecord{}, "", fmt.Errorf("%w: peer public key is already registered to another active device", db.ErrConflict)
+			}
+		}
+	}
+
 	deviceID, err := randomPrefixedHex("dev_", 8)
 	if err != nil {
 		return DeviceRecord{}, "", fmt.Errorf("generate device id: %w", err)
@@ -220,15 +250,20 @@ func (s *Store) RedeemPairingCode(code, deviceName, role string) (DeviceRecord, 
 	}
 
 	rec := DeviceRecord{
-		ID:        deviceID,
-		UserID:    assignedUserID,
-		Name:      cleanName,
-		Role:      cleanRole,
-		TokenHash: tokenHash,
-		CreatedAt: now,
+		ID:                  deviceID,
+		UserID:              assignedUserID,
+		Name:                cleanName,
+		Role:                cleanRole,
+		TokenHash:           tokenHash,
+		PeerPublicKey:       cleanPeerKey,
+		PeerCertFingerprint: cleanCertFP,
+		CreatedAt:           now,
 	}
 
 	if err := s.backend.UpsertDevice(context.Background(), rec); err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			return DeviceRecord{}, "", err
+		}
 		return DeviceRecord{}, "", fmt.Errorf("persist paired device: %w", err)
 	}
 	s.devices[rec.ID] = rec
@@ -236,6 +271,37 @@ func (s *Store) RedeemPairingCode(code, deviceName, role string) (DeviceRecord, 
 	s.pruneExpiredCodesLocked()
 
 	return rec, token, nil
+}
+
+// GetDevice returns the latest cached DeviceRecord for deviceID.
+func (s *Store) GetDevice(deviceID string) (DeviceRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.devices[strings.TrimSpace(deviceID)]
+	return rec, ok
+}
+
+// SetDevicePeerPublicKey persists and caches a validated Ed25519 peer public key
+// and optional TLS certificate fingerprint for an active device.
+func (s *Store) SetDevicePeerPublicKey(ctx context.Context, deviceID, peerPublicKey, certFingerprint string) (DeviceRecord, error) {
+	cleanID := strings.TrimSpace(deviceID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.devices[cleanID]
+	if !ok {
+		return DeviceRecord{}, db.ErrNotFound
+	}
+	if rec.IsRevoked() {
+		return DeviceRecord{}, fmt.Errorf("%w: cannot update peer public key on revoked device", db.ErrConflict)
+	}
+	if err := s.backend.SetDevicePeerPublicKey(ctx, cleanID, peerPublicKey, certFingerprint); err != nil {
+		return DeviceRecord{}, err
+	}
+	rec.PeerPublicKey = strings.TrimSpace(peerPublicKey)
+	rec.PeerCertFingerprint = strings.TrimSpace(certFingerprint)
+	s.devices[cleanID] = rec
+	return rec, nil
 }
 
 // Authenticate validates a Bearer token in constant time across all registered devices.

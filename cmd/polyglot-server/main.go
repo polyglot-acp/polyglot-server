@@ -34,11 +34,14 @@ import (
 var version = "0.1.0-dev"
 
 type pairRequest struct {
-	Code        string `json:"code"`
-	PairingCode string `json:"pairingCode"`
-	DeviceName  string `json:"deviceName"`
-	Name        string `json:"name"`
-	Role        string `json:"role"`
+	Code            string `json:"code"`
+	PairingCode     string `json:"pairingCode"`
+	DeviceName      string `json:"deviceName"`
+	Name            string `json:"name"`
+	Role            string `json:"role"`
+	PeerPublicKey   string `json:"peerPublicKey,omitempty"`
+	PeerKeyProof    string `json:"peerKeyProof,omitempty"`
+	CertFingerprint string `json:"certFingerprint,omitempty"`
 }
 
 type mintPairingCodeRequest struct {
@@ -75,6 +78,7 @@ func main() {
 	logFormat := flag.String("log-format", os.Getenv("POLYGLOT_LOG_FORMAT"), "Log format: json or text (defaults to json when --otlp-endpoint is configured)")
 	hooksConfigPath := flag.String("hooks-config", os.Getenv("POLYGLOT_HOOKS_CONFIG"), "Optional path to declarative hooks.json (ADR 0008 M3; HTTP webhooks only on server)")
 	hooksHTTPAllowlist := flag.String("hooks-http-allowlist", os.Getenv("POLYGLOT_HOOKS_HTTP_ALLOWLIST"), "Optional comma-separated host allowlist for HTTP hooks (e.g. hooks.example.com,*.internal.example)")
+	irohAccessToken := flag.String("iroh-access-token", os.Getenv(auth.IrohAccessTokenEnvVar), "Optional bearer token enabling internal /internal/iroh-access webhook for iroh-relay [access.http] (404 when empty)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -167,6 +171,7 @@ func main() {
 		hub.WithLogger(logger),
 		hub.WithObserver(tel.HubObserver()),
 		hub.WithHookHandler(hookPipeline),
+		hub.WithDeviceLookup(authStore.GetDevice),
 	}
 	if *devLatency > 0 {
 		logger.Warn("dev latency injection enabled", "rtt", devLatency.String())
@@ -196,6 +201,8 @@ func main() {
 		logger.Error("failed to initialize core admin API handler", "err", err)
 		os.Exit(1)
 	}
+	adminHandler.SetOnPeerKeyUpdated(h.SyncDevicePeerPublicKey)
+	adminHandler.SetOnDeviceRevoked(h.RevokeDeviceConnections)
 
 	// 2. ext/acpdsidecar: Optional single-user local polyglot-acpd C2S bridge
 	acpdBridge := acpdsidecar.NewBridge(acpdsidecar.Config{
@@ -262,6 +269,7 @@ func main() {
 		apiBaseURL:      *apiBaseURL,
 		vaultConfigured: credsSvc.VaultConfigured(),
 		allowedOrigins:  parseOriginAllowlist(*corsAllowedOrigins),
+		irohAccessToken: *irohAccessToken,
 	})
 
 	srv := &http.Server{
@@ -390,6 +398,7 @@ type httpHandlerOptions struct {
 	apiBaseURL      string
 	vaultConfigured bool
 	allowedOrigins  map[string]struct{}
+	irohAccessToken string
 }
 
 type routeMux interface {
@@ -448,6 +457,8 @@ func registerHTTPRoutes(
 	if cfg.chatHandler != nil {
 		cfg.chatHandler.RegisterRoutes(mux, requireAuth)
 	}
+
+	mux.Handle("/internal/iroh-access", auth.NewIrohAccessHandler(authStore.Backend(), cfg.irohAccessToken))
 
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -518,7 +529,11 @@ func registerHTTPRoutes(
 			deviceName = strings.TrimSpace(req.Name)
 		}
 
-		device, token, err := authStore.RedeemPairingCode(code, deviceName, req.Role)
+		device, token, err := authStore.RedeemPairingCodeWithPeerKey(code, deviceName, req.Role, auth.PeerKeyRegistration{
+			PeerPublicKey:   req.PeerPublicKey,
+			PeerKeyProof:    req.PeerKeyProof,
+			CertFingerprint: req.CertFingerprint,
+		})
 		if err != nil {
 			switch {
 			case errors.Is(err, auth.ErrInvalidPairingCode):
@@ -526,8 +541,16 @@ func registerHTTPRoutes(
 					"ok":    false,
 					"error": err.Error(),
 				})
-			case errors.Is(err, auth.ErrInvalidRole):
+			case errors.Is(err, auth.ErrInvalidRole),
+				errors.Is(err, auth.ErrInvalidPeerPublicKey),
+				errors.Is(err, auth.ErrInvalidPeerKeyProof),
+				errors.Is(err, auth.ErrInvalidCertFingerprint):
 				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"ok":    false,
+					"error": err.Error(),
+				})
+			case errors.Is(err, db.ErrConflict):
+				writeJSON(w, http.StatusConflict, map[string]any{
 					"ok":    false,
 					"error": err.Error(),
 				})
@@ -540,14 +563,21 @@ func registerHTTPRoutes(
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, map[string]any{
+		resp := map[string]any{
 			"ok":         true,
 			"deviceId":   device.ID,
 			"deviceName": device.Name,
 			"role":       device.Role,
 			"token":      token,
 			"issuedAt":   device.CreatedAt.UTC().Format(time.RFC3339),
-		})
+		}
+		if device.PeerPublicKey != "" {
+			resp["peerPublicKey"] = device.PeerPublicKey
+		}
+		if device.PeerCertFingerprint != "" {
+			resp["certFingerprint"] = device.PeerCertFingerprint
+		}
+		writeJSON(w, http.StatusCreated, resp)
 	})
 	mux.Handle("/v1/pair", pairLimiter.Middleware(pairHandler))
 
@@ -612,10 +642,11 @@ func registerHTTPRoutes(
 			})
 			return
 		}
+		device, _ := auth.DeviceFromContext(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":              true,
 			"protocolVersion": protocol.ProtocolVersion,
-			"nodes":           h.ListNodes(),
+			"nodes":           h.ListNodesForDevice(device),
 		})
 	})))
 

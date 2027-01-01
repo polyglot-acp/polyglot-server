@@ -153,6 +153,21 @@ func WithMaxFileStreamBytes(limit int64) Option {
 	}
 }
 
+// WithDeviceLookup provides a live lookup callback for resolving DB-authoritative
+// device metadata (such as a device's registered Ed25519 peerPublicKey and revocation
+// state) without coupling internal/hub to internal/db.
+//
+// Lock ordering invariant: Hub may invoke fn while holding Hub.mu so registration,
+// inventory updates, and key-rotation sync serialize without TOCTOU races. Callers
+// MUST ensure fn is a leaf read lock (e.g. auth.Store.GetDevice) that never acquires Hub.mu.
+func WithDeviceLookup(fn func(deviceID string) (auth.DeviceRecord, bool)) Option {
+	return func(h *Hub) {
+		if fn != nil {
+			h.deviceLookup = fn
+		}
+	}
+}
+
 // Hub is the concurrent Milestone 1 C2C WebSocket router, Node presence registry,
 // bounded pub/sub delta broker, single-winner approval arbitrator, and cross-device
 // orchestration dispatcher.
@@ -160,6 +175,7 @@ type Hub struct {
 	logger                     *slog.Logger
 	observer                   Observer
 	hookHandler                HookHandler
+	deviceLookup               func(deviceID string) (auth.DeviceRecord, bool)
 	now                        func() time.Time
 	maxMessageBytes            int64
 	writeTimeout               time.Duration
@@ -309,7 +325,7 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 
 	h.mu.Lock()
 	if boundNodeID == "" && len(h.nodes) > 0 {
-		pEnv := h.buildPresenceEnvelopeLocked()
+		pEnv := h.buildPresenceEnvelopeForDeviceLocked(peer.device)
 		initPresence = &pEnv
 		nodeIDs := make([]string, 0, len(h.nodes))
 		for id := range h.nodes {
@@ -318,7 +334,7 @@ func (h *Hub) serveTransport(ctx context.Context, transport FrameTransport, devi
 		sort.Strings(nodeIDs)
 		initInventories = make([]protocol.Envelope, 0, len(nodeIDs))
 		for _, id := range nodeIDs {
-			if inv, ok := h.buildInventoryEnvelopeLocked(h.nodes[id]); ok {
+			if inv, ok := h.buildInventoryEnvelopeForDeviceLocked(h.nodes[id], peer.device); ok {
 				initInventories = append(initInventories, inv)
 			}
 		}
@@ -592,6 +608,34 @@ func (h *Hub) ListNodes() []protocol.NodeInfo {
 		info.Projects = cloneSlice(entry.info.Projects)
 		info.Sessions = cloneSlice(entry.info.Sessions)
 		info.Agents = cloneSlice(entry.info.Agents)
+		info.DirectHints = cloneDirectHints(entry.info.DirectHints)
+		info.PendingApprovalCount = h.countNodeApprovalsLocked(entry.info.NodeID)
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].NodeID < out[j].NodeID
+	})
+	return out
+}
+
+// ListNodesForDevice returns a sorted snapshot of all currently online Nodes,
+// exposing peerPublicKey and directHints strictly within the viewer's tenant boundary.
+func (h *Hub) ListNodesForDevice(viewer auth.DeviceRecord) []protocol.NodeInfo {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	out := make([]protocol.NodeInfo, 0, len(h.nodes))
+	for _, entry := range h.nodes {
+		info := entry.info
+		info.Projects = cloneSlice(entry.info.Projects)
+		info.Sessions = cloneSlice(entry.info.Sessions)
+		info.Agents = cloneSlice(entry.info.Agents)
+		if entry.peer != nil && samePeerTenant(viewer, entry.peer.device) {
+			info.DirectHints = cloneDirectHints(entry.info.DirectHints)
+		} else {
+			info.PeerPublicKey = ""
+			info.DirectHints = nil
+		}
 		info.PendingApprovalCount = h.countNodeApprovalsLocked(entry.info.NodeID)
 		out = append(out, info)
 	}
@@ -613,8 +657,139 @@ func (h *Hub) FindNode(nodeID string) (protocol.NodeInfo, bool) {
 	info.Projects = cloneSlice(entry.info.Projects)
 	info.Sessions = cloneSlice(entry.info.Sessions)
 	info.Agents = cloneSlice(entry.info.Agents)
+	info.DirectHints = cloneDirectHints(entry.info.DirectHints)
 	info.PendingApprovalCount = h.countNodeApprovalsLocked(entry.info.NodeID)
 	return info, true
+}
+
+// SyncDevicePeerPublicKey updates the authoritative peerPublicKey (and re-sanitizes
+// directHints) on any currently online Node entries owned by deviceID, then fans out
+// tenant-scoped node.presence updates so connected clients see key rotations immediately.
+//
+// To prevent concurrent K1 -> K2 rotation TOCTOU races where an earlier goroutine's
+// stale argument could overwrite K2, this method re-reads the latest committed device
+// state from deviceLookup under Hub.mu whenever deviceLookup is configured.
+func (h *Hub) SyncDevicePeerPublicKey(deviceID, fallbackPeerPublicKey string) {
+	cleanID := strings.TrimSpace(deviceID)
+	if cleanID == "" {
+		return
+	}
+
+	var presenceDeliveries []struct {
+		target *Peer
+		env    protocol.Envelope
+	}
+
+	h.mu.Lock()
+	cleanKey := strings.TrimSpace(fallbackPeerPublicKey)
+	revoked := false
+	if h.deviceLookup != nil {
+		if dev, ok := h.deviceLookup(cleanID); ok {
+			if dev.IsRevoked() {
+				cleanKey = ""
+				revoked = true
+			} else {
+				cleanKey = strings.TrimSpace(dev.PeerPublicKey)
+			}
+		}
+	}
+
+	updated := false
+	for _, entry := range h.nodes {
+		if entry == nil || entry.peer == nil || entry.peer.device.ID != cleanID {
+			continue
+		}
+		entry.info.PeerPublicKey = cleanKey
+		if revoked {
+			entry.info.DirectHints = nil
+		} else {
+			entry.info.DirectHints = sanitizeDirectHints(entry.info.DirectHints, cleanKey)
+		}
+		updated = true
+	}
+	if updated {
+		presenceDeliveries = h.collectPresenceDeliveriesLocked(nil)
+	}
+	h.mu.Unlock()
+
+	for _, d := range presenceDeliveries {
+		d.target.SendDelta(d.env)
+	}
+}
+
+// RevokeDeviceConnections immediately clears peerPublicKey and directHints on any
+// online Node entries owned by deviceID, fans out updated tenant-scoped node.presence,
+// and closes all active WebSocket connections belonging to the revoked device.
+func (h *Hub) RevokeDeviceConnections(deviceID string) {
+	cleanID := strings.TrimSpace(deviceID)
+	if cleanID == "" {
+		return
+	}
+
+	var presenceDeliveries []struct {
+		target *Peer
+		env    protocol.Envelope
+	}
+	var revokedPeers []*Peer
+
+	h.mu.Lock()
+	updated := false
+	for _, entry := range h.nodes {
+		if entry == nil || entry.peer == nil || entry.peer.device.ID != cleanID {
+			continue
+		}
+		entry.info.PeerPublicKey = ""
+		entry.info.DirectHints = nil
+		updated = true
+	}
+	for _, p := range h.peers {
+		if p != nil && p.device.ID == cleanID {
+			revokedPeers = append(revokedPeers, p)
+		}
+	}
+	if updated {
+		presenceDeliveries = h.collectPresenceDeliveriesLocked(func(p *Peer) bool {
+			return p.device.ID == cleanID
+		})
+	}
+	h.mu.Unlock()
+
+	for _, d := range presenceDeliveries {
+		d.target.SendDelta(d.env)
+	}
+	for _, p := range revokedPeers {
+		p.closeWithStatus(websocket.StatusPolicyViolation, "device revoked")
+	}
+}
+
+func (h *Hub) collectPresenceDeliveriesLocked(skip func(*Peer) bool) []struct {
+	target *Peer
+	env    protocol.Envelope
+} {
+	var deliveries []struct {
+		target *Peer
+		env    protocol.Envelope
+	}
+	presenceByTenant := make(map[string]protocol.Envelope)
+	for _, other := range h.peers {
+		if other == nil || other.BoundNodeID() != "" {
+			continue
+		}
+		if skip != nil && skip(other) {
+			continue
+		}
+		tenantKey := strings.TrimSpace(other.device.UserID)
+		env, cached := presenceByTenant[tenantKey]
+		if !cached {
+			env = h.buildPresenceEnvelopeForDeviceLocked(other.device)
+			presenceByTenant[tenantKey] = env
+		}
+		deliveries = append(deliveries, struct {
+			target *Peer
+			env    protocol.Envelope
+		}{target: other, env: env})
+	}
+	return deliveries
 }
 
 // SendToNode enqueues a priority Hub Protocol v1 envelope directly to an online Node.
@@ -866,8 +1041,10 @@ func (h *Hub) unregisterPeer(peer *Peer, preserveSubsForOversize bool) {
 			requester *Peer
 			env       protocol.Envelope
 		}
-		presenceEnv     *protocol.Envelope
-		presenceTargets []*Peer
+		presenceDeliveries []struct {
+			target *Peer
+			env    protocol.Envelope
+		}
 	)
 
 	h.mu.Lock()
@@ -1056,10 +1233,18 @@ func (h *Hub) unregisterPeer(peer *Peer, preserveSubsForOversize bool) {
 				}
 			}
 
-			env := h.buildPresenceEnvelopeLocked()
-			presenceEnv = &env
+			presenceByTenant := make(map[string]protocol.Envelope)
 			for _, other := range h.peers {
-				presenceTargets = append(presenceTargets, other)
+				tenantKey := strings.TrimSpace(other.device.UserID)
+				env, cached := presenceByTenant[tenantKey]
+				if !cached {
+					env = h.buildPresenceEnvelopeForDeviceLocked(other.device)
+					presenceByTenant[tenantKey] = env
+				}
+				presenceDeliveries = append(presenceDeliveries, struct {
+					target *Peer
+					env    protocol.Envelope
+				}{target: other, env: env})
 			}
 		}
 	}
@@ -1090,9 +1275,7 @@ func (h *Hub) unregisterPeer(peer *Peer, preserveSubsForOversize bool) {
 		n.requester.SendPriority(n.env)
 	}
 
-	if presenceEnv != nil {
-		for _, target := range presenceTargets {
-			target.SendDelta(*presenceEnv)
-		}
+	for _, d := range presenceDeliveries {
+		d.target.SendDelta(d.env)
 	}
 }

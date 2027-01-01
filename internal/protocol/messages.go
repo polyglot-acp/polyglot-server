@@ -40,6 +40,8 @@ type NodeRegisterPayload struct {
 	Sessions            []SessionSummary  `json:"sessions,omitempty"`
 	TotalSessionCount   *int              `json:"totalSessionCount,omitempty"`
 	HasMoreSessions     bool              `json:"hasMoreSessions,omitempty"`
+	PeerPublicKey       string            `json:"peerPublicKey,omitempty"`
+	DirectHints         *DirectHints      `json:"directHints,omitempty"`
 }
 
 // NodeHeartbeatPayload mirrors NodeHeartbeat in hub-protocol-v1.schema.json.
@@ -63,19 +65,23 @@ type NodeInventoryPayload struct {
 	TotalSessionCount   *int              `json:"totalSessionCount,omitempty"`
 	HasMoreSessions     bool              `json:"hasMoreSessions,omitempty"`
 	Agents              []AgentDescriptor `json:"agents,omitempty"`
+	PeerPublicKey       string            `json:"peerPublicKey,omitempty"`
+	DirectHints         *DirectHints      `json:"directHints,omitempty"`
 }
 
 // NodePresenceEntry mirrors NodePresenceEntry in hub-protocol-v1.schema.json.
 type NodePresenceEntry struct {
-	NodeID               string    `json:"nodeId"`
-	Name                 string    `json:"name"`
-	Kind                 string    `json:"kind"`
-	Platform             string    `json:"platform,omitempty"`
-	Online               bool      `json:"online"`
-	LastSeenAt           time.Time `json:"lastSeenAt"`
-	ActiveSessionCount   int       `json:"activeSessionCount"`
-	RunningSessionCount  int       `json:"runningSessionCount"`
-	PendingApprovalCount int       `json:"pendingApprovalCount"`
+	NodeID               string       `json:"nodeId"`
+	Name                 string       `json:"name"`
+	Kind                 string       `json:"kind"`
+	Platform             string       `json:"platform,omitempty"`
+	PeerPublicKey        string       `json:"peerPublicKey,omitempty"`
+	DirectHints          *DirectHints `json:"directHints,omitempty"`
+	Online               bool         `json:"online"`
+	LastSeenAt           time.Time    `json:"lastSeenAt"`
+	ActiveSessionCount   int          `json:"activeSessionCount"`
+	RunningSessionCount  int          `json:"runningSessionCount"`
+	PendingApprovalCount int          `json:"pendingApprovalCount"`
 }
 
 // NodePresencePayload mirrors NodePresenceEvent in hub-protocol-v1.schema.json.

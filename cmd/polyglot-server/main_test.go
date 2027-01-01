@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -28,6 +33,7 @@ import (
 	"github.com/polyglot-acp/polyglot-server/internal/auth"
 	"github.com/polyglot-acp/polyglot-server/internal/db"
 	"github.com/polyglot-acp/polyglot-server/internal/hub"
+	"github.com/polyglot-acp/polyglot-server/internal/protocol"
 )
 
 func TestHTTPHealthPairAndNodesFlow(t *testing.T) {
@@ -886,5 +892,285 @@ func TestProductionServeMuxAlignedWithOpenAPIAndO11yRoutes(t *testing.T) {
 		if got, _ := entry["route"].(string); got != tc.want {
 			t.Errorf("o11y route for %s %s = %q, want %q", tc.method, tc.target, got, tc.want)
 		}
+	}
+}
+
+func TestHTTPPeerPublicKeyIrohAccessAndNodesVisibilityFlow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	sq, err := db.OpenSQLite(ctx, ":memory:", db.SQLiteOptions{})
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = sq.Close() })
+
+	authStore, err := auth.OpenWithBackend(sq)
+	if err != nil {
+		t.Fatalf("OpenWithBackend: %v", err)
+	}
+	adminHandler, err := auth.NewAdminHandler(authStore, nil)
+	if err != nil {
+		t.Fatalf("NewAdminHandler: %v", err)
+	}
+	h := hub.New(hub.WithDeviceLookup(authStore.GetDevice))
+	t.Cleanup(h.Close)
+	adminHandler.SetOnPeerKeyUpdated(h.SyncDevicePeerPublicKey)
+	adminHandler.SetOnDeviceRevoked(h.RevokeDeviceConnections)
+
+	// 1. Default handler (no irohAccessToken) returns 404 for /internal/iroh-access.
+	disabledSrv := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, nil, httpHandlerOptions{
+		adminHandler: adminHandler,
+	}))
+	t.Cleanup(disabledSrv.Close)
+	resp404, err := http.Post(disabledSrv.URL+"/internal/iroh-access", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("POST /internal/iroh-access (disabled): %v", err)
+	}
+	_ = resp404.Body.Close()
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("disabled /internal/iroh-access status = %d, want 404", resp404.StatusCode)
+	}
+
+	const webhookSecret = "iroh-relay-secret-example0001"
+	ts := httptest.NewServer(newHTTPHandler(authStore, h, "0.1.0-test", nil, nil, httpHandlerOptions{
+		adminHandler:    adminHandler,
+		irohAccessToken: webhookSecret,
+	}))
+	t.Cleanup(ts.Close)
+
+	// Create a second user ("bob") so we verify GET /v1/nodes tenant redaction.
+	now := time.Now().UTC()
+	if err := sq.UpsertUser(ctx, db.UserRecord{
+		ID:          "usr_bob",
+		Username:    "bob",
+		DisplayName: "Bob",
+		RoleID:      db.PresetRoleMember,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("UpsertUser(bob): %v", err)
+	}
+
+	pub1, priv1, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pub1Hex := hex.EncodeToString(pub1)
+	pubForged, _, _ := ed25519.GenerateKey(rand.Reader)
+	pubForgedHex := hex.EncodeToString(pubForged)
+
+	// 2. Pair SA desktop with Ed25519 PoP via POST /v1/pair (bad proof -> 400 without consuming code).
+	codeSA, err := authStore.GeneratePairingCodeForUser(5*time.Minute, "sa-desktop", db.DefaultAdminUserID)
+	if err != nil {
+		t.Fatalf("GeneratePairingCodeForUser: %v", err)
+	}
+	badPairBody, _ := json.Marshal(map[string]any{
+		"pairingCode":   codeSA.Code,
+		"deviceName":    "SA Desktop",
+		"role":          auth.RoleDual,
+		"peerPublicKey": pub1Hex,
+		"peerKeyProof":  strings.Repeat("00", 64),
+	})
+	badPairResp, err := http.Post(ts.URL+"/v1/pair", "application/json", bytes.NewReader(badPairBody))
+	if err != nil {
+		t.Fatalf("POST /v1/pair (bad proof): %v", err)
+	}
+	_ = badPairResp.Body.Close()
+	if badPairResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /v1/pair (bad proof) status = %d, want 400", badPairResp.StatusCode)
+	}
+
+	goodSig := hex.EncodeToString(ed25519.Sign(priv1, []byte(auth.BuildPairKeyProofMessage(codeSA.Code, pub1Hex))))
+	goodPairBody, _ := json.Marshal(map[string]any{
+		"pairingCode":     codeSA.Code,
+		"deviceName":      "SA Desktop",
+		"role":            auth.RoleDual,
+		"peerPublicKey":   pub1Hex,
+		"peerKeyProof":    goodSig,
+		"certFingerprint": "sha256:sa-cert-0001",
+	})
+	goodPairResp, err := http.Post(ts.URL+"/v1/pair", "application/json", bytes.NewReader(goodPairBody))
+	if err != nil {
+		t.Fatalf("POST /v1/pair (good proof): %v", err)
+	}
+	defer goodPairResp.Body.Close()
+	if goodPairResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/pair (good proof) status = %d, want 201", goodPairResp.StatusCode)
+	}
+	var paired struct {
+		DeviceID      string `json:"deviceId"`
+		Token         string `json:"token"`
+		PeerPublicKey string `json:"peerPublicKey"`
+	}
+	if err := json.NewDecoder(goodPairResp.Body).Decode(&paired); err != nil {
+		t.Fatalf("decode pair resp: %v", err)
+	}
+	if paired.PeerPublicKey != pub1Hex {
+		t.Fatalf("paired.PeerPublicKey = %q, want %q", paired.PeerPublicKey, pub1Hex)
+	}
+
+	// Pair a Bob client for cross-tenant GET /v1/nodes verification.
+	codeBob, _ := authStore.GeneratePairingCodeForUser(5*time.Minute, "bob-phone", "usr_bob")
+	_, bobToken, err := authStore.RedeemPairingCode(codeBob.Code, "Bob Phone", auth.RoleClient)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode(bob): %v", err)
+	}
+
+	// 3. Connect SA Desktop over /v1/ws, register with directHints & forged peerPublicKey.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/ws"
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + paired.Token}},
+	})
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = ws.CloseNow() })
+
+	regEnv, _ := protocol.NewEnvelope(protocol.TypeNodeRegister, protocol.NodeRegisterPayload{
+		NodeID:          "node-sa-desktop",
+		Name:            "SA Desktop",
+		Kind:            "desktop",
+		Platform:        "linux",
+		AppVersion:      "0.5.0",
+		ProtocolVersion: protocol.ProtocolVersion,
+		PeerPublicKey:   pubForgedHex,
+		DirectHints: &protocol.DirectHints{
+			LanAddrs:        []string{"192.0.2.42:8443"},
+			IrohEndpointID:  pubForgedHex,
+			CertFingerprint: "sha256:sa-cert-0001",
+		},
+	})
+	if err := wsjson.Write(dialCtx, ws, regEnv); err != nil {
+		t.Fatalf("wsjson.Write(node.register): %v", err)
+	}
+	var ack protocol.Envelope
+	if err := wsjson.Read(dialCtx, ws, &ack); err != nil || ack.Type != protocol.TypeAck {
+		t.Fatalf("expected ack after node.register, got (%+v, %v)", ack, err)
+	}
+
+	// 4. GET /v1/nodes as SA exposes authoritative pub1Hex & directHints; as Bob redacts them.
+	fetchNodes := func(token string) []protocol.NodeInfo {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/nodes", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /v1/nodes: %v", err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Nodes []protocol.NodeInfo `json:"nodes"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode /v1/nodes: %v", err)
+		}
+		return out.Nodes
+	}
+
+	saNodes := fetchNodes(paired.Token)
+	if len(saNodes) != 1 || saNodes[0].PeerPublicKey != pub1Hex ||
+		saNodes[0].DirectHints == nil || saNodes[0].DirectHints.IrohEndpointID != pub1Hex ||
+		len(saNodes[0].DirectHints.LanAddrs) != 1 || saNodes[0].DirectHints.LanAddrs[0] != "192.0.2.42:8443" {
+		t.Fatalf("unexpected SA /v1/nodes: %+v", saNodes)
+	}
+	bobNodes := fetchNodes(bobToken)
+	if len(bobNodes) != 1 || bobNodes[0].PeerPublicKey != "" || bobNodes[0].DirectHints != nil {
+		t.Fatalf("cross-tenant leak in Bob /v1/nodes: %+v", bobNodes)
+	}
+
+	// 5. /internal/iroh-access end-to-end: wrong token -> 401, active -> 200 "true", revoked -> 403 "false".
+	checkIroh := func(tok, endpointID string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/iroh-access", nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if endpointID != "" {
+			req.Header.Set(auth.HeaderIrohEndpointID, endpointID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /internal/iroh-access: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(raw)
+	}
+
+	if code, _ := checkIroh("bad-token", pub1Hex); code != http.StatusUnauthorized {
+		t.Fatalf("wrong webhook token status = %d, want 401", code)
+	}
+	if code, body := checkIroh(webhookSecret, pub1Hex); code != http.StatusOK || body != "true" {
+		t.Fatalf("active device iroh-access = (%d, %q), want (200, \"true\")", code, body)
+	}
+
+	// Pair a second SA client to observe live node.presence and GET /v1/nodes after online revoke.
+	codeSA2, _ := authStore.GeneratePairingCodeForUser(5*time.Minute, "sa-phone", db.DefaultAdminUserID)
+	_, saPhoneToken, err := authStore.RedeemPairingCode(codeSA2.Code, "SA Phone", auth.RoleClient)
+	if err != nil {
+		t.Fatalf("RedeemPairingCode(sa-phone): %v", err)
+	}
+	phoneWS, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + saPhoneToken}},
+	})
+	if err != nil {
+		t.Fatalf("websocket.Dial(sa-phone): %v", err)
+	}
+	t.Cleanup(func() { _ = phoneWS.CloseNow() })
+	var initPres protocol.Envelope
+	if err := wsjson.Read(dialCtx, phoneWS, &initPres); err != nil || initPres.Type != protocol.TypeNodePresence {
+		t.Fatalf("expected initial node.presence on sa-phone, got (%+v, %v)", initPres, err)
+	}
+
+	// Revoke the online desktop via POST /v1/admin/devices/{id}/revoke.
+	revReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/admin/devices/"+paired.DeviceID+"/revoke", nil)
+	revReq.Header.Set("Authorization", "Bearer "+saPhoneToken)
+	revResp, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatalf("POST revoke: %v", err)
+	}
+	_ = revResp.Body.Close()
+	if revResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST revoke status = %d, want 200", revResp.StatusCode)
+	}
+
+	// Revoked desktop's WS connection must close promptly and phone must see cleared node.presence.
+	readCtx, cancelRead := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelRead()
+	for {
+		var deadEnv protocol.Envelope
+		if err := wsjson.Read(readCtx, ws, &deadEnv); err != nil {
+			if readCtx.Err() != nil {
+				t.Fatalf("timed out waiting for revoked desktop WS to close: %v", err)
+			}
+			break
+		}
+	}
+
+	var postRevPres protocol.Envelope
+	if err := wsjson.Read(readCtx, phoneWS, &postRevPres); err != nil || postRevPres.Type != protocol.TypeNodePresence {
+		t.Fatalf("expected post-revoke node.presence, got (%+v, %v)", postRevPres, err)
+	}
+	presPayload, err := protocol.DecodePayload[protocol.NodePresencePayload](postRevPres)
+	if err != nil {
+		t.Fatalf("decode post-revoke presence: %v", err)
+	}
+	for _, n := range presPayload.Nodes {
+		if n.NodeID == "node-sa-desktop" && (n.PeerPublicKey != "" || n.DirectHints != nil) {
+			t.Fatalf("post-revoke node.presence leaked peerPublicKey/directHints: %+v", n)
+		}
+	}
+
+	// GET /v1/nodes immediately shows no leaked peerPublicKey/directHints for the revoked desktop.
+	for _, n := range fetchNodes(saPhoneToken) {
+		if n.NodeID == "node-sa-desktop" && (n.PeerPublicKey != "" || n.DirectHints != nil) {
+			t.Fatalf("post-revoke GET /v1/nodes leaked peerPublicKey/directHints: %+v", n)
+		}
+	}
+	if code, body := checkIroh(webhookSecret, pub1Hex); code != http.StatusForbidden || body != "false" {
+		t.Fatalf("revoked device iroh-access = (%d, %q), want (403, \"false\")", code, body)
 	}
 }

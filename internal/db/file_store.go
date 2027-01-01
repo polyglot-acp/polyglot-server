@@ -16,17 +16,19 @@ import (
 const DevicesFileName = "devices.json"
 
 type persistedDevicesFile struct {
-	Version int            `json:"version"`
-	Devices []DeviceRecord `json:"devices"`
+	Version         int            `json:"version"`
+	RevocationEpoch int64          `json:"revocationEpoch,omitempty"`
+	Devices         []DeviceRecord `json:"devices"`
 }
 
 // FileStore preserves backward-compatible C2C relay persistence in `<dataDir>/devices.json`.
 // When dataDir is empty, it operates purely in memory (useful for unit tests).
 type FileStore struct {
-	mu      sync.RWMutex
-	dataDir string
-	devices map[string]DeviceRecord
-	presets PresetConfig
+	mu              sync.RWMutex
+	dataDir         string
+	devices         map[string]DeviceRecord
+	revocationEpoch int64
+	presets         PresetConfig
 }
 
 // OpenFile initializes a FileStore backed by `<dataDir>/devices.json` (or in-memory if dataDir is empty).
@@ -85,6 +87,17 @@ func (s *FileStore) UpsertDevice(_ context.Context, rec DeviceRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	cleanKey := strings.TrimSpace(rec.PeerPublicKey)
+	rec.PeerPublicKey = cleanKey
+	rec.PeerCertFingerprint = strings.TrimSpace(rec.PeerCertFingerprint)
+	if cleanKey != "" && !rec.IsRevoked() {
+		for _, other := range s.devices {
+			if other.ID != rec.ID && !other.IsRevoked() && other.PeerPublicKey == cleanKey {
+				return fmt.Errorf("%w: peer public key is already registered to another active device", ErrConflict)
+			}
+		}
+	}
+
 	prev, existed := s.devices[rec.ID]
 	s.devices[rec.ID] = rec
 	if err := s.saveLocked(); err != nil {
@@ -110,11 +123,14 @@ func (s *FileStore) RevokeDevice(_ context.Context, id string, revokedAt time.Ti
 		return nil
 	}
 	prev := rec
+	prevEpoch := s.revocationEpoch
 	ts := revokedAt.UTC()
 	rec.RevokedAt = &ts
 	s.devices[id] = rec
+	s.revocationEpoch++
 	if err := s.saveLocked(); err != nil {
 		s.devices[id] = prev
+		s.revocationEpoch = prevEpoch
 		return err
 	}
 	return nil
@@ -137,6 +153,111 @@ func (s *FileStore) TouchDeviceLastSeen(_ context.Context, id string, seenAt tim
 		return err
 	}
 	return nil
+}
+
+func (s *FileStore) SetDevicePeerPublicKey(_ context.Context, deviceID, peerPublicKey, certFingerprint string) error {
+	cleanID := strings.TrimSpace(deviceID)
+	if cleanID == "" {
+		return ErrNotFound
+	}
+	cleanKey := strings.TrimSpace(peerPublicKey)
+	cleanFP := strings.TrimSpace(certFingerprint)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.devices[cleanID]
+	if !ok {
+		return ErrNotFound
+	}
+	if rec.IsRevoked() {
+		return fmt.Errorf("%w: cannot set peer public key on revoked device %q", ErrConflict, cleanID)
+	}
+	if cleanKey != "" {
+		for _, other := range s.devices {
+			if other.ID != cleanID && !other.IsRevoked() && other.PeerPublicKey == cleanKey {
+				return fmt.Errorf("%w: peer public key is already registered to another active device", ErrConflict)
+			}
+		}
+	}
+
+	prev := rec
+	rec.PeerPublicKey = cleanKey
+	rec.PeerCertFingerprint = cleanFP
+	s.devices[cleanID] = rec
+	if err := s.saveLocked(); err != nil {
+		s.devices[cleanID] = prev
+		return err
+	}
+	return nil
+}
+
+func (s *FileStore) FindActiveDeviceByPeerPublicKey(_ context.Context, peerPublicKey string) (DeviceRecord, error) {
+	cleanKey := strings.TrimSpace(peerPublicKey)
+	if cleanKey == "" {
+		return DeviceRecord{}, ErrNotFound
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, rec := range s.devices {
+		if !rec.IsRevoked() && rec.PeerPublicKey == cleanKey {
+			return rec, nil
+		}
+	}
+	return DeviceRecord{}, ErrNotFound
+}
+
+func (s *FileStore) ListTrustedPeerDevices(_ context.Context, userID string) ([]DeviceRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	wantUser := normalizeTenantUserID(userID)
+	out := make([]DeviceRecord, 0)
+	for _, rec := range s.devices {
+		if rec.IsRevoked() || strings.TrimSpace(rec.PeerPublicKey) == "" {
+			continue
+		}
+		if normalizeTenantUserID(rec.UserID) != wantUser {
+			continue
+		}
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (s *FileStore) GetRevocationEpoch(_ context.Context) (int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revocationEpoch, nil
+}
+
+func (s *FileStore) EnsureRevocationEpochAtLeast(_ context.Context, minEpoch int64) error {
+	if minEpoch <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if minEpoch <= s.revocationEpoch {
+		return nil
+	}
+	prev := s.revocationEpoch
+	s.revocationEpoch = minEpoch
+	if err := s.saveLocked(); err != nil {
+		s.revocationEpoch = prev
+		return err
+	}
+	return nil
+}
+
+func normalizeTenantUserID(userID string) string {
+	trimmed := strings.TrimSpace(userID)
+	if trimmed == "" {
+		return DefaultAdminUserID
+	}
+	return trimmed
 }
 
 func (s *FileStore) ListRoles(_ context.Context) ([]RoleRecord, error) {
@@ -235,10 +356,11 @@ func (s *FileStore) devicesPath() string {
 }
 
 func (s *FileStore) loadLocked() error {
-	devices, err := ReadLegacyDevicesFile(s.devicesPath())
+	devices, epoch, err := ReadLegacyDevicesState(s.devicesPath())
 	if err != nil {
 		return err
 	}
+	s.revocationEpoch = epoch
 	for _, rec := range devices {
 		if rec.ID != "" {
 			s.devices[rec.ID] = rec
@@ -249,18 +371,25 @@ func (s *FileStore) loadLocked() error {
 
 // ReadLegacyDevicesFile loads device records from a legacy devices.json path (returning nil if missing).
 func ReadLegacyDevicesFile(path string) ([]DeviceRecord, error) {
+	devices, _, err := ReadLegacyDevicesState(path)
+	return devices, err
+}
+
+// ReadLegacyDevicesState loads both device records and the persisted revocationEpoch
+// from a legacy devices.json path (returning nil, 0, nil if missing).
+func ReadLegacyDevicesState(path string) ([]DeviceRecord, int64, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, fmt.Errorf("read devices store: %w", err)
+		return nil, 0, fmt.Errorf("read devices store: %w", err)
 	}
 	var state persistedDevicesFile
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return nil, fmt.Errorf("parse devices store: %w", err)
+		return nil, 0, fmt.Errorf("parse devices store: %w", err)
 	}
-	return state.Devices, nil
+	return state.Devices, state.RevocationEpoch, nil
 }
 
 func (s *FileStore) saveLocked() error {
@@ -274,8 +403,9 @@ func (s *FileStore) saveLocked() error {
 	sort.Slice(devices, func(i, j int) bool { return devices[i].ID < devices[j].ID })
 
 	payload, err := json.MarshalIndent(persistedDevicesFile{
-		Version: 1,
-		Devices: devices,
+		Version:         1,
+		RevocationEpoch: s.revocationEpoch,
+		Devices:         devices,
 	}, "", "  ")
 	if err != nil {
 		return err

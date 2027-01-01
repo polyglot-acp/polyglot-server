@@ -111,14 +111,16 @@ func (u UserRecord) IsDisabled() bool {
 
 // DeviceRecord represents a paired device (token stored strictly as SHA-256 hex digest).
 type DeviceRecord struct {
-	ID         string     `json:"id"`
-	UserID     string     `json:"userId,omitempty"`
-	Name       string     `json:"name"`
-	Role       string     `json:"role"`
-	TokenHash  string     `json:"tokenHash"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	LastSeenAt *time.Time `json:"lastSeenAt,omitempty"`
-	RevokedAt  *time.Time `json:"revokedAt,omitempty"`
+	ID                  string     `json:"id"`
+	UserID              string     `json:"userId,omitempty"`
+	Name                string     `json:"name"`
+	Role                string     `json:"role"`
+	TokenHash           string     `json:"tokenHash"`
+	PeerPublicKey       string     `json:"peerPublicKey,omitempty"`
+	PeerCertFingerprint string     `json:"peerCertFingerprint,omitempty"`
+	CreatedAt           time.Time  `json:"createdAt"`
+	LastSeenAt          *time.Time `json:"lastSeenAt,omitempty"`
+	RevokedAt           *time.Time `json:"revokedAt,omitempty"`
 }
 
 // IsRevoked reports whether this device's Bearer token has been revoked.
