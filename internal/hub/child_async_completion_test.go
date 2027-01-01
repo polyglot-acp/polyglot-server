@@ -151,11 +151,13 @@ func TestChildCompletedCrossNodeRoutingAndClientFanout(t *testing.T) {
 	}
 
 	// 2. Opt-in (`notifyParentOnComplete: true`) without `parentNodeId` resolves `node-parent` from inventory.
+	dispatchID, childTurnIndex, childMainlineEpoch := "disp-1", uint32(3), uint64(0)
 	evOptIn, _ := protocol.NewEnvelope(protocol.TypeOrchestrationChildCompleted, protocol.ChildCompletedPayload{
 		ParentSessionID: "sess-parent-1", ChildSessionID: "sess-child-2",
 		SourceNodeID: "node-worker", SourceSessionID: "sess-child-2",
 		Status: protocol.ChildCompletionStatusFailed, Summary: "Build failed.",
 		CompletedAt: completedAt.Add(time.Minute), NotifyParentOnComplete: true,
+		DispatchID: &dispatchID, ChildTurnIndex: &childTurnIndex, ChildMainlineEpoch: &childMainlineEpoch,
 	})
 	evOptIn.NodeID = "node-worker"
 	writeEnvelope(t, workerWS, evOptIn)
@@ -167,6 +169,11 @@ func TestChildCompletedCrossNodeRoutingAndClientFanout(t *testing.T) {
 		}
 		if p.ParentNodeID == nil || *p.ParentNodeID != "node-parent" || p.Status != protocol.ChildCompletionStatusFailed || !p.NotifyParentOnComplete {
 			t.Fatalf("%s unexpected opt-in payload: %+v", name, p)
+		}
+		if p.DispatchID == nil || *p.DispatchID != dispatchID ||
+			p.ChildTurnIndex == nil || *p.ChildTurnIndex != childTurnIndex ||
+			p.ChildMainlineEpoch == nil || *p.ChildMainlineEpoch != childMainlineEpoch {
+			t.Fatalf("%s lost wakeup dedup fields in relay: %+v", name, p)
 		}
 	}
 
