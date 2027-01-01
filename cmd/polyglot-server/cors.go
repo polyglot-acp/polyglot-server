@@ -1,13 +1,11 @@
-package server
+package main
 
 import (
 	"net/http"
 	"strings"
 )
 
-// ParseOriginAllowlist parses a comma-separated CORS Origin allowlist,
-// explicitly discarding wildcard '*' entries for Bearer-authenticated APIs.
-func ParseOriginAllowlist(csv string) map[string]struct{} {
+func parseOriginAllowlist(csv string) map[string]struct{} {
 	allowed := make(map[string]struct{})
 	for _, raw := range strings.Split(csv, ",") {
 		norm := strings.TrimRight(strings.TrimSpace(raw), "/")

@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -29,14 +31,30 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
-      - name: Enforce contract-only test location
+      - name: Enforce contract gate
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          bad=$(find . -name '*_test.go' -not -path './contract/*' -not -path './.git/*')
+          set -euo pipefail
+          msg="Contract gate failed. See the Testing policy line in AGENTS.md."
+          bad=$({ git ls-files -- '*_test.go'; git ls-files -- contract/; } | sort -u | grep -Ev '^contract/[0-9]+_test\.go$' || true)
           if [ -n "$bad" ]; then
-            echo "Tests are only allowed under contract/. Per AGENTS.md, add a contract only for a real defect."
-            echo "Found disallowed test file(s):"
+            echo "$msg"
             echo "$bad"
             exit 1
+          fi
+          if [ -n "${BASE_REF:-}" ]; then
+            if ! git rev-parse --verify "refs/remotes/origin/$BASE_REF" >/dev/null 2>&1; then
+              git fetch --no-tags origin "$BASE_REF:refs/remotes/origin/$BASE_REF"
+            fi
+            base=$(git merge-base "refs/remotes/origin/$BASE_REF" HEAD)
+            changed=$(git diff --name-status --no-renames --diff-filter=a "$base" HEAD -- contract/)
+            if [ -n "$changed" ]; then
+              echo "$msg"
+              echo "Existing contract files cannot be modified, renamed, or deleted:"
+              echo "$changed"
+              exit 1
+            fi
           fi
 
       - name: Go test (race)
