@@ -2006,6 +2006,12 @@
             "null"
           ]
         },
+        "irohRelayUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "certFingerprint": {
           "type": [
             "string",

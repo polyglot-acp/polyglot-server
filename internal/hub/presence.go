@@ -2,6 +2,7 @@ package hub
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"unicode"
@@ -18,6 +19,8 @@ const (
 	maxDirectHintLanAddrs = 16
 	// maxDirectHintLanAddrLen caps a single host:port / IPv6 socket address hint.
 	maxDirectHintLanAddrLen = 128
+	// maxDirectHintIrohRelayURLLen caps an advertised self-hosted https:// iroh-relay URL.
+	maxDirectHintIrohRelayURLLen = 256
 )
 
 func (h *Hub) handleNodeRegister(peer *Peer, env protocol.Envelope) {
@@ -530,12 +533,35 @@ func cloneDirectHints(in *protocol.DirectHints) *protocol.DirectHints {
 	}
 	out := &protocol.DirectHints{
 		IrohEndpointID:  in.IrohEndpointID,
+		IrohRelayURL:    in.IrohRelayURL,
 		CertFingerprint: in.CertFingerprint,
 	}
 	if len(in.LanAddrs) > 0 {
 		out.LanAddrs = cloneSlice(in.LanAddrs)
 	}
 	return out
+}
+
+func sanitizeDirectHintIrohRelayURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxDirectHintIrohRelayURLLen {
+		return ""
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	u.Scheme = "https"
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
 }
 
 func isValidDirectHintLanAddr(addr string) bool {
@@ -560,6 +586,7 @@ func sanitizeDirectHints(in *protocol.DirectHints, authPubKey string) *protocol.
 	}
 	out := &protocol.DirectHints{
 		IrohEndpointID:  strings.TrimSpace(in.IrohEndpointID),
+		IrohRelayURL:    sanitizeDirectHintIrohRelayURL(in.IrohRelayURL),
 		CertFingerprint: certFP,
 	}
 	if len(in.LanAddrs) > 0 {
@@ -591,6 +618,9 @@ func sanitizeDirectHints(in *protocol.DirectHints, authPubKey string) *protocol.
 		// Pin advertised irohEndpointId strictly to the device's DB-authoritative Ed25519
 		// key (clearing to "" when unkeyed) so no peer can bypass PoP or spoof another ID.
 		out.IrohEndpointID = authPubKey
+	}
+	if out.IrohEndpointID == "" {
+		out.IrohRelayURL = ""
 	}
 	if len(out.LanAddrs) == 0 && out.IrohEndpointID == "" && out.CertFingerprint == "" {
 		return nil
