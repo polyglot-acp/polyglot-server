@@ -283,6 +283,7 @@ func TestHubPeerPublicKeyAuthorityDirectHintsAndTenantIsolation(t *testing.T) {
 		DirectHints: &protocol.DirectHints{
 			LanAddrs:        excessAddrs,
 			IrohEndpointID:  rotatedKey,
+			IrohRelayURL:    "http://insecure.example.com/",
 			CertFingerprint: "sha256:bad\nfp",
 		},
 	})
@@ -297,6 +298,27 @@ func TestHubPeerPublicKeyAuthorityDirectHintsAndTenantIsolation(t *testing.T) {
 	}
 	if dirtyInvOut.DirectHints.CertFingerprint != "" {
 		t.Fatalf("expected invalid certFingerprint with control char to be dropped, got %q", dirtyInvOut.DirectHints.CertFingerprint)
+	}
+	if dirtyInvOut.DirectHints.IrohRelayURL != "" {
+		t.Fatalf("expected non-https irohRelayUrl to be dropped, got %q", dirtyInvOut.DirectHints.IrohRelayURL)
+	}
+
+	// 9b. Valid https:// irohRelayUrl is normalized and relayed alongside pinned irohEndpointId.
+	relayInv, _ := protocol.NewEnvelope(protocol.TypeNodeInventory, protocol.NodeInventoryPayload{
+		NodeID:   "node-alice-1",
+		Projects: []protocol.ProjectSummary{},
+		Sessions: []protocol.SessionSummary{},
+		DirectHints: &protocol.DirectHints{
+			LanAddrs:       []string{"192.0.2.20:8443"},
+			IrohEndpointID: rotatedKey,
+			IrohRelayURL:   "https://relay.example.com/",
+		},
+	})
+	writeEnvelope(t, aliceNodeWS, relayInv)
+	relayInvOutEnv := readUntilType(t, aliceClientWS, protocol.TypeNodeInventory)
+	relayInvOut, _ := protocol.DecodePayload[protocol.NodeInventoryPayload](relayInvOutEnv)
+	if relayInvOut.DirectHints == nil || relayInvOut.DirectHints.IrohRelayURL != "https://relay.example.com" {
+		t.Fatalf("expected normalized https://relay.example.com irohRelayUrl, got %+v", relayInvOut.DirectHints)
 	}
 
 	// 10. Online revocation: revoking aliceNodeDev + calling RevokeDeviceConnections

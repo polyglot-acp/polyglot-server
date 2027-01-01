@@ -455,6 +455,7 @@ type AgentDescriptor struct {
 type DirectHints struct {
 	LanAddrs        []string `json:"lanAddrs,omitempty"`
 	IrohEndpointID  string   `json:"irohEndpointId,omitempty"`
+	IrohRelayURL    string   `json:"irohRelayUrl,omitempty"`
 	CertFingerprint string   `json:"certFingerprint,omitempty"`
 }
 
