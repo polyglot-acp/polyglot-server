@@ -68,6 +68,11 @@ func NewServer(cfg Config) (*Server, error) {
 	}, nil
 }
 
+// CloseAll disconnects all active WebSocket peers during graceful server shutdown.
+func (s *Server) CloseAll() {
+	s.reg.CloseAll("server_shutdown")
+}
+
 // Handler returns the HTTP mux exposing /ws and /healthz.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -110,42 +115,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	peerCtx, cancel := context.WithCancel(r.Context())
 	peer := newPeerConn(connID, nodeID, role, conn, cancel)
 
-	regRes := s.reg.RegisterPeer(peer)
+	if err := s.reg.RegisterPeer(peer); err != nil {
+		cancel()
+		_ = conn.Close(websocket.StatusInternalError, "registration failed")
+		return
+	}
 	go peer.writeLoop(peerCtx)
-
-	if regRes.SupersededHost != nil {
-		regRes.SupersededHost.Kick("superseded_by_new_host")
-	}
-	for _, rev := range regRes.RevokedForMirrors {
-		s.sendSubClosed(rev.Target, rev.Sub.SubID, rev.Sub.SessionID, "host_replaced")
-	}
-	if regRes.BroadcastStatus != nil {
-		s.broadcastControl(regRes.MirrorTargets, regRes.BroadcastStatus)
-	}
-	if regRes.InitialStatus != nil {
-		s.sendControlOrKick(peer, regRes.InitialStatus)
-	}
 
 	s.logger.Printf("peer connected conn_id=%d role=%s node_id=%s", connID, role, nodeID)
 
 	defer func() {
 		cancel()
 		_ = conn.CloseNow()
-		unreg := s.reg.UnregisterPeer(connID)
-		for _, rev := range unreg.RevokedForHost {
-			s.sendControlOrKick(rev.Target, protocol.UnsubscribeMsg{
-				V:         protocol.ProtocolVersion,
-				Type:      protocol.TypeUnsubscribe,
-				SubID:     rev.Sub.SubID,
-				SessionID: rev.Sub.SessionID,
-			})
-		}
-		for _, rev := range unreg.RevokedForMirrors {
-			s.sendSubClosed(rev.Target, rev.Sub.SubID, rev.Sub.SessionID, "host_disconnected")
-		}
-		if unreg.BroadcastStatus != nil {
-			s.broadcastControl(unreg.MirrorTargets, unreg.BroadcastStatus)
-		}
+		s.reg.UnregisterPeer(connID)
 		s.logger.Printf("peer disconnected conn_id=%d role=%s node_id=%s", connID, role, nodeID)
 	}()
 
@@ -230,7 +212,7 @@ func (s *Server) readLoop(ctx context.Context, peer *peerConn) {
 func (s *Server) handleTextMessage(peer *peerConn, raw []byte) bool {
 	env, err := protocol.ParseControlEnvelope(raw)
 	if err != nil {
-		s.sendError(peer, "invalid_control", err.Error(), "")
+		s.sendError(peer, "invalid_control", err.Error(), "", "")
 		return false
 	}
 
@@ -245,72 +227,81 @@ func (s *Server) handleMirrorControl(peer *peerConn, msgType string, raw []byte)
 	case protocol.TypeSubscribe:
 		var msg protocol.SubscribeMsg
 		if err := json.Unmarshal(raw, &msg); err != nil || msg.SessionID == "" || msg.AfterLedgerSeq < 0 || (msg.KnownLedgerGen == "" && msg.AfterLedgerSeq != 0) {
-			s.sendError(peer, "invalid_subscribe", "subscribe requires session_id, after_ledger_seq >= 0, and after_ledger_seq == 0 when known_ledger_gen is empty", msg.SessionID)
+			s.sendError(peer, "invalid_subscribe", "subscribe requires session_id, after_ledger_seq >= 0, and after_ledger_seq == 0 when known_ledger_gen is empty", "", msg.SessionID)
 			return false
 		}
-		sub, hostSink, err := s.reg.Subscribe(peer.ConnID(), msg.SessionID)
-		if err != nil {
-			s.sendError(peer, "subscribe_rejected", err.Error(), msg.SessionID)
+		if _, err := s.reg.Subscribe(peer.ConnID(), msg); err != nil {
+			s.sendError(peer, "subscribe_rejected", err.Error(), "", msg.SessionID)
 			return true
 		}
-		s.sendControlOrKick(peer, protocol.SubscribeOKMsg{
-			V:         protocol.ProtocolVersion,
-			Type:      protocol.TypeSubscribeOK,
-			SubID:     sub.SubID,
-			SessionID: sub.SessionID,
-		})
-		// Forward to Host with the Relay-minted monotonically unique sub_id.
-		msg.SubID = sub.SubID
-		s.sendControlOrKick(hostSink, msg)
 		return true
 
 	case protocol.TypeUnsubscribe:
 		var msg protocol.UnsubscribeMsg
 		if err := json.Unmarshal(raw, &msg); err != nil || msg.SubID == "" || msg.SessionID == "" {
-			s.sendError(peer, "invalid_unsubscribe", "unsubscribe requires sub_id and session_id", msg.SessionID)
+			s.sendError(peer, "invalid_unsubscribe", "unsubscribe requires sub_id and session_id", msg.SubID, msg.SessionID)
 			return false
 		}
-		hostSink, err := s.reg.UnsubscribeByMirror(peer.ConnID(), msg.SubID, msg.SessionID)
-		if err != nil {
-			s.sendError(peer, "subscription_denied", err.Error(), msg.SessionID)
+		if err := s.reg.UnsubscribeByMirror(peer.ConnID(), msg.SubID, msg.SessionID); err != nil {
+			s.sendError(peer, "subscription_denied", err.Error(), msg.SubID, msg.SessionID)
 			return true
-		}
-		if hostSink != nil {
-			s.sendControlOrKick(hostSink, msg)
 		}
 		return true
 
 	case protocol.TypeSyncPull:
 		var msg protocol.SyncPullMsg
 		if err := json.Unmarshal(raw, &msg); err != nil || msg.SubID == "" || msg.SessionID == "" || msg.AfterLedgerSeq < 0 || msg.Limit <= 0 {
-			s.sendError(peer, "invalid_sync_pull", "sync.pull requires valid sub_id, session_id, after_ledger_seq >= 0, limit > 0", msg.SessionID)
+			s.sendError(peer, "invalid_sync_pull", "sync.pull requires valid sub_id, session_id, after_ledger_seq >= 0, limit > 0", msg.SubID, msg.SessionID)
 			return false
 		}
 		hostSink, err := s.reg.LookupHostForMirror(peer.ConnID(), msg.SubID, msg.SessionID)
 		if err != nil {
-			s.sendError(peer, "subscription_denied", err.Error(), msg.SessionID)
+			s.sendError(peer, "subscription_denied", err.Error(), msg.SubID, msg.SessionID)
 			return true
 		}
-		s.sendControlOrKick(hostSink, msg)
+		fwd := protocol.SyncPullMsg{
+			V:              protocol.ProtocolVersion,
+			Type:           protocol.TypeSyncPull,
+			SubID:          msg.SubID,
+			SessionID:      msg.SessionID,
+			LedgerGen:      msg.LedgerGen,
+			AfterLedgerSeq: msg.AfterLedgerSeq,
+			Limit:          msg.Limit,
+		}
+		if !s.sendControlOrKick(hostSink, fwd) {
+			s.sendError(peer, "encode_error", "failed to forward sync.pull", msg.SubID, msg.SessionID)
+			return false
+		}
 		return true
 
 	case protocol.TypeLedgerAck:
 		var msg protocol.LedgerAckMsg
 		if err := json.Unmarshal(raw, &msg); err != nil || msg.SubID == "" || msg.SessionID == "" || msg.AckLedgerSeq < 0 {
-			s.sendError(peer, "invalid_ledger_ack", "ledger.ack requires valid sub_id, session_id, ack_ledger_seq >= 0", msg.SessionID)
+			s.sendError(peer, "invalid_ledger_ack", "ledger.ack requires valid sub_id, session_id, ack_ledger_seq >= 0", msg.SubID, msg.SessionID)
 			return false
 		}
 		hostSink, err := s.reg.LookupHostForMirror(peer.ConnID(), msg.SubID, msg.SessionID)
 		if err != nil {
-			s.sendError(peer, "subscription_denied", err.Error(), msg.SessionID)
+			s.sendError(peer, "subscription_denied", err.Error(), msg.SubID, msg.SessionID)
 			return true
 		}
-		s.sendControlOrKick(hostSink, msg)
+		fwd := protocol.LedgerAckMsg{
+			V:            protocol.ProtocolVersion,
+			Type:         protocol.TypeLedgerAck,
+			SubID:        msg.SubID,
+			SessionID:    msg.SessionID,
+			LedgerGen:    msg.LedgerGen,
+			AckLedgerSeq: msg.AckLedgerSeq,
+		}
+		if !s.sendControlOrKick(hostSink, fwd) {
+			s.sendError(peer, "encode_error", "failed to forward ledger.ack", msg.SubID, msg.SessionID)
+			return false
+		}
 		return true
 
 	default:
 		// Strict Batch 2A read-only enforcement: mirrors cannot send host-only control messages.
-		s.sendError(peer, "forbidden_for_mirror", fmt.Sprintf("mirror role cannot send %q", msgType), "")
+		s.sendError(peer, "forbidden_for_mirror", fmt.Sprintf("mirror role cannot send %q", msgType), "", "")
 		return false
 	}
 }
@@ -320,75 +311,123 @@ func (s *Server) handleHostControl(peer *peerConn, msgType string, raw []byte) b
 	case protocol.TypeHostRegister:
 		var msg protocol.HostRegisterMsg
 		if err := json.Unmarshal(raw, &msg); err != nil {
-			s.sendError(peer, "invalid_host_register", err.Error(), "")
+			s.sendError(peer, "invalid_host_register", err.Error(), "", "")
 			return false
 		}
-		upd, err := s.reg.UpdateHostSessions(peer.ConnID(), msg.Sessions)
-		if err != nil {
-			s.sendError(peer, "host_register_rejected", err.Error(), "")
-			return false
+		if err := s.reg.UpdateHostSessions(peer.ConnID(), msg.Sessions); err != nil {
+			code := "host_register_rejected"
+			if errors.Is(err, registry.ErrRosterTooLarge) {
+				code = "roster_too_large"
+			}
+			s.sendError(peer, code, err.Error(), "", "")
+			// Keep connection alive on roster_too_large so host can trim/paginate,
+			// preserving the previous valid roster in registry.
+			return errors.Is(err, registry.ErrRosterTooLarge)
 		}
-		for _, rev := range upd.RevokedForMirrors {
-			s.sendSubClosed(rev.Target, rev.Sub.SubID, rev.Sub.SessionID, "session_unregistered")
-		}
-		s.broadcastControl(upd.MirrorTargets, upd.BroadcastStatus)
 		return true
 
 	case protocol.TypeSessionMeta:
 		var msg protocol.SessionMetaMsg
 		if err := json.Unmarshal(raw, &msg); err != nil {
-			s.sendError(peer, "invalid_session_meta", err.Error(), "")
+			s.sendError(peer, "invalid_session_meta", err.Error(), "", "")
 			return false
 		}
-		mirrors, allowed, err := s.reg.ApplyHostSessionMeta(peer.ConnID(), msg)
-		if err != nil {
-			s.sendError(peer, "session_meta_rejected", err.Error(), msg.SessionID)
+		if err := s.reg.ApplyHostSessionMeta(peer.ConnID(), msg); err != nil {
+			s.sendError(peer, "session_meta_rejected", err.Error(), "", msg.SessionID)
 			return false
-		}
-		if allowed {
-			s.broadcastRawControl(mirrors, raw)
 		}
 		return true
 
 	case protocol.TypeSyncPage:
 		var msg protocol.SyncPageMsg
 		if err := json.Unmarshal(raw, &msg); err != nil || msg.SubID == "" || msg.SessionID == "" {
-			s.sendError(peer, "invalid_sync_page", "sync.page requires non-empty sub_id and session_id", msg.SessionID)
+			s.sendError(peer, "invalid_sync_page", "sync.page requires non-empty sub_id and session_id", msg.SubID, msg.SessionID)
 			return false
 		}
 		mirrorSink, status := s.reg.LookupMirrorForHost(peer.ConnID(), msg.SubID, msg.SessionID)
 		switch status {
 		case registry.LookupFound:
-			if !mirrorSink.SendControl(copyBytes(raw)) {
-				mirrorSink.Kick("slow_subscriber_control_overflow")
+			fwd := protocol.SyncPageMsg{
+				V:                    protocol.ProtocolVersion,
+				Type:                 protocol.TypeSyncPage,
+				SubID:                msg.SubID,
+				SessionID:            msg.SessionID,
+				AuthorityNodeID:      msg.AuthorityNodeID,
+				LedgerGen:            msg.LedgerGen,
+				HaveFromSeq:          msg.HaveFromSeq,
+				AsOfLedgerSeq:        msg.AsOfLedgerSeq,
+				EventCount:           msg.EventCount,
+				HasMore:              msg.HasMore,
+				WorkspaceDisplayName: msg.WorkspaceDisplayName,
+				Title:                msg.Title,
+				Status:               msg.Status,
+				LastActiveMs:         msg.LastActiveMs,
+				DeletedAtMs:          msg.DeletedAtMs,
+			}
+			if !s.sendControlOrKick(mirrorSink, fwd) {
+				s.sendError(peer, "encode_error", "sync.page exceeds 64 KiB control cap", msg.SubID, msg.SessionID)
+				return false
 			}
 			return true
 		case registry.LookupRevoked:
 			// Late in-flight frame after mirror disconnect; drop quietly without disrupting host.
 			return true
 		default:
-			s.sendError(peer, "subscription_mismatch", "sync.page sub_id/session_id mismatch", msg.SessionID)
+			s.sendError(peer, "subscription_mismatch", "sync.page sub_id/session_id mismatch", msg.SubID, msg.SessionID)
 			return false
 		}
 
 	case protocol.TypeError:
-		// Non-fatal informational error from host; log without breaking host connection.
+		var msg protocol.ErrorMsg
+		if err := json.Unmarshal(raw, &msg); err != nil || strings.TrimSpace(msg.Code) == "" {
+			s.sendError(peer, "invalid_error", "error message requires non-empty code", "", "")
+			return false
+		}
+		if msg.SubID != "" {
+			if msg.SessionID == "" {
+				s.sendError(peer, "invalid_error", "subscription-scoped error requires session_id", msg.SubID, "")
+				return false
+			}
+			mirrorSink, status := s.reg.LookupMirrorForHost(peer.ConnID(), msg.SubID, msg.SessionID)
+			switch status {
+			case registry.LookupFound:
+				fwd := protocol.ErrorMsg{
+					V:         protocol.ProtocolVersion,
+					Type:      protocol.TypeError,
+					Code:      msg.Code,
+					Message:   msg.Message,
+					SubID:     msg.SubID,
+					SessionID: msg.SessionID,
+				}
+				if !s.sendControlOrKick(mirrorSink, fwd) {
+					s.sendError(peer, "encode_error", "error message exceeds 64 KiB control cap", msg.SubID, msg.SessionID)
+					return false
+				}
+				return true
+			case registry.LookupRevoked:
+				return true
+			default:
+				s.sendError(peer, "subscription_mismatch", "error sub_id/session_id mismatch", msg.SubID, msg.SessionID)
+				return false
+			}
+		}
+		s.logger.Printf("host reported error conn_id=%d code=%s session_id=%s", peer.ConnID(), msg.Code, msg.SessionID)
 		return true
 
 	default:
-		s.sendError(peer, "unsupported_host_control", fmt.Sprintf("host cannot send %q", msgType), "")
+		s.sendError(peer, "unsupported_host_control", fmt.Sprintf("host cannot send %q", msgType), "", "")
 		return false
 	}
 }
 
 func (s *Server) handleBinaryMessage(peer *peerConn, raw []byte) bool {
 	if peer.Role() != protocol.RoleHost {
-		s.sendError(peer, "forbidden_for_mirror", "mirror role cannot send binary data frames", "")
+		s.sendError(peer, "forbidden_for_mirror", "mirror role cannot send binary data frames", "", "")
 		return false
 	}
 	hdr, _, err := protocol.ParseBinaryFrame(raw)
 	if err != nil {
-		s.sendError(peer, "invalid_binary_frame", err.Error(), "")
+		s.sendError(peer, "invalid_binary_frame", err.Error(), "", "")
 		return false
 	}
 
@@ -406,56 +445,30 @@ func (s *Server) handleBinaryMessage(peer *peerConn, raw []byte) bool {
 		// Mirror already disconnected or session unregistered; drop late in-flight frame.
 		return true
 	default:
-		s.sendError(peer, "subscription_mismatch", "binary frame sub_id/session_id mismatch", hdr.SessionID)
+		s.sendError(peer, "subscription_mismatch", "binary frame sub_id/session_id mismatch", hdr.SubID, hdr.SessionID)
 		return false
 	}
 }
 
-func (s *Server) sendControlOrKick(target registry.PeerSink, msg any) {
+func (s *Server) sendControlOrKick(target registry.PeerSink, msg any) bool {
 	raw, err := protocol.EncodeControl(msg)
 	if err != nil {
-		return
+		s.logger.Printf("control encode failed target_conn_id=%d err=%v", target.ConnID(), err)
+		return false
 	}
 	if !target.SendControl(raw) {
 		target.Kick("slow_peer_control_overflow")
 	}
+	return true
 }
 
-func (s *Server) broadcastControl(targets []registry.PeerSink, msg any) {
-	if len(targets) == 0 {
-		return
-	}
-	raw, err := protocol.EncodeControl(msg)
-	if err != nil {
-		return
-	}
-	s.broadcastRawControl(targets, raw)
-}
-
-func (s *Server) broadcastRawControl(targets []registry.PeerSink, raw []byte) {
-	for _, target := range targets {
-		if !target.SendControl(copyBytes(raw)) {
-			target.Kick("slow_mirror_broadcast_overflow")
-		}
-	}
-}
-
-func (s *Server) sendSubClosed(target registry.PeerSink, subID, sessionID, reason string) {
-	s.sendControlOrKick(target, protocol.SubClosedMsg{
-		V:         protocol.ProtocolVersion,
-		Type:      protocol.TypeSubClosed,
-		SubID:     subID,
-		SessionID: sessionID,
-		Reason:    reason,
-	})
-}
-
-func (s *Server) sendError(target registry.PeerSink, code, message, sessionID string) {
-	s.sendControlOrKick(target, protocol.ErrorMsg{
+func (s *Server) sendError(target registry.PeerSink, code, message, subID, sessionID string) {
+	_ = s.sendControlOrKick(target, protocol.ErrorMsg{
 		V:         protocol.ProtocolVersion,
 		Type:      protocol.TypeError,
 		Code:      code,
 		Message:   message,
+		SubID:     subID,
 		SessionID: sessionID,
 	})
 }

@@ -12,15 +12,19 @@ import (
 )
 
 var (
-	ErrNotActiveHost      = errors.New("sender is not the active host")
-	ErrNoActiveHost       = errors.New("no active host connected")
-	ErrUnauthorizedRole   = errors.New("connection role is not authorized for this operation")
-	ErrSessionUnavailable = errors.New("session is not published by active host")
-	ErrSubscriptionDenied = errors.New("subscription binding mismatch")
+	ErrNotActiveHost       = errors.New("sender is not the active host")
+	ErrNoActiveHost        = errors.New("no active host connected")
+	ErrUnauthorizedRole    = errors.New("connection role is not authorized for this operation")
+	ErrSessionUnavailable  = errors.New("session is not published by active host")
+	ErrSubscriptionDenied  = errors.New("subscription binding mismatch")
+	ErrRosterTooLarge      = errors.New("peer.status broadcast exceeds 64 KiB control message cap")
+	ErrSessionMetaMismatch = errors.New("session.meta authority_node_id or ledger_gen does not match registered session")
 )
 
 // PeerSink is the transport-agnostic handle held by Registry for each live peer.
-// All implementations MUST be non-blocking; Registry never invokes network I/O under its lock.
+// All methods MUST be strictly non-blocking (O(1) bounded channel enqueue or
+// async close signal) so Registry can linearize state mutations with FIFO
+// notification enqueue under its lock while performing ZERO network I/O.
 type PeerSink interface {
 	ConnID() uint64
 	NodeID() string
@@ -39,36 +43,6 @@ type Subscription struct {
 	SessionID    string
 }
 
-// RevokedSub pairs a revoked Subscription with the surviving peer sink to notify.
-type RevokedSub struct {
-	Sub    Subscription
-	Target PeerSink
-}
-
-// RegisterResult returns actions for the transport layer to perform outside the lock.
-type RegisterResult struct {
-	SupersededHost    PeerSink
-	RevokedForMirrors []RevokedSub
-	BroadcastStatus   *protocol.PeerStatusMsg
-	MirrorTargets     []PeerSink
-	InitialStatus     *protocol.PeerStatusMsg
-}
-
-// HostRosterUpdateResult returns fan-out targets after a host.register update.
-type HostRosterUpdateResult struct {
-	RevokedForMirrors []RevokedSub
-	BroadcastStatus   protocol.PeerStatusMsg
-	MirrorTargets     []PeerSink
-}
-
-// UnregisterResult returns cleanup notifications after any peer disconnects.
-type UnregisterResult struct {
-	RevokedForHost    []RevokedSub
-	RevokedForMirrors []RevokedSub
-	BroadcastStatus   *protocol.PeerStatusMsg
-	MirrorTargets     []PeerSink
-}
-
 // LookupStatus classifies Host->Mirror sub_id routing lookups so late frames for
 // a recently revoked sub_id are silently dropped without kicking the active Host.
 type LookupStatus int
@@ -81,6 +55,11 @@ const (
 
 // Registry is the pure-memory, mutex-protected owner of live connections,
 // active Host session roster, and active Mirror subscriptions.
+//
+// State updates and their corresponding FIFO control enqueues execute under the
+// same mutex so concurrent host takeovers, disconnects, and subscriptions can
+// never deliver notifications out of causal order; actual WebSocket I/O runs
+// outside the lock in each peer's independent writer goroutine.
 type Registry struct {
 	mu              sync.Mutex
 	nextConnSeq     uint64
@@ -122,157 +101,243 @@ func (r *Registry) NextConnID() uint64 {
 	return r.nextConnSeq
 }
 
-// RegisterPeer binds an authenticated peer into the live registry.
-// If a new Host connects while an older Host is active, the older Host is
-// atomically superseded and returned for non-blocking teardown outside the lock.
-func (r *Registry) RegisterPeer(sink PeerSink) RegisterResult {
+// RegisterPeer binds an authenticated peer into the live registry and atomically
+// enqueues initial/broadcast notifications in exact causal order.
+func (r *Registry) RegisterPeer(sink PeerSink) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.peers[sink.ConnID()] = sink
 
 	if sink.Role() == protocol.RoleMirror {
-		status := r.buildPeerStatusLocked()
-		return RegisterResult{InitialStatus: &status}
+		statusBytes, err := protocol.EncodeControl(r.buildPeerStatusLocked(r.hostSessions))
+		if err != nil {
+			delete(r.peers, sink.ConnID())
+			return err
+		}
+		enqueueControlOrKick(sink, statusBytes, "slow_mirror_initial_status")
+		return nil
 	}
 
 	// Host registration: supersede any previous active host cleanly.
-	var res RegisterResult
+	var oldHost PeerSink
 	if r.activeHostConnID != 0 && r.activeHostConnID != sink.ConnID() {
-		if oldHost, ok := r.peers[r.activeHostConnID]; ok {
-			res.SupersededHost = oldHost
-		}
-		res.RevokedForMirrors = r.revokeAllSubsLocked()
+		oldHost = r.peers[r.activeHostConnID]
+		r.revokeAllSubsLocked("host_replaced")
 	}
 
 	r.activeHostConnID = sink.ConnID()
 	r.activeHostNodeID = sink.NodeID()
 	r.hostSessions = make(map[string]protocol.SessionSummary)
 
-	status := r.buildPeerStatusLocked()
-	res.BroadcastStatus = &status
-	res.MirrorTargets = r.allMirrorSinksLocked()
-	return res
+	statusBytes, err := protocol.EncodeControl(r.buildPeerStatusLocked(r.hostSessions))
+	if err == nil {
+		for _, mirror := range r.allMirrorSinksLocked() {
+			enqueueControlOrKick(mirror, statusBytes, "slow_mirror_host_online")
+		}
+	}
+	if oldHost != nil {
+		oldHost.Kick("superseded_by_new_host")
+	}
+	return nil
 }
 
 // UpdateHostSessions replaces the active Host's published session roster.
-// Strictly verifies connID == activeHostConnID so a superseded Host cannot
-// clobber the current Host's roster.
-func (r *Registry) UpdateHostSessions(hostConnID uint64, incoming []protocol.SessionSummary) (HostRosterUpdateResult, error) {
+// Pre-validates that the resulting peer.status broadcast fits within the 64 KiB
+// control message cap BEFORE mutating state; rejects and preserves the previous
+// roster if over budget.
+func (r *Registry) UpdateHostSessions(hostConnID uint64, incoming []protocol.SessionSummary) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if r.activeHostConnID == 0 || r.activeHostConnID != hostConnID {
-		return HostRosterUpdateResult{}, ErrNotActiveHost
+		return ErrNotActiveHost
 	}
 
 	next := make(map[string]protocol.SessionSummary, len(incoming))
 	for _, s := range incoming {
 		if s.SessionID == "" || s.AuthorityNodeID == "" || s.LedgerGen == "" {
-			return HostRosterUpdateResult{}, errors.New("host.register session requires non-empty session_id, authority_node_id, and ledger_gen")
+			return errors.New("host.register session requires non-empty session_id, authority_node_id, and ledger_gen")
 		}
 		if len(r.allowedSessions) > 0 && !r.allowedSessions[s.SessionID] {
 			continue
 		}
 		next[s.SessionID] = s
 	}
+
+	// Validate final outbound peer.status size BEFORE committing the new roster.
+	statusBytes, err := protocol.EncodeControl(r.buildPeerStatusLocked(next))
+	if err != nil {
+		return ErrRosterTooLarge
+	}
+
 	r.hostSessions = next
 
-	var revoked []RevokedSub
 	for subID, sub := range r.subs {
 		if sub.HostConnID == hostConnID {
 			if _, stillPresent := next[sub.SessionID]; !stillPresent {
 				delete(r.subs, subID)
 				if mirrorSink, ok := r.peers[sub.MirrorConnID]; ok {
-					revoked = append(revoked, RevokedSub{Sub: sub, Target: mirrorSink})
+					enqueueSubClosed(mirrorSink, sub.SubID, sub.SessionID, "session_unregistered")
 				}
 			}
 		}
 	}
 
-	return HostRosterUpdateResult{
-		RevokedForMirrors: revoked,
-		BroadcastStatus:   r.buildPeerStatusLocked(),
-		MirrorTargets:     r.allMirrorSinksLocked(),
-	}, nil
+	for _, mirror := range r.allMirrorSinksLocked() {
+		enqueueControlOrKick(mirror, statusBytes, "slow_mirror_roster_update")
+	}
+	return nil
 }
 
-// ApplyHostSessionMeta verifies the sender is the active Host, updates its
-// in-memory session summary if authorized, and returns all connected mirrors
-// for broadcast (session.meta carries no sub_id per contract).
-func (r *Registry) ApplyHostSessionMeta(hostConnID uint64, meta protocol.SessionMetaMsg) ([]PeerSink, bool, error) {
+// ApplyHostSessionMeta validates and broadcasts a non-seq session.meta update.
+// - Unregistered or withdrawn sessions produce ZERO outbound broadcast.
+// - Authority node ID and ledger_gen MUST match the registered session (contract:
+//   session.meta never rotates ledger_gen or reassigns authority).
+// - Re-encodes the validated SessionMetaMsg struct so unvalidated extra JSON
+//   fields are never forwarded.
+func (r *Registry) ApplyHostSessionMeta(hostConnID uint64, meta protocol.SessionMetaMsg) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if r.activeHostConnID == 0 || r.activeHostConnID != hostConnID {
-		return nil, false, ErrNotActiveHost
+		return ErrNotActiveHost
 	}
 	if meta.SessionID == "" || meta.AuthorityNodeID == "" || meta.LedgerGen == "" {
-		return nil, false, errors.New("session.meta requires non-empty session_id, authority_node_id, and ledger_gen")
+		return errors.New("session.meta requires non-empty session_id, authority_node_id, and ledger_gen")
 	}
-	if len(r.allowedSessions) > 0 && !r.allowedSessions[meta.SessionID] {
-		return nil, false, nil
+	existing, published := r.hostSessions[meta.SessionID]
+	if !published {
+		// Unregistered or previously withdrawn session: zero outbound broadcast.
+		return nil
 	}
-
-	if existing, ok := r.hostSessions[meta.SessionID]; ok {
-		existing.AuthorityNodeID = meta.AuthorityNodeID
-		existing.LedgerGen = meta.LedgerGen
-		existing.AsOfLedgerSeq = meta.AsOfLedgerSeq
-		existing.WorkspaceDisplayName = meta.WorkspaceDisplayName
-		existing.Title = meta.Title
-		existing.Status = meta.Status
-		existing.LastActiveMs = meta.LastActiveMs
-		existing.DeletedAtMs = meta.DeletedAtMs
-		r.hostSessions[meta.SessionID] = existing
+	if meta.AuthorityNodeID != existing.AuthorityNodeID || meta.LedgerGen != existing.LedgerGen {
+		return ErrSessionMetaMismatch
+	}
+	if meta.AsOfLedgerSeq < existing.AsOfLedgerSeq {
+		// Stale metadata snapshot: do not regress cached roster or broadcast.
+		return nil
 	}
 
-	return r.allMirrorSinksLocked(), true, nil
+	sanitized := protocol.SessionMetaMsg{
+		V:                    protocol.ProtocolVersion,
+		Type:                 protocol.TypeSessionMeta,
+		SessionID:            meta.SessionID,
+		AuthorityNodeID:      existing.AuthorityNodeID,
+		LedgerGen:            existing.LedgerGen,
+		AsOfLedgerSeq:        meta.AsOfLedgerSeq,
+		WorkspaceDisplayName: meta.WorkspaceDisplayName,
+		Title:                meta.Title,
+		Status:               meta.Status,
+		LastActiveMs:         meta.LastActiveMs,
+		DeletedAtMs:          meta.DeletedAtMs,
+	}
+	// Preserve same-generation soft-delete monotonicity on cached roster too.
+	if existing.DeletedAtMs != nil {
+		sanitized.DeletedAtMs = existing.DeletedAtMs
+	}
+	wireBytes, err := protocol.EncodeControl(sanitized)
+	if err != nil {
+		return err
+	}
+
+	existing.AsOfLedgerSeq = sanitized.AsOfLedgerSeq
+	existing.WorkspaceDisplayName = sanitized.WorkspaceDisplayName
+	existing.Title = sanitized.Title
+	existing.Status = sanitized.Status
+	if sanitized.LastActiveMs > existing.LastActiveMs {
+		existing.LastActiveMs = sanitized.LastActiveMs
+	}
+	existing.DeletedAtMs = sanitized.DeletedAtMs
+	r.hostSessions[meta.SessionID] = existing
+
+	for _, mirror := range r.allMirrorSinksLocked() {
+		enqueueControlOrKick(mirror, wireBytes, "slow_mirror_session_meta")
+	}
+	return nil
 }
 
 // Subscribe mints a strictly monotonic, never-reused sub_id binding
-// (mirrorConnID, activeHostConnID, sessionID).
-func (r *Registry) Subscribe(mirrorConnID uint64, sessionID string) (Subscription, PeerSink, error) {
+// (mirrorConnID, activeHostConnID, sessionID) and atomically enqueues
+// subscribe.ok (to Mirror) and subscribe (to Host) in causal order.
+func (r *Registry) Subscribe(mirrorConnID uint64, req protocol.SubscribeMsg) (Subscription, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	mirror, ok := r.peers[mirrorConnID]
-	if !ok || mirror.Role() != protocol.RoleMirror {
-		return Subscription{}, nil, ErrUnauthorizedRole
+	mirrorSink, ok := r.peers[mirrorConnID]
+	if !ok || mirrorSink.Role() != protocol.RoleMirror {
+		return Subscription{}, ErrUnauthorizedRole
 	}
 	if r.activeHostConnID == 0 {
-		return Subscription{}, nil, ErrNoActiveHost
+		return Subscription{}, ErrNoActiveHost
 	}
-	if _, ok := r.hostSessions[sessionID]; !ok {
-		return Subscription{}, nil, ErrSessionUnavailable
+	if _, ok := r.hostSessions[req.SessionID]; !ok {
+		return Subscription{}, ErrSessionUnavailable
 	}
 	hostSink, ok := r.peers[r.activeHostConnID]
 	if !ok {
-		return Subscription{}, nil, ErrNoActiveHost
+		return Subscription{}, ErrNoActiveHost
 	}
 
 	r.nextSubSeq++
 	subID := fmt.Sprintf("sub-%d", r.nextSubSeq)
+
+	okBytes, err := protocol.EncodeControl(protocol.SubscribeOKMsg{
+		V:         protocol.ProtocolVersion,
+		Type:      protocol.TypeSubscribeOK,
+		SubID:     subID,
+		SessionID: req.SessionID,
+	})
+	if err != nil {
+		return Subscription{}, err
+	}
+	fwdBytes, err := protocol.EncodeControl(protocol.SubscribeMsg{
+		V:              protocol.ProtocolVersion,
+		Type:           protocol.TypeSubscribe,
+		SubID:          subID,
+		SessionID:      req.SessionID,
+		AfterLedgerSeq: req.AfterLedgerSeq,
+		KnownLedgerGen: req.KnownLedgerGen,
+	})
+	if err != nil {
+		return Subscription{}, err
+	}
+
 	sub := Subscription{
 		SubID:        subID,
 		MirrorConnID: mirrorConnID,
 		HostConnID:   r.activeHostConnID,
-		SessionID:    sessionID,
+		SessionID:    req.SessionID,
 	}
 	r.subs[subID] = sub
-	return sub, hostSink, nil
+
+	enqueueControlOrKick(mirrorSink, okBytes, "slow_mirror_subscribe_ok")
+	enqueueControlOrKick(hostSink, fwdBytes, "slow_host_subscribe")
+	return sub, nil
 }
 
-// UnsubscribeByMirror removes a mirror-owned subscription and returns the bound Host sink.
-func (r *Registry) UnsubscribeByMirror(mirrorConnID uint64, subID, sessionID string) (PeerSink, error) {
+// UnsubscribeByMirror removes a mirror-owned subscription and atomically
+// enqueues unsubscribe to the bound Host in causal order.
+func (r *Registry) UnsubscribeByMirror(mirrorConnID uint64, subID, sessionID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	sub, ok := r.subs[subID]
 	if !ok || sub.MirrorConnID != mirrorConnID || sub.SessionID != sessionID {
-		return nil, ErrSubscriptionDenied
+		return ErrSubscriptionDenied
 	}
 	delete(r.subs, subID)
-	return r.peers[sub.HostConnID], nil
+	if hostSink, ok := r.peers[sub.HostConnID]; ok {
+		if raw, err := protocol.EncodeControl(protocol.UnsubscribeMsg{
+			V:         protocol.ProtocolVersion,
+			Type:      protocol.TypeUnsubscribe,
+			SubID:     subID,
+			SessionID: sessionID,
+		}); err == nil {
+			enqueueControlOrKick(hostSink, raw, "slow_host_unsubscribe")
+		}
+	}
+	return nil
 }
 
 // LookupHostForMirror validates a Mirror->Host routed frame against the active sub_id binding.
@@ -319,37 +384,44 @@ func (r *Registry) LookupMirrorForHost(hostConnID uint64, subID, sessionID strin
 	return mirrorSink, LookupFound
 }
 
-// UnregisterPeer removes a disconnected peer and revokes its bound subscriptions.
-// If connID was an already-superseded Host, the current active Host's roster is left untouched.
-func (r *Registry) UnregisterPeer(connID uint64) UnregisterResult {
+// UnregisterPeer removes a disconnected peer, revokes its bound subscriptions,
+// and atomically enqueues cleanup notifications in strict causal order.
+// If connID was an already-superseded Host, the current active Host's roster is untouched.
+func (r *Registry) UnregisterPeer(connID uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	sink, exists := r.peers[connID]
 	if !exists {
-		return UnregisterResult{}
+		return
 	}
 	delete(r.peers, connID)
 
 	if sink.Role() == protocol.RoleMirror {
-		var revokedForHost []RevokedSub
 		for subID, sub := range r.subs {
 			if sub.MirrorConnID == connID {
 				delete(r.subs, subID)
 				if hostSink, ok := r.peers[sub.HostConnID]; ok {
-					revokedForHost = append(revokedForHost, RevokedSub{Sub: sub, Target: hostSink})
+					if raw, err := protocol.EncodeControl(protocol.UnsubscribeMsg{
+						V:         protocol.ProtocolVersion,
+						Type:      protocol.TypeUnsubscribe,
+						SubID:     sub.SubID,
+						SessionID: sub.SessionID,
+					}); err == nil {
+						enqueueControlOrKick(hostSink, raw, "slow_host_mirror_disconnect")
+					}
 				}
 			}
 		}
-		return UnregisterResult{RevokedForHost: revokedForHost}
+		return
 	}
 
 	// Only clear the active host roster if this exact connID is still the active host.
 	if r.activeHostConnID != connID {
-		return UnregisterResult{}
+		return
 	}
 
-	revokedForMirrors := r.revokeAllSubsLocked()
+	r.revokeAllSubsLocked("host_disconnected")
 	prevHostNodeID := r.activeHostNodeID
 	r.activeHostConnID = 0
 	r.activeHostNodeID = ""
@@ -362,33 +434,36 @@ func (r *Registry) UnregisterPeer(connID uint64) UnregisterResult {
 		Online:     false,
 		Sessions:   []protocol.SessionSummary{},
 	}
-	return UnregisterResult{
-		RevokedForMirrors: revokedForMirrors,
-		BroadcastStatus:   &offline,
-		MirrorTargets:     r.allMirrorSinksLocked(),
+	if raw, err := protocol.EncodeControl(offline); err == nil {
+		for _, mirror := range r.allMirrorSinksLocked() {
+			enqueueControlOrKick(mirror, raw, "slow_mirror_host_offline")
+		}
 	}
 }
 
-func (r *Registry) revokeAllSubsLocked() []RevokedSub {
-	var revoked []RevokedSub
+// CloseAll asynchronously tears down every currently connected WebSocket peer
+// (used on server shutdown because http.Server.Shutdown does not close hijacked
+// WebSocket connections).
+func (r *Registry) CloseAll(reason string) {
+	r.mu.Lock()
+	sinks := make([]PeerSink, 0, len(r.peers))
+	for _, p := range r.peers {
+		sinks = append(sinks, p)
+	}
+	r.mu.Unlock()
+
+	for _, p := range sinks {
+		p.Kick(reason)
+	}
+}
+
+func (r *Registry) revokeAllSubsLocked(reason string) {
 	for subID, sub := range r.subs {
 		delete(r.subs, subID)
 		if mirrorSink, ok := r.peers[sub.MirrorConnID]; ok {
-			revoked = append(revoked, RevokedSub{Sub: sub, Target: mirrorSink})
+			enqueueSubClosed(mirrorSink, sub.SubID, sub.SessionID, reason)
 		}
 	}
-	return revoked
-}
-
-func parseSubSeq(subID string) (uint64, bool) {
-	if !strings.HasPrefix(subID, "sub-") {
-		return 0, false
-	}
-	n, err := strconv.ParseUint(subID[len("sub-"):], 10, 64)
-	if err != nil || n == 0 {
-		return 0, false
-	}
-	return n, true
 }
 
 func (r *Registry) allMirrorSinksLocked() []PeerSink {
@@ -401,9 +476,9 @@ func (r *Registry) allMirrorSinksLocked() []PeerSink {
 	return out
 }
 
-func (r *Registry) buildPeerStatusLocked() protocol.PeerStatusMsg {
-	sessions := make([]protocol.SessionSummary, 0, len(r.hostSessions))
-	for _, s := range r.hostSessions {
+func (r *Registry) buildPeerStatusLocked(sessionMap map[string]protocol.SessionSummary) protocol.PeerStatusMsg {
+	sessions := make([]protocol.SessionSummary, 0, len(sessionMap))
+	for _, s := range sessionMap {
 		sessions = append(sessions, s)
 	}
 	sort.Slice(sessions, func(i, j int) bool {
@@ -419,4 +494,36 @@ func (r *Registry) buildPeerStatusLocked() protocol.PeerStatusMsg {
 		Online:     r.activeHostConnID != 0,
 		Sessions:   sessions,
 	}
+}
+
+func enqueueControlOrKick(target PeerSink, payload []byte, kickReason string) {
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	if !target.SendControl(cp) {
+		target.Kick(kickReason)
+	}
+}
+
+func enqueueSubClosed(target PeerSink, subID, sessionID, reason string) {
+	raw, err := protocol.EncodeControl(protocol.SubClosedMsg{
+		V:         protocol.ProtocolVersion,
+		Type:      protocol.TypeSubClosed,
+		SubID:     subID,
+		SessionID: sessionID,
+		Reason:    reason,
+	})
+	if err == nil {
+		enqueueControlOrKick(target, raw, "slow_mirror_sub_closed")
+	}
+}
+
+func parseSubSeq(subID string) (uint64, bool) {
+	if !strings.HasPrefix(subID, "sub-") {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(subID[len("sub-"):], 10, 64)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	return n, true
 }

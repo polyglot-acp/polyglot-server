@@ -238,11 +238,14 @@ type LedgerAckMsg struct {
 }
 
 // ErrorMsg conveys a structured non-sensitive protocol rejection.
+// When sent by Host for a specific subscription failure, SubID and SessionID
+// route the termination notice exclusively to that bound Mirror.
 type ErrorMsg struct {
 	V         int    `json:"v"`
 	Type      string `json:"type"`
 	Code      string `json:"code"`
 	Message   string `json:"message"`
+	SubID     string `json:"sub_id,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
 }
 

@@ -37,7 +37,7 @@ One-page wire specification for local-network relay between **Desktop (Sole Auth
 | `sync.page` | Host → Relay → Mirror | `v`, `sub_id`, `session_id`, `authority_node_id`, `ledger_gen`, `have_from_seq`, `as_of_ledger_seq`, `event_count`, `has_more`, `workspace_display_name`, `title`, `status`, `last_active_ms`, `deleted_at_ms` | Authoritative page header ALWAYS sent strictly **before** the `event_count` complete reassembled durable `v2.1` envelopes of that slice (`event_count` counts complete logical envelopes, NOT raw WebSocket chunk messages). See Section 4 for generation-rotation cursor rules. |
 | `session.meta` | Host → Relay → Mirror | `v`, `session_id`, `authority_node_id`, `ledger_gen`, `as_of_ledger_seq`, `workspace_display_name`, `title`, `status`, `last_active_ms`, `deleted_at_ms` | Broadcast on non-seq metadata mutations (rename, soft-delete, startup crash reconciliation). Never rotates `ledger_gen`. |
 | `ledger.ack` | Mirror → Relay → Host | `v`, `sub_id`, `session_id`, `ledger_gen`, `ack_ledger_seq` | Sent ONLY after SQLite mirror commit succeeds. |
-| `error` | Relay / Host → Peer | `v`, `code`, `message`, `session_id?` | Structured non-sensitive protocol rejection. |
+| `error` | Relay / Host → Peer | `v`, `code`, `message`, `sub_id?`, `session_id?` | Structured non-sensitive protocol rejection. When sent by Host with `sub_id` + `session_id`, Relay verifies the active `(sub_id, host_conn_id, session_id)` binding and forwards exclusively to that bound Mirror to terminate a failed pull/catch-up cleanly. |
 
 ## 4. Generation-Mismatch & Catch-Up Ordering
 
