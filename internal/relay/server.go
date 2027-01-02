@@ -333,8 +333,12 @@ func (s *Server) handleHostControl(peer *peerConn, msgType string, raw []byte) b
 			return false
 		}
 		if err := s.reg.ApplyHostSessionMeta(peer.ConnID(), msg); err != nil {
-			s.sendError(peer, "session_meta_rejected", err.Error(), "", msg.SessionID)
-			return false
+			code := "session_meta_rejected"
+			if errors.Is(err, registry.ErrRosterTooLarge) {
+				code = "roster_too_large"
+			}
+			s.sendError(peer, code, err.Error(), "", msg.SessionID)
+			return errors.Is(err, registry.ErrRosterTooLarge)
 		}
 		return true
 

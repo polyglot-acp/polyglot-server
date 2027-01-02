@@ -241,15 +241,29 @@ func (r *Registry) ApplyHostSessionMeta(hostConnID uint64, meta protocol.Session
 		return err
 	}
 
-	existing.AsOfLedgerSeq = sanitized.AsOfLedgerSeq
-	existing.WorkspaceDisplayName = sanitized.WorkspaceDisplayName
-	existing.Title = sanitized.Title
-	existing.Status = sanitized.Status
-	if sanitized.LastActiveMs > existing.LastActiveMs {
-		existing.LastActiveMs = sanitized.LastActiveMs
+	updated := existing
+	updated.AsOfLedgerSeq = sanitized.AsOfLedgerSeq
+	updated.WorkspaceDisplayName = sanitized.WorkspaceDisplayName
+	updated.Title = sanitized.Title
+	updated.Status = sanitized.Status
+	if sanitized.LastActiveMs > updated.LastActiveMs {
+		updated.LastActiveMs = sanitized.LastActiveMs
 	}
-	existing.DeletedAtMs = sanitized.DeletedAtMs
-	r.hostSessions[meta.SessionID] = existing
+	updated.DeletedAtMs = sanitized.DeletedAtMs
+
+	// Preserve the exact same 64 KiB full-roster invariant as host.register:
+	// verify the updated full peer.status still encodes within 64 KiB BEFORE
+	// committing so a rename/soft-delete can never lock out newly connecting mirrors.
+	candidate := make(map[string]protocol.SessionSummary, len(r.hostSessions))
+	for k, v := range r.hostSessions {
+		candidate[k] = v
+	}
+	candidate[meta.SessionID] = updated
+	if _, err := protocol.EncodeControl(r.buildPeerStatusLocked(candidate)); err != nil {
+		return ErrRosterTooLarge
+	}
+
+	r.hostSessions[meta.SessionID] = updated
 
 	for _, mirror := range r.allMirrorSinksLocked() {
 		enqueueControlOrKick(mirror, wireBytes, "slow_mirror_session_meta")
