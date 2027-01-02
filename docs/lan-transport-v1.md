@@ -15,11 +15,11 @@ One-page wire specification for local-network relay between **Desktop (Sole Auth
 
 ## 2. Subscription Ownership (`sub_id` Binding)
 
-- **Relay-owned unique `sub_id`**: Mirrors do NOT invent shared subscription IDs. When a Mirror sends `subscribe`, the Relay allocates a unique active `sub_id` bound strictly to `(sub_id -> mirror_conn_id, host_conn_id, session_id)`, replies `subscribe.ok` to that Mirror, and forwards `subscribe` (with the Relay-minted `sub_id`) to the owning Host.
+- **Relay-owned monotonically unique `sub_id`**: Mirrors do NOT invent shared subscription IDs. When a Mirror sends `subscribe`, the Relay allocates a strictly monotonic `sub_id` that is **never reused for the entire lifetime of the Relay process**, binds it strictly to `(sub_id -> mirror_conn_id, host_conn_id, session_id)`, replies `subscribe.ok` to that Mirror, and forwards `subscribe` (with the Relay-minted `sub_id`) to the owning Host.
 - **Strict verification on every routed frame**:
   - Mirror → Host (`sync.pull`, `ledger.ack`, `unsubscribe`): Relay verifies `sub_id` exists, belongs to the sender's `mirror_conn_id`, and matches `session_id`; otherwise rejects and drops/closes.
   - Host → Mirror (`sync.page`, durable/live binary messages): Relay verifies `sub_id` exists, belongs to the sender's `host_conn_id`, and matches `session_id`, and routes exclusively to the bound `mirror_conn_id`.
-- **Automatic cleanup**: When a Mirror disconnects, a Host disconnects, or a Host drops a session from `host.register`, the Relay immediately revokes all matching `sub_id` bindings, sends `unsubscribe` to the surviving Host (or `sub.closed` to the surviving Mirror), and never reuses an active `sub_id`. Two mirrors can never collide or cross-stream, and a disconnected socket can never operate on a later subscription.
+- **Automatic cleanup**: When a Mirror disconnects, a Host disconnects, or a Host drops a session from `host.register`, the Relay immediately revokes all matching `sub_id` bindings and sends `unsubscribe` to the surviving Host (or `sub.closed` to the surviving Mirror). Because revoked `sub_id`s are never reused across the Relay process lifetime, late in-flight Host frames addressed to a disconnected Mirror can never be misrouted to a subsequent Mirror subscribing to the same session.
 
 ## 3. Control Messages (WebSocket Text Messages · UTF-8 JSON, `<= 64 KiB`)
 
@@ -34,16 +34,16 @@ One-page wire specification for local-network relay between **Desktop (Sole Auth
 | `unsubscribe` | Mirror → Relay → Host | `v`, `sub_id`, `session_id` | Cancels subscription and releases Relay binding + Host cursor. |
 | `sub.closed` | Relay → Mirror | `v`, `sub_id`, `session_id`, `reason` | Sent by Relay when Host disconnects or unregisters a subscribed session. |
 | `sync.pull` | Mirror → Relay → Host | `v`, `sub_id`, `session_id`, `ledger_gen`, `after_ledger_seq`, `limit` | Requests next bounded ordered slice from Host's single per-subscription sender cursor. |
-| `sync.page` | Host → Relay → Mirror | `v`, `sub_id`, `session_id`, `authority_node_id`, `ledger_gen`, `have_from_seq`, `as_of_ledger_seq`, `event_count`, `has_more`, `workspace_display_name`, `title`, `status`, `last_active_ms`, `deleted_at_ms` | Authoritative page header ALWAYS sent strictly **before** the `event_count` durable binary messages of that slice. See Section 4 for generation-rotation cursor rules. |
+| `sync.page` | Host → Relay → Mirror | `v`, `sub_id`, `session_id`, `authority_node_id`, `ledger_gen`, `have_from_seq`, `as_of_ledger_seq`, `event_count`, `has_more`, `workspace_display_name`, `title`, `status`, `last_active_ms`, `deleted_at_ms` | Authoritative page header ALWAYS sent strictly **before** the `event_count` complete reassembled durable `v2.1` envelopes of that slice (`event_count` counts complete logical envelopes, NOT raw WebSocket chunk messages). See Section 4 for generation-rotation cursor rules. |
 | `session.meta` | Host → Relay → Mirror | `v`, `session_id`, `authority_node_id`, `ledger_gen`, `as_of_ledger_seq`, `workspace_display_name`, `title`, `status`, `last_active_ms`, `deleted_at_ms` | Broadcast on non-seq metadata mutations (rename, soft-delete, startup crash reconciliation). Never rotates `ledger_gen`. |
 | `ledger.ack` | Mirror → Relay → Host | `v`, `sub_id`, `session_id`, `ledger_gen`, `ack_ledger_seq` | Sent ONLY after SQLite mirror commit succeeds. |
 | `error` | Relay / Host → Peer | `v`, `code`, `message`, `session_id?` | Structured non-sensitive protocol rejection. |
 
 ## 4. Generation-Mismatch & Catch-Up Ordering
 
-- **Page header strictly precedes data**: For every `subscribe` or `sync.pull` response, Host ALWAYS transmits `sync.page` **before** transmitting the `event_count` durable binary messages of that slice (never after).
+- **Page header strictly precedes data**: For every `subscribe` or `sync.pull` response, Host ALWAYS transmits `sync.page` **before** transmitting the `event_count` complete durable `v2.1` envelopes of that slice (never after). Because a single large envelope (`<= 1 MiB`) may span multiple chunked WebSocket binary messages, `event_count` counts complete reassembled envelopes (e.g., a 2-event page containing one 1 MiB 2-chunk envelope and one short 1-chunk envelope sends 3 WebSocket binary messages with `event_count = 2`).
 - **Stale cursor discard on `ledger_gen` mismatch**: If a Mirror sends `subscribe` with a non-empty `known_ledger_gen != session.ledgerGen` (e.g., Mirror holds `G1` seq `500`, Host rebuilt `G2` with seq `1..3`), or sends `sync.pull` with `ledger_gen != session.ledgerGen`:
-  1. Host MUST discard the obsolete `after_ledger_seq` cursor and emit **0** durable binary messages for that request.
+  1. Host MUST discard the obsolete `after_ledger_seq` cursor and emit **0** durable envelopes for that request.
   2. Host sends an authoritative `sync.page` header with `ledger_gen = G2`, `as_of_ledger_seq = current_last_seq`, `event_count = 0`, `has_more = (current_last_seq > 0)`.
   3. Mirror verifies active `sub_id` + `authority_node_id`, executes CAS `resetMirrorForNewLedgerGen(expectedOldLedgerGen: G1, newLedgerGen: G2)`, and then issues `sync.pull(sub_id, session_id, ledger_gen: G2, after_ledger_seq: 0, limit: N)` to fetch all `G2` events from sequence `1`.
 - **Fresh empty mirror (`known_ledger_gen == ""`)**: Mirror MUST send `after_ledger_seq == 0`; Host sends `sync.page` followed immediately by `G2` slice `1..N`.
