@@ -1,0 +1,29 @@
+name: Yingzao Relay CI
+
+on:
+  push:
+    branches:
+      - 'yingzao/**'
+  pull_request:
+    branches:
+      - 'yingzao/**'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Yingzao Relay Arch Gate & Go Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - name: Architecture Gate
+        run: go run ./tool/check_arch
+      - name: Go Vet
+        run: go vet ./...
+      - name: Go Build
+        run: go build ./...

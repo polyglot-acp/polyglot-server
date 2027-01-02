@@ -1,0 +1,14 @@
+# Binaries & build outputs
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local TLS certs & runtime scratch
+*.pem
+*.key
+*.crt
+.tmp/
